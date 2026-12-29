@@ -1,0 +1,6 @@
+{
+  "name": "Üçmərtəbəli Qurbağalar: Meşənin Son Qığılcımı",
+  "description": "Üç fərqli qurbağanın üst-üstə qüllə quraraq 3 qədim daş fənəri yandırdığı və Vulkan Zirvəsindəki Final Mayakını oyatdığı 3D macəra-platformer oyunu.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

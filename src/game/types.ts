@@ -1,0 +1,158 @@
+import type * as THREE from 'three';
+
+export type ZoneId = 'hub' | 'chapter1' | 'chapter2' | 'chapter3' | 'chapter4';
+
+export type GamePhase = 'title' | 'playing' | 'paused' | 'defeat' | 'victory';
+
+export interface Vec3Like {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface SpringState {
+  offset: number;
+  velocity: number;
+}
+
+export type PlatformKind =
+  | 'solid'
+  | 'ceiling'
+  | 'trampoline'
+  | 'lift'
+  | 'lava_stone'
+  | 'steam_updraft'
+  | 'water_hazard'
+  | 'lava_hazard';
+
+export interface PlatformBox {
+  id: string;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+  kind: PlatformKind;
+  active: boolean;
+  bounceVy?: number;
+  coolTimer?: number;
+  mesh?: THREE.Object3D;
+}
+
+export interface BugCollectible {
+  id: string;
+  zone: ZoneId;
+  position: Vec3Like;
+  collected: boolean;
+  mesh: THREE.Group | null;
+  baseY: number;
+  phase: number;
+}
+
+export interface CheckpointData {
+  id: string;
+  zone: ZoneId;
+  position: Vec3Like;
+  activated: boolean;
+  mesh: THREE.Group;
+  gemMat: THREE.MeshStandardMaterial;
+}
+
+export type TongueTargetKind =
+  | 'bug'
+  | 'grapple'
+  | 'lantern'
+  | 'pull_log'
+  | 'crystal_pillar'
+  | 'switch'
+  | 'ember_boulder'
+  | 'volcano_plug'
+  | 'moth'
+  | 'puffer'
+  | 'crab'
+  | 'snail'
+  | 'ember_beetle';
+
+export interface TongueCandidate {
+  id: string;
+  kind: TongueTargetKind;
+  position: Vec3Like;
+  labelAz: string;
+  active: boolean;
+  range?: number;
+}
+
+export interface ScaleLiftState {
+  logOnScale: boolean;
+  playerOnScale: boolean;
+  playerOnLift: boolean;
+  liftProgress: number;
+}
+
+export interface CrystalPuzzleResult {
+  seg1Lit: boolean;
+  seg2Lit: boolean;
+  seg3Lit: boolean;
+  blockedByCrab: boolean;
+  doorUnlocked: boolean;
+}
+
+export interface DamageResult {
+  hearts: number;
+  defeated: boolean;
+  shouldRespawnAtCheckpoint: boolean;
+  topFrogHugging: boolean;
+}
+
+export interface SavedPuzzleFlags {
+  ch1BridgeDropped: boolean;
+  ch2BridgeDropped: boolean;
+  ch3DoorOpen: boolean;
+  ch4SealOpen: boolean;
+}
+
+export interface SavedRunState {
+  version: 1;
+  checkpointId: string;
+  lanternsLit: [boolean, boolean, boolean];
+  finalBeaconLit: boolean;
+  collectedBugIds: string[];
+  puzzles: SavedPuzzleFlags;
+  hearts: number;
+  elapsedPlaySec: number;
+  freeExplore: boolean;
+  savedAt: number;
+}
+
+export interface SavedRunSummary {
+  lanternsLitCount: number;
+  bugsCollected: number;
+  zone: ZoneId;
+  zoneNameAz: string;
+  elapsedSec: number;
+}
+
+export interface HudSnapshot {
+  phase: GamePhase;
+  hearts: number;
+  maxHearts: number;
+  lanternsLit: [boolean, boolean, boolean];
+  finalBeaconLit: boolean;
+  bugsCollected: number;
+  totalBugs: number;
+  bestBugs: number;
+  savedRun: SavedRunSummary | null;
+  zone: ZoneId;
+  zoneNameAz: string;
+  hintText: string | null;
+  targetLabelAz: string | null;
+  muted: boolean;
+  elapsedSec: number;
+  freeExplore: boolean;
+  isSquashed: boolean;
+  isGliding: boolean;
+  lavaCoolRemaining: number;
+  compassYaw: number;
+  objectiveBearing: number | null;
+}
