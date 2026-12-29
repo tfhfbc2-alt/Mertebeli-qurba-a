@@ -648,10 +648,10 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
     ),
     glowMushroomCap: trackMat(
       new THREE.MeshStandardMaterial({
-        color: 0x42e0c6,
-        emissive: 0x1ea896,
-        emissiveIntensity: 1.05,
-        roughness: 0.32,
+        color: 0x3ad1b9,
+        emissive: 0x168072,
+        emissiveIntensity: 0.52,
+        roughness: 0.36,
         metalness: 0.08,
       }),
     ),
@@ -660,7 +660,7 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
       new THREE.MeshStandardMaterial({
         color: 0xffe484,
         emissive: 0xff9d2e,
-        emissiveIntensity: 2.15,
+        emissiveIntensity: 1.85,
         roughness: 0.2,
         metalness: 0.05,
       }),
@@ -672,7 +672,7 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
       new THREE.MeshStandardMaterial({
         color: 0xfff59e,
         emissive: 0xffcf40,
-        emissiveIntensity: 2.05,
+        emissiveIntensity: 1.65,
         roughness: 0.22,
         metalness: 0.05,
       }),

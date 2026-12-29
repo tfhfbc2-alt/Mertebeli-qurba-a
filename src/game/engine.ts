@@ -341,20 +341,20 @@ export class FrogGameEngine {
   private readonly _desiredCam = new THREE.Vector3();
   private readonly _targetLook = new THREE.Vector3();
   private readonly _rayDir = new THREE.Vector3();
-  private readonly _fogColorCool = new THREE.Color(0xa6d8ee);
-  private readonly _fogColorWarm = new THREE.Color(0xdce8c8);
-  private readonly _fogColorCanyon = new THREE.Color(0x9bd7ea);
-  private readonly _fogColorCave = new THREE.Color(0x0f1928);
-  private readonly _fogColorVolcano = new THREE.Color(0x42211d);
-  private readonly _fogColorCur = new THREE.Color(0xa6d8ee);
-  private readonly _sunCool = new THREE.Color(0xffdfa6);
-  private readonly _sunWarm = new THREE.Color(0xffcf7a);
-  private readonly _rimForest = new THREE.Color(0x9fe0f5);
-  private readonly _rimWarm = new THREE.Color(0xffe1a0);
-  private readonly _rimCanyon = new THREE.Color(0x7be6f2);
-  private readonly _rimCave = new THREE.Color(0x46e6d6);
-  private readonly _rimVolcano = new THREE.Color(0xff7d3b);
-  private readonly _rimTarget = new THREE.Color(0x9fe0f5);
+  private readonly _fogColorCool = new THREE.Color(0x5f829e);
+  private readonly _fogColorWarm = new THREE.Color(0xb08f6e);
+  private readonly _fogColorCanyon = new THREE.Color(0x4c738a);
+  private readonly _fogColorCave = new THREE.Color(0x071019);
+  private readonly _fogColorVolcano = new THREE.Color(0x2c1310);
+  private readonly _fogColorCur = new THREE.Color(0x5f829e);
+  private readonly _sunCool = new THREE.Color(0xffc97d);
+  private readonly _sunWarm = new THREE.Color(0xffb352);
+  private readonly _rimForest = new THREE.Color(0x699cc4);
+  private readonly _rimWarm = new THREE.Color(0xffc97a);
+  private readonly _rimCanyon = new THREE.Color(0x56a8be);
+  private readonly _rimCave = new THREE.Color(0x2ec7ba);
+  private readonly _rimVolcano = new THREE.Color(0xff6428);
+  private readonly _rimTarget = new THREE.Color(0x699cc4);
 
   constructor(container: HTMLElement, onHudChange: (snapshot: HudSnapshot) => void, autostart = false) {
     this.container = container;
@@ -369,7 +369,7 @@ export class FrogGameEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.12;
+    this.renderer.toneMappingExposure = 0.94;
     const initPreset = getGraphicsPreset(this.graphicsQuality);
     this.renderer.setPixelRatio(
       this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, initPreset.maxDpr),
@@ -384,26 +384,27 @@ export class FrogGameEngine {
 
     this.scene = new THREE.Scene();
     this.scene.background = this._fogColorCur.clone();
-    this.fog = new THREE.FogExp2(0xa6d8ee, 0.00148);
+    this.fog = new THREE.FogExp2(0x5f829e, 0.00215);
     this.scene.fog = this.fog;
 
-    // Atmospheric GLSL Sky Dome (Golden-hour sun corona + layered painterly clouds)
+    // Atmospheric GLSL Sky Dome (Golden twilight sapphire zenith -> apricot-gold horizon)
     const skyGeo = new THREE.SphereGeometry(880, 24, 18);
     this.skyUniforms = {
       uTime: { value: 0 },
       uSunDir: { value: this.sunDirection.clone() },
-      uZenithColor: { value: new THREE.Color(0x2b7cc4) },
-      uMidSkyColor: { value: new THREE.Color(0x72c2e8) },
-      uHorizonColor: { value: new THREE.Color(0xf7e4bf) },
+      uZenithColor: { value: new THREE.Color(0x163864) },
+      uMidSkyColor: { value: new THREE.Color(0x3a6c99) },
+      uHorizonColor: { value: new THREE.Color(0xd99962) },
       uOpacity: { value: 1 },
     };
     this.skyDomeMat = createAtmosphericSkyMaterial(this.skyUniforms);
     this.scene.add(new THREE.Mesh(skyGeo, this.skyDomeMat));
 
-    // Studio PBR reflections via RoomEnvironment
+    // Restrained PBR reflections via RoomEnvironment (prevents washing out shadows & dark caves)
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     const roomEnv = new RoomEnvironment();
     this.scene.environment = pmrem.fromScene(roomEnv, 0.04).texture;
+    this.scene.environmentIntensity = 0.24;
     roomEnv.dispose();
     pmrem.dispose();
 
@@ -416,7 +417,7 @@ export class FrogGameEngine {
     this.camera.position.copy(this.camCurrentPos);
     this.camera.lookAt(this.camLookAt);
 
-    // HDR Emissive Bloom + ACES Filmic Output pipeline on GPU (bypassed on software WebGL)
+    // High-threshold cinematic HDR Bloom (only lanterns, crystals, bugs & lava bloom — never frogs or flowers)
     if (!this.isSoftwareGl) {
       const pr = this.renderer.getPixelRatio();
       const rt = new THREE.WebGLRenderTarget(Math.round(w * pr), Math.round(h * pr), {
@@ -429,9 +430,9 @@ export class FrogGameEngine {
       composer.addPass(new RenderPass(this.scene, this.camera));
       const bloom = new UnrealBloomPass(
         new THREE.Vector2(Math.max(160, Math.floor(w * 0.5)), Math.max(120, Math.floor(h * 0.5))),
-        0.34, // subtle magical emissive bloom strength
-        0.52, // soft glow radius
-        0.92, // high threshold so only lanterns, crystals, bugs & lava bloom
+        0.16, // restrained cinematic halo strength
+        0.36, // tight soft glow radius
+        1.18, // high threshold so sunlit surfaces, white frogs & flowers never blow out
       );
       bloom.enabled = initPreset.bloomEnabled;
       composer.addPass(bloom);
@@ -440,11 +441,11 @@ export class FrogGameEngine {
       this.bloomPass = bloom;
     }
 
-    // Storybook Golden-Hour Key + Cool Sky/Moss Shadow Fill + Biome Rim Light
-    this.hemiLight = new THREE.HemisphereLight(0x7cc8f5, 0x243d2b, 0.84);
+    // Golden Twilight Fairy-Tale Key + Deep Cool Sky/Moss Shadow Fill + Subtle Rim Light
+    this.hemiLight = new THREE.HemisphereLight(0x5c8fc2, 0x16241b, 0.42);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xffdfa6, 2.22);
+    this.sunLight = new THREE.DirectionalLight(0xffc97d, 1.88);
     this.sunLight.position.set(34, 42, 24);
     this.sunLight.castShadow = !this.isSoftwareGl && initPreset.shadowsEnabled;
     this.sunLight.shadow.mapSize.width = initPreset.shadowMapSize;
@@ -462,7 +463,7 @@ export class FrogGameEngine {
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    this.rimLight = new THREE.DirectionalLight(0x9fe0f5, 0.62);
+    this.rimLight = new THREE.DirectionalLight(0x699cc4, 0.34);
     this.rimLight.position.set(-24, 18, -26);
     this.scene.add(this.rimLight);
 
@@ -2192,15 +2193,21 @@ export class FrogGameEngine {
 
     const targetDensity =
       zone === 'chapter3'
-        ? 0.015
+        ? 0.017
         : zone === 'chapter2'
-          ? 0.00165 - warmth * 0.00028
-          : this.finalBeaconLit
-            ? 0.00105
-            : 0.00142 - warmth * 0.00036;
+          ? 0.00235 - warmth * 0.00032
+          : zone === 'chapter4' && !this.finalBeaconLit
+            ? 0.00265
+            : this.finalBeaconLit
+              ? 0.00145
+              : 0.00215 - warmth * 0.00042;
     this.fog.density = THREE.MathUtils.damp(this.fog.density, targetDensity, 2.5, dt);
 
-    const targetSun = zone === 'chapter3' ? 0.36 : 2.18 + warmth * 0.36;
+    const targetEnv =
+      zone === 'chapter3' ? 0.08 : zone === 'chapter4' && !this.finalBeaconLit ? 0.16 : 0.24;
+    this.scene.environmentIntensity = THREE.MathUtils.damp(this.scene.environmentIntensity, targetEnv, 3, dt);
+
+    const targetSun = zone === 'chapter3' ? 0.14 : zone === 'chapter4' && !this.finalBeaconLit ? 1.52 : 1.88 + warmth * 0.28;
     this.sunLight.intensity = THREE.MathUtils.damp(this.sunLight.intensity, targetSun, 3, dt);
     this.sunLight.color.lerpColors(this._sunCool, this._sunWarm, warmth);
 
@@ -2216,22 +2223,22 @@ export class FrogGameEngine {
       this.player.position.z + this.sunDirection.z * 68,
     );
 
-    const targetHemi = zone === 'chapter3' ? 0.36 : 0.82 + warmth * 0.16;
+    const targetHemi = zone === 'chapter3' ? 0.18 : zone === 'chapter4' && !this.finalBeaconLit ? 0.34 : 0.42 + warmth * 0.08;
     this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, targetHemi, 3, dt);
 
     // Biome-aware opposing rim/fill light for animated-film silhouette separation
-    let targetRimIntensity = 0.58 + warmth * 0.22;
+    let targetRimIntensity = 0.34 + warmth * 0.1;
     if (zone === 'chapter3') {
       this._rimTarget.copy(this._rimCave);
-      targetRimIntensity = 0.54;
+      targetRimIntensity = 0.32;
     } else if (zone === 'chapter4' && !this.finalBeaconLit) {
       this._rimTarget.copy(this._rimVolcano);
-      targetRimIntensity = 0.78;
+      targetRimIntensity = 0.52;
     } else if (zone === 'chapter2') {
       this._rimTarget.copy(this._rimCanyon);
-      targetRimIntensity = 0.62;
+      targetRimIntensity = 0.36;
     } else {
-      this._rimTarget.copy(this._rimForest).lerp(this._rimWarm, warmth);
+      this._rimTarget.copy(this._rimForest).lerp(this._rimWarm, warmth * 0.7);
     }
     this.rimLight.color.lerp(this._rimTarget, 1 - Math.exp(-3 * dt));
     this.rimLight.intensity = THREE.MathUtils.damp(this.rimLight.intensity, targetRimIntensity, 3, dt);
@@ -2246,9 +2253,9 @@ export class FrogGameEngine {
       this.player.position.z - this.sunDirection.z * 50,
     );
 
-    // Subtly boost emissive bloom inside bioluminescent cave & volcanic finale
+    // Subtle cinematic bloom only on bright emissives (lanterns, crystals, bugs & lava)
     if (this.bloomPass) {
-      const targetBloom = zone === 'chapter3' ? 0.46 : zone === 'chapter4' ? 0.42 : 0.28;
+      const targetBloom = zone === 'chapter3' ? 0.18 : zone === 'chapter4' ? 0.24 : 0.16;
       this.bloomPass.strength = THREE.MathUtils.damp(this.bloomPass.strength, targetBloom, 2.5, dt);
     }
   }

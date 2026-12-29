@@ -3424,8 +3424,8 @@ export function buildUnifiedIsland(
       plungeFoamRing.rotation.z = elapsed * 0.55;
       plungeFoamInner.scale.setScalar(0.95 + Math.cos(elapsed * 4.1) * 0.08);
       const cavePulse = Math.sin(elapsed * 2.1);
-      caveMushMat.emissiveIntensity = 1.2 + cavePulse * 0.32;
-      crystalSpikeMat.emissiveIntensity = 1.2 + Math.sin(elapsed * 2.4 + 1.1) * 0.26;
+      caveMushMat.emissiveIntensity = 0.52 + cavePulse * 0.12;
+      crystalSpikeMat.emissiveIntensity = 0.76 + Math.sin(elapsed * 2.4 + 1.1) * 0.14;
 
       // Drift low-lying valley mist smoothly
       for (let i = 0; i < valleyMistNodes.length; i++) {
