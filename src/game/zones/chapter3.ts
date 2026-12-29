@@ -334,12 +334,15 @@ export function buildChapter3Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
       return doorOpened;
     },
     getTongueCandidates: () => {
-      const list: TongueCandidate[] = [
-        { id: 'c3_pillar_0', kind: 'crystal_pillar', position: p1Pos, labelAz: '1-ci Büllur Sütun · Çevir', active: true, range: 14 },
-        { id: 'c3_pillar_1', kind: 'crystal_pillar', position: p2Pos, labelAz: '2-ci Büllur Sütun · Çevir', active: true, range: 14 },
-        { id: 'c3_pillar_2', kind: 'crystal_pillar', position: p3Pos, labelAz: '3-cü Büllur Sütun · Çevir', active: true, range: 14 },
-      ];
-      if (!lanternLit) {
+      const list: TongueCandidate[] = [];
+      if (!doorOpened) {
+        list.push(
+          { id: 'c3_pillar_0', kind: 'crystal_pillar', position: p1Pos, labelAz: '1-ci Büllur Sütun · Çevir', active: true, range: 14 },
+          { id: 'c3_pillar_1', kind: 'crystal_pillar', position: p2Pos, labelAz: '2-ci Büllur Sütun · Çevir', active: true, range: 14 },
+          { id: 'c3_pillar_2', kind: 'crystal_pillar', position: p3Pos, labelAz: '3-cü Büllur Sütun · Çevir', active: true, range: 14 },
+        );
+      }
+      if (!lanternLit && doorOpened) {
         list.push({
           id: 'c3_lantern',
           kind: 'lantern',

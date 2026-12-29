@@ -331,6 +331,13 @@ export function buildChapter1Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
   liftMesh.receiveShadow = true;
   group.add(liftMesh);
 
+  // Visible counterweight ropes connecting overhead beam to scale pad and lift
+  const ropeGeo = new THREE.CylinderGeometry(0.08, 0.08, 1, 6);
+  const ropeMat = new THREE.MeshStandardMaterial({ color: 0x8f7349, roughness: 0.92, metalness: 0.02 });
+  const padRope = new THREE.Mesh(ropeGeo, ropeMat);
+  const liftRope = new THREE.Mesh(ropeGeo, ropeMat);
+  group.add(padRope, liftRope);
+
   const liftPlatform: PlatformBox = {
     id: 'c1_lift',
     minX: liftX - 2,
@@ -517,6 +524,19 @@ export function buildChapter1Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
       liftMesh.position.y = nextTopY - 0.24;
       liftPlatform.maxY = nextTopY;
       liftPlatform.minY = nextTopY - 0.48;
+
+      // Physically tilt overhead counterweight beam and stretch hanging ropes
+      const beamTopY = liftMaxY + 2.4;
+      const targetTilt = (0.5 - scaleState.liftProgress) * 0.22;
+      beam.rotation.x = THREE.MathUtils.damp(beam.rotation.x, targetTilt, 8, dt);
+
+      const padRopeLen = Math.max(0.5, beamTopY - (scalePad.position.y + 0.22));
+      padRope.scale.set(1, padRopeLen, 1);
+      padRope.position.set(padX, scalePad.position.y + 0.22 + padRopeLen * 0.5, padZ);
+
+      const liftRopeLen = Math.max(0.5, beamTopY - nextTopY);
+      liftRope.scale.set(1, liftRopeLen, 1);
+      liftRope.position.set(liftX, nextTopY + liftRopeLen * 0.5, liftZ);
 
       const deltaY = nextTopY - prevTopY;
       if (

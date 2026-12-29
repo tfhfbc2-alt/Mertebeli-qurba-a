@@ -453,13 +453,13 @@ export class FrogGameEngine {
     this.sunLight.shadow.radius = 3.2;
     this.sunLight.shadow.camera.near = 4;
     this.sunLight.shadow.camera.far = 165;
-    const shadowHalf = 42;
+    const shadowHalf = 36;
     this.sunLight.shadow.camera.left = -shadowHalf;
     this.sunLight.shadow.camera.right = shadowHalf;
     this.sunLight.shadow.camera.top = shadowHalf;
     this.sunLight.shadow.camera.bottom = -shadowHalf;
-    this.sunLight.shadow.bias = -0.0004;
-    this.sunLight.shadow.normalBias = 0.028;
+    this.sunLight.shadow.bias = -0.0003;
+    this.sunLight.shadow.normalBias = 0.022;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
@@ -2531,7 +2531,14 @@ export class FrogGameEngine {
         this.hub.update(dt, this.totalTime, this.lanternsLit, this.finalBeaconLit);
         this.ch1.update(dt, this.totalTime, this.player.position);
         this.ch2.update(dt, this.totalTime);
+        const wasCh3DoorOpen = this.ch3.doorOpened;
         this.ch3.update(dt, this.totalTime, this.enemies.isCrystalCrabBlocking());
+        if (!wasCh3DoorOpen && this.ch3.doorOpened) {
+          this.audio.playSwitchOrCrystal();
+          this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.25);
+          this.showHint('Daş qapı açıldı — 3-cü Qədim Fənər səni gözləyir!', 4.8);
+          this.saveProgress();
+        }
         this.ch4.update(dt, this.totalTime, this.ch4SealOpened, golemUnlockProgress, this.lanternsLit);
 
         const steamPlat = this.ch4.platforms.find((pl) => pl.id === 'c4_steam_updraft');

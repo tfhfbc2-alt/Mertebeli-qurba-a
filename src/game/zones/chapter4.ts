@@ -336,6 +336,7 @@ export function buildChapter4Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
 
   let boulderActive = false;
   let boulderRedirected = false;
+  let boulderAge = 0;
   const boulderVel = new THREE.Vector3();
   let steamTimer = 0;
   let finalBeaconLit = false;
@@ -428,6 +429,7 @@ export function buildChapter4Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
       if (finalBeaconLit) return;
       boulderActive = true;
       boulderRedirected = false;
+      boulderAge = 0;
       boulderMesh.visible = true;
       boulderMesh.position.set(origin.x, origin.y, origin.z);
       const side = Math.random() > 0.5 ? 1 : -1;
@@ -515,6 +517,7 @@ export function buildChapter4Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
       }
 
       if (boulderActive) {
+        boulderAge += dt;
         boulderMesh.position.addScaledVector(boulderVel, dt);
         boulderVel.y -= 18 * dt;
         boulderMesh.rotation.x += dt * 4.5;
@@ -526,15 +529,25 @@ export function buildChapter4Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
           boulderVel.y = 0;
           boulderVel.x *= Math.max(0, 1 - dt * 3.2);
           boulderVel.z *= Math.max(0, 1 - dt * 3.2);
+          // If a redirected boulder stops short of the cold pool, allow redirecting it again
+          if (boulderRedirected && Math.hypot(boulderVel.x, boulderVel.z) < 0.85) {
+            boulderRedirected = false;
+          }
         }
         if (
-          Math.hypot(boulderMesh.position.x - poolPos.x, boulderMesh.position.z - poolPos.z) < 3.6 &&
-          boulderMesh.position.y < poolPos.y + 2.2
+          Math.hypot(boulderMesh.position.x - poolPos.x, boulderMesh.position.z - poolPos.z) < 3.8 &&
+          boulderMesh.position.y < poolPos.y + 2.4
         ) {
           boulderActive = false;
           boulderRedirected = false;
+          boulderAge = 0;
           boulderMesh.visible = false;
           steamTimer = 14;
+        } else if (boulderAge > 16 || boulderMesh.position.y < -12) {
+          boulderActive = false;
+          boulderRedirected = false;
+          boulderAge = 0;
+          boulderMesh.visible = false;
         }
       }
 
@@ -586,6 +599,7 @@ export function buildChapter4Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
       }
       boulderActive = false;
       boulderRedirected = false;
+      boulderAge = 0;
       boulderMesh.visible = false;
       steamTimer = 0;
       steamMesh.visible = false;

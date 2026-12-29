@@ -178,7 +178,7 @@ export function generateSurfaceMaps(opts: SurfaceMapOptions): ProceduralSurfaceM
       // Local crevice Ambient Occlusion (compares center against 8 neighbors)
       const avgNeighbor = (tl + t + tr + l + r + bl + b + br) * 0.125;
       const cavity = Math.max(0, avgNeighbor - hC);
-      const aoVal = THREE.MathUtils.clamp(1 - cavity * 2.8 * aoStrength - (1 - hC) * 0.26 * aoStrength, 0.48, 1);
+      const aoVal = THREE.MathUtils.clamp(1 - cavity * 3.4 * aoStrength - (1 - hC) * 0.34 * aoStrength, 0.34, 1);
       const aoByte = Math.round(aoVal * 255);
       aoData[idx] = aoByte;
       aoData[idx + 1] = aoByte;
@@ -212,6 +212,8 @@ export function generateSurfaceMaps(opts: SurfaceMapOptions): ProceduralSurfaceM
   const normalMap = configureTex(normalData, false);
   const roughnessMap = configureTex(roughData, false);
   const aoMap = configureTex(aoData, false);
+  // Use UV channel 0 so procedural crevice AO binds on all standard & instanced meshes
+  aoMap.channel = 0;
   const albedoMap = albedoData ? configureTex(albedoData, true) : undefined;
 
   return {
@@ -795,14 +797,14 @@ export function createVolumetricShaftMaterial(
 
       void main() {
         // Soft vertical fade at both ends so the beam never shows hard cone caps
-        float verticalFade = smoothstep(0.0, 0.34, vUv.y) * (1.0 - smoothstep(0.62, 1.0, vUv.y));
-        // Soft cylindrical edge falloff using view-angle Fresnel
-        float edgeSoft = pow(abs(dot(normalize(vNormalView), normalize(vViewDir))), 1.48);
+        float verticalFade = smoothstep(0.0, 0.42, vUv.y) * (1.0 - smoothstep(0.54, 1.0, vUv.y));
+        // Steep view-angle Fresnel edge falloff so sunbeam sides melt softly into air
+        float edgeSoft = pow(abs(dot(normalize(vNormalView), normalize(vViewDir))), 2.65);
 
         // Dreamy drifting sun-curtain ribbons along the god ray
         float curtainA = 0.5 + 0.5 * sin(vUv.x * 18.84 + uTime * 0.55 + vUv.y * 2.4);
         float curtainB = 0.5 + 0.5 * cos(vUv.x * 31.41 - uTime * 0.38 - vUv.y * 4.5);
-        float shimmer = 0.76 + 0.24 * (curtainA * 0.62 + curtainB * 0.38);
+        float shimmer = 0.72 + 0.28 * (curtainA * 0.62 + curtainB * 0.38);
 
         // Two-layer lazily drifting luminous dust motes suspended in the sunbeam
         float motesA = dustMoteLayer(vUv, vec2(12.0, 18.0), vec2(0.08, -0.14), uTime);
@@ -810,10 +812,10 @@ export function createVolumetricShaftMaterial(
         float motes = clamp(motesA * 0.85 + motesB * 0.65, 0.0, 1.0);
 
         // Warmer sunlit core tint + glowing dust-mote sparkle boost
-        vec3 warmCore = mix(uColor, vec3(1.0, 0.94, 0.72), 0.28);
-        vec3 finalCol = mix(uColor, warmCore, edgeSoft * 0.65) + warmCore * motes * 0.78;
-        float alpha = verticalFade * edgeSoft * (shimmer + motes * 0.72) * uOpacity;
-        gl_FragColor = vec4(finalCol, clamp(alpha, 0.0, 0.85));
+        vec3 warmCore = mix(uColor, vec3(1.0, 0.92, 0.68), 0.3);
+        vec3 finalCol = mix(uColor, warmCore, edgeSoft * 0.65) + warmCore * motes * 0.65;
+        float alpha = verticalFade * edgeSoft * (shimmer * 0.78 + motes * 0.62) * uOpacity;
+        gl_FragColor = vec4(finalCol, clamp(alpha, 0.0, 0.62));
       }
     `,
     transparent: true,
