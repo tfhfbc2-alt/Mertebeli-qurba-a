@@ -539,31 +539,31 @@ export function createOceanWaterMaterial(
         vec3 V = normalize(cameraPosition - vWorldPos);
         vec3 L = normalize(uSunDir);
 
-        // Rich storybook shallow turquoise -> emerald-teal -> deep sapphire transition
-        float radial = length(vWorldPos.xz);
-        float shoreMask = 1.0 - smoothstep(145.0, 228.0, radial);
-        float deepMask = smoothstep(200.0, 420.0, radial);
+        // Rich BotW / Short Hike shallow turquoise -> emerald-teal -> deep sapphire transition
+        float radial = length(vWorldPos.xz - vec2(0.0, 18.0));
+        float shoreMask = 1.0 - smoothstep(82.0, 136.0, radial);
+        float deepMask = smoothstep(120.0, 290.0, radial);
         vec3 waterBody = mix(uMidColor, uDeepColor, deepMask);
-        waterBody = mix(waterBody, uShallowColor, shoreMask * 0.88);
+        waterBody = mix(waterBody, uShallowColor, shoreMask * 0.9);
 
         // Livelier shimmering sunlit caustic ribbons in coastal shallows
         float causticWeb = 1.0 - abs((nA - nB) * 1.9);
         float causticNet = smoothstep(0.66, 0.95, causticWeb) * smoothstep(0.36, 0.78, ripple);
         float causticSpark = smoothstep(0.64, 0.89, nA * 0.55 + nB * 0.65);
         float caustic = clamp(causticNet * 0.78 + causticSpark * 0.44, 0.0, 1.0);
-        vec3 causticTint = mix(vec3(0.26, 0.56, 0.52), uSunColor * 0.72, 0.34);
-        waterBody += causticTint * caustic * (shoreMask * 0.84 + 0.14);
+        vec3 causticTint = mix(vec3(0.26, 0.58, 0.54), uSunColor * 0.72, 0.34);
+        waterBody += causticTint * caustic * (shoreMask * 0.86 + 0.14);
 
         // Subtle sunlit turquoise subsurface glow through wave crests
         float crestScatter = pow(clamp(dot(V, normalize(-L + N * 0.45)), 0.0, 1.0), 3.0) * vWaveCrest;
-        waterBody += vec3(0.08, 0.44, 0.46) * crestScatter * 0.38;
+        waterBody += vec3(0.08, 0.46, 0.48) * crestScatter * 0.38;
 
         // Fresnel sky & horizon reflection (lightweight stylized water reflection)
         float ndotv = clamp(dot(N, V), 0.0, 1.0);
         float fresnel = pow(1.0 - ndotv, 3.8);
         vec3 R = reflect(-V, N);
         vec3 skyRefl = mix(uHorizonColor, uSkyColor, clamp(R.y * 1.45 + 0.12, 0.0, 1.0));
-        vec3 color = mix(waterBody, skyRefl, clamp(fresnel * 0.74 + 0.06, 0.0, 0.82));
+        vec3 color = mix(waterBody, skyRefl, clamp(fresnel * 0.72 + 0.06, 0.0, 0.8));
 
         // Crisp dancing sun specular sparkle trail across sunlit wave facets
         vec3 H = normalize(L + V);
@@ -574,12 +574,12 @@ export function createOceanWaterMaterial(
         float specBroad = pow(ndoth, 18.0) * 0.24;
         color += uSunColor * (specSparkle + specTight + specBroad);
 
-        // Softer lace-like foam glints near shallow coast & on high wave crests
+        // Stylized cel-shaded shore foam lace rings near shallow coves & wave crests
         float shoreBand = smoothstep(0.18, 0.88, shoreMask);
-        float shoreLace = smoothstep(0.58, 0.86, ripple * 0.82 + sin(radial * 0.52 - uTime * 2.1) * 0.16 + 0.14);
-        float crestFoam = smoothstep(0.76, 0.95, vWaveCrest * 0.62 + ripple * 0.54);
-        float foamAmt = clamp(crestFoam * (0.18 + shoreMask * 0.24) + shoreLace * shoreBand * 0.34, 0.0, 0.56);
-        vec3 foamTint = mix(vec3(0.92, 0.98, 1.0), uSunColor, 0.18);
+        float shoreLace = smoothstep(0.56, 0.78, ripple * 0.8 + sin(radial * 0.64 - uTime * 2.2) * 0.18 + 0.14);
+        float crestFoam = smoothstep(0.75, 0.92, vWaveCrest * 0.62 + ripple * 0.54);
+        float foamAmt = clamp(crestFoam * (0.18 + shoreMask * 0.26) + shoreLace * shoreBand * 0.42, 0.0, 0.62);
+        vec3 foamTint = mix(vec3(0.94, 0.99, 1.0), uSunColor, 0.16);
         color = mix(color, foamTint, foamAmt);
 
         // Exponential distance fog matching scene.fog
@@ -593,6 +593,292 @@ export function createOceanWaterMaterial(
     `,
     transparent: true,
     depthWrite: true,
+  });
+}
+
+// ============================================================================
+// CEL-SHADED DIORAMA TERRAIN SHADER (BotW / Lil Gator Game / A Short Hike)
+// Sharp slope-based grass + cliff strata layers + mossy cliff overhang + volcano lava veins
+// ============================================================================
+
+export function applyStylizedTerrainShader(
+  material: THREE.MeshStandardMaterial,
+  timeUniform: { value: number },
+): void {
+  material.customProgramCacheKey = () => 'stylized_diorama_terrain_v1';
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uTerrTime = timeUniform;
+    shader.uniforms.uTerrSunDir = { value: new THREE.Vector3(34, 42, 24).normalize() };
+
+    shader.vertexShader =
+      `varying vec3 vTerrWorldPos;\nvarying vec3 vTerrWorldNormal;\n` + shader.vertexShader;
+
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      `
+      #include <begin_vertex>
+      vTerrWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+      vTerrWorldNormal = normalize(mat3(modelMatrix) * objectNormal);
+      `,
+    );
+
+    shader.fragmentShader =
+      `
+      uniform float uTerrTime;
+      uniform vec3 uTerrSunDir;
+      varying vec3 vTerrWorldPos;
+      varying vec3 vTerrWorldNormal;
+
+      float terrHash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+      }
+
+      float terrNoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(terrHash(i), terrHash(i + vec2(1.0, 0.0)), u.x),
+          mix(terrHash(i + vec2(0.0, 1.0)), terrHash(i + vec2(1.0, 1.0)), u.x),
+          u.y
+        );
+      }
+      ` + shader.fragmentShader;
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <color_fragment>',
+      `
+      #include <color_fragment>
+      vec3 terrWN = normalize(vTerrWorldNormal);
+      float terrSlope = 1.0 - clamp(terrWN.y, 0.0, 1.0);
+      float tMacro = terrNoise(vTerrWorldPos.xz * 0.105 + vec2(4.2, -2.7));
+      float tMicro = terrNoise(vTerrWorldPos.xz * 0.34 - vec2(7.1, 5.4));
+
+      // Volcano region mask centered around the northern stepped volcanic caldera
+      float vRad = length(vTerrWorldPos.xz - vec2(0.0, -6.0));
+      float volcanoMask = smoothstep(14.5, 30.0, vTerrWorldPos.y) * (1.0 - smoothstep(26.0, 48.0, vRad));
+      // Chapter 3 amphitheater stone prominence mask
+      float amphRad = length(vTerrWorldPos.xz - vec2(70.0, 42.0));
+      float amphMask = (1.0 - smoothstep(17.0, 27.0, amphRad)) * smoothstep(18.0, 21.5, vTerrWorldPos.y);
+
+      // Sharp BotW / Lil Gator Game geological rock strata layers on steep cliff walls (>~40 deg)
+      float cliffMask = smoothstep(0.21, 0.33, terrSlope) * smoothstep(0.8, 2.4, vTerrWorldPos.y);
+      float strataCoord = vTerrWorldPos.y * 0.92 + tMacro * 2.1 + tMicro * 0.45;
+      float strataBand = floor(fract(strataCoord * 0.36) * 3.0) * 0.5;
+      float strataSeam = 1.0 - smoothstep(0.0, 0.12, abs(fract(strataCoord * 0.72) - 0.5));
+
+      // Regular island limestone/slate strata vs volcanic dark basalt strata
+      vec3 rockLight = vec3(0.47, 0.45, 0.39);
+      vec3 rockMid = vec3(0.32, 0.34, 0.33);
+      vec3 rockDark = vec3(0.18, 0.21, 0.23);
+      vec3 islandStrata = mix(rockDark, mix(rockMid, rockLight, strataBand), 1.0 - strataSeam * 0.65);
+
+      vec3 basaltLight = vec3(0.26, 0.19, 0.18);
+      vec3 basaltMid = vec3(0.16, 0.12, 0.13);
+      vec3 basaltDark = vec3(0.08, 0.06, 0.07);
+      vec3 volcanoStrata = mix(basaltDark, mix(basaltMid, basaltLight, strataBand), 1.0 - strataSeam * 0.75);
+
+      vec3 finalCliffCol = mix(islandStrata, volcanoStrata, volcanoMask);
+      diffuseColor.rgb = mix(diffuseColor.rgb, finalCliffCol, cliffMask * 0.88);
+
+      // Lush overhanging mossy grass lip hugging the crest edge of every stepped terrace
+      float mossEdge = smoothstep(0.12, 0.22, terrSlope) * (1.0 - smoothstep(0.24, 0.36, terrSlope));
+      mossEdge *= (1.0 - volcanoMask) * (1.0 - amphMask * 0.7) * smoothstep(2.4, 4.4, vTerrWorldPos.y);
+      vec3 mossLipCol = mix(vec3(0.28, 0.54, 0.18), vec3(0.48, 0.70, 0.22), smoothstep(0.3, 0.8, tMacro * 0.7 + tMicro * 0.3));
+      diffuseColor.rgb = mix(diffuseColor.rgb, mossLipCol, mossEdge * 0.76);
+
+      // Painterly stepped grass blades micro-mottling on flat plateau tops
+      float grassTop = (1.0 - smoothstep(0.12, 0.24, terrSlope)) * (1.0 - volcanoMask) * (1.0 - amphMask) * smoothstep(2.2, 4.2, vTerrWorldPos.y);
+      float celGrassBand = smoothstep(0.35, 0.65, tMacro * 0.75 + tMicro * 0.25);
+      diffuseColor.rgb *= mix(1.0, mix(0.92, 1.11, celGrassBand), grassTop * 0.55);
+      `,
+    );
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <emissivemap_fragment>',
+      `
+      #include <emissivemap_fragment>
+      float eRad = length(vTerrWorldPos.xz - vec2(0.0, -6.0));
+      float eVolc = smoothstep(18.0, 34.0, vTerrWorldPos.y) * (1.0 - smoothstep(24.0, 44.0, eRad));
+      if (eVolc > 0.01) {
+        float flowN = terrNoise(vTerrWorldPos.xz * 0.17 + vec2(0.0, -uTerrTime * 0.22));
+        float ridgeVein = 1.0 - abs(flowN * 2.0 - 1.0);
+        float chuteProximity = 1.0 - smoothstep(2.2, 8.2, abs(vTerrWorldPos.x - (7.5 + max(0.0, vTerrWorldPos.z + 12.0) * 0.14)));
+        float calderaHeat = smoothstep(48.0, 62.0, vTerrWorldPos.y) * 0.55;
+        float lavaCrackMask = smoothstep(0.82, 0.96, ridgeVein + chuteProximity * 0.18 + calderaHeat * 0.22) * eVolc;
+        float lavaPulse = 0.82 + 0.18 * sin(uTerrTime * 3.1 + vTerrWorldPos.y * 0.35);
+        vec3 moltenGlow = mix(vec3(1.15, 0.24, 0.02), vec3(1.85, 0.78, 0.12), smoothstep(0.88, 0.98, ridgeVein));
+        totalEmissiveRadiance += moltenGlow * lavaCrackMask * lavaPulse * 0.95;
+      }
+      `,
+    );
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <dithering_fragment>',
+      `
+      // Subtle BotW / A Short Hike stylized 3-band toon wrap tint (preserves crisp soft shadows)
+      float sunWrap = dot(normalize(vTerrWorldNormal), uTerrSunDir) * 0.5 + 0.5;
+      float celStep = mix(sunWrap, floor(sunWrap * 3.4 + 0.2) / 3.0, 0.28);
+      vec3 coolShadowKiss = vec3(0.88, 0.93, 1.04);
+      vec3 warmSunKiss = vec3(1.06, 1.02, 0.94);
+      gl_FragColor.rgb *= mix(coolShadowKiss, warmSunKiss, smoothstep(0.25, 0.78, celStep));
+      #include <dithering_fragment>
+      `,
+    );
+  };
+  material.needsUpdate = true;
+}
+
+// ============================================================================
+// ANIMATED VOLCANIC LAVA FLOW SHADER (Molten Core + Drifting Basalt Crust)
+// ============================================================================
+
+export function createLavaFlowMaterial(timeUniform: { value: number }): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: timeUniform,
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      varying vec3 vWorldPos;
+      void main() {
+        vUv = uv;
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      varying vec2 vUv;
+      varying vec3 vWorldPos;
+
+      float lHash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+      }
+
+      float lNoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(lHash(i), lHash(i + vec2(1.0, 0.0)), u.x),
+          mix(lHash(i + vec2(0.0, 1.0)), lHash(i + vec2(1.0, 1.0)), u.x),
+          u.y
+        );
+      }
+
+      void main() {
+        vec2 flowUv = vec2(vUv.x * 3.5, vUv.y * 10.0 - uTime * 1.15);
+        float n1 = lNoise(flowUv);
+        float n2 = lNoise(flowUv * 2.1 + vec2(uTime * 0.25, -uTime * 0.75));
+        float magma = n1 * 0.62 + n2 * 0.38;
+
+        // Hot gold-white center channel, fiery orange mid, cooled basalt crust edges
+        float edgeCool = abs(vUv.x - 0.5) * 2.0;
+        float heat = clamp(magma * 1.15 - edgeCool * 0.42 + 0.12 * sin(uTime * 3.4 + vWorldPos.y * 0.4), 0.0, 1.0);
+
+        vec3 crustCol = vec3(0.24, 0.06, 0.03);
+        vec3 redMagma = vec3(1.18, 0.24, 0.03);
+        vec3 goldCore = vec3(1.85, 0.92, 0.18);
+
+        vec3 col = mix(crustCol, redMagma, smoothstep(0.18, 0.48, heat));
+        col = mix(col, goldCore, smoothstep(0.56, 0.86, heat));
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+}
+
+// ============================================================================
+// STYLIZED CASCADE WATERFALL & ELEVATED POND SHADER (BotW / Short Hike)
+// ============================================================================
+
+export function createCascadeWaterMaterial(
+  timeUniform: { value: number },
+  isWaterfall = false,
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: timeUniform,
+      uIsWaterfall: { value: isWaterfall ? 1.0 : 0.0 },
+      uShallowCol: { value: new THREE.Color(0x52e6dc) },
+      uMidCol: { value: new THREE.Color(0x22a6c4) },
+      uFoamCol: { value: new THREE.Color(0xeefcff) },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      varying vec3 vWorldPos;
+      void main() {
+        vUv = uv;
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform float uIsWaterfall;
+      uniform vec3 uShallowCol;
+      uniform vec3 uMidCol;
+      uniform vec3 uFoamCol;
+
+      varying vec2 vUv;
+      varying vec3 vWorldPos;
+
+      float wHash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+      }
+
+      float wNoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(wHash(i), wHash(i + vec2(1.0, 0.0)), u.x),
+          mix(wHash(i + vec2(0.0, 1.0)), wHash(i + vec2(1.0, 1.0)), u.x),
+          u.y
+        );
+      }
+
+      void main() {
+        if (uIsWaterfall > 0.5) {
+          // Vertical cel-shaded rushing waterfall ribbons with crest & plunge foam
+          vec2 flowA = vec2(vUv.x * 5.2, vUv.y * 2.8 + uTime * 2.1);
+          vec2 flowB = vec2(vUv.x * 10.5 + 2.3, vUv.y * 4.5 + uTime * 3.0);
+          float streak = wNoise(flowA) * 0.65 + wNoise(flowB) * 0.35;
+          float foamBand = smoothstep(0.60, 0.76, streak);
+          float topFoam = smoothstep(0.74, 0.96, vUv.y);
+          float botFoam = 1.0 - smoothstep(0.02, 0.24, vUv.y);
+          float sideFade = smoothstep(0.0, 0.14, vUv.x) * (1.0 - smoothstep(0.86, 1.0, vUv.x));
+
+          vec3 body = mix(uMidCol, uShallowCol, smoothstep(0.25, 0.75, streak));
+          float totalFoam = clamp(foamBand * 0.78 + topFoam * 0.65 + botFoam * 0.72, 0.0, 1.0);
+          vec3 col = mix(body, uFoamCol, totalFoam);
+          float alpha = sideFade * (0.76 + totalFoam * 0.2);
+          gl_FragColor = vec4(col, alpha);
+        } else {
+          // Elevated crystal pond / river pool with concentric shoreline foam & caustics
+          vec2 centered = (vUv - 0.5) * 2.0;
+          float r = length(centered);
+          if (r > 1.0) discard;
+
+          vec2 uvA = vWorldPos.xz * 0.22 + vec2(uTime * 0.24, uTime * 0.16);
+          vec2 uvB = vWorldPos.xz * 0.38 + vec2(-uTime * 0.18, uTime * 0.22);
+          float n = wNoise(uvA) * 0.55 + wNoise(uvB) * 0.45;
+          float caustic = smoothstep(0.64, 0.84, n);
+          float rimWave = smoothstep(0.74, 0.92, r + sin(uTime * 2.4 + atan(centered.y, centered.x) * 4.0) * 0.04);
+
+          vec3 col = mix(uMidCol, uShallowCol, smoothstep(0.2, 0.82, r) * 0.75 + caustic * 0.35);
+          col = mix(col, uFoamCol, clamp(rimWave * 0.75 + caustic * 0.22, 0.0, 0.88));
+          float alpha = (1.0 - smoothstep(0.88, 1.0, r)) * (0.84 + rimWave * 0.12);
+          gl_FragColor = vec4(col, alpha);
+        }
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
   });
 }
 

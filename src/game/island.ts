@@ -3,7 +3,10 @@ import { getGraphicsPreset, getRouteRuneGlowTarget, type WaystoneRouteId } from 
 import {
   applyFoliageWindAndRimShader,
   applyGrassWindAndBendShader,
+  applyStylizedTerrainShader,
   computeBiomeRainIntensity,
+  createCascadeWaterMaterial,
+  createLavaFlowMaterial,
   createOceanWaterMaterial,
   createVolumetricShaftMaterial,
   generateSurfaceMaps,
@@ -21,8 +24,10 @@ import {
   SEA_LEVEL,
   SIGNPOST_COORDS,
   VISTA_LOOKOUTS,
+  WATER_POOLS,
   fbm2D,
   getPathMask,
+  getSlopeDegrees,
   getTerrainHeight,
   getTerrainNormalTuple,
   isInFloraKeepOut,
@@ -31,7 +36,7 @@ import {
   smoothstep,
   valueNoise2D,
 } from './terrain';
-import type { GraphicsQuality, Vec3Like, ZoneId } from './types';
+import type { GraphicsQuality, PlatformBox, Vec3Like, ZoneId } from './types';
 
 export interface UnifiedIslandOptions {
   castShadows?: boolean;
@@ -56,6 +61,7 @@ export interface UnifiedIslandController {
   group: THREE.Group;
   terrainMesh: THREE.Mesh;
   oceanMesh: THREE.Mesh;
+  platforms: PlatformBox[];
   lights: {
     volcanoLight: THREE.PointLight;
     caveLight: THREE.PointLight;
@@ -83,41 +89,6 @@ export function getTerrainNormal(
 ): THREE.Vector3 {
   const [nx, ny, nz] = getTerrainNormalTuple(x, z);
   return target.set(nx, ny, nz);
-}
-
-function createWaterfallFlowTexture(): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = 128;
-  c.height = 256;
-  const ctx = c.getContext('2d')!;
-
-  const grad = ctx.createLinearGradient(0, 0, 128, 0);
-  grad.addColorStop(0, '#55d2f2');
-  grad.addColorStop(0.5, '#99f0ff');
-  grad.addColorStop(1, '#55d2f2');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 128, 256);
-
-  // Flowing white foam streaks
-  for (let i = 0; i < 26; i++) {
-    const x = ((i * 37) % 116) + 6;
-    const y = (i * 53) % 256;
-    const h = 28 + (i % 4) * 18;
-    const w = 3 + (i % 3) * 2.5;
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(240, 252, 255, 0.72)' : 'rgba(186, 244, 255, 0.45)';
-    ctx.fillRect(x, y, w, h);
-    if (y + h > 256) {
-      ctx.fillRect(x, 0, w, y + h - 256);
-    }
-  }
-
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(1, 2.2);
-  tex.needsUpdate = true;
-  return tex;
 }
 
 function createSoftRadialTexture(
@@ -156,7 +127,6 @@ function createWoodenSignTexture(labelAz: string, accentHex: string): THREE.Canv
   ctx.fillStyle = woodGrad;
   ctx.fillRect(0, 0, 512, 144);
 
-  // Subtle wood grain
   ctx.strokeStyle = 'rgba(34, 18, 8, 0.34)';
   ctx.lineWidth = 3;
   for (let y = 14; y < 144; y += 18) {
@@ -166,12 +136,10 @@ function createWoodenSignTexture(labelAz: string, accentHex: string): THREE.Canv
     ctx.stroke();
   }
 
-  // Carved inner frame
   ctx.strokeStyle = accentHex;
   ctx.lineWidth = 4;
   ctx.strokeRect(12, 12, 488, 120);
 
-  // Direction chevron on the right side
   ctx.fillStyle = accentHex;
   ctx.beginPath();
   ctx.moveTo(436, 44);
@@ -181,7 +149,6 @@ function createWoodenSignTexture(labelAz: string, accentHex: string): THREE.Canv
   ctx.closePath();
   ctx.fill();
 
-  // High-contrast Azerbaijani signboard text
   ctx.font = '700 42px "Plus Jakarta Sans", -apple-system, sans-serif';
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
@@ -196,10 +163,6 @@ function createWoodenSignTexture(labelAz: string, accentHex: string): THREE.Canv
   return tex;
 }
 
-/**
- * Procedural 3-blade crossed grass tuft (9 triangles total, base at y=0,
- * tapered tips at y=0.58..0.72, slight outward curve, soft upward-biased normals).
- */
 function createGrassTuftGeometry(): THREE.BufferGeometry {
   const bladeSpecs: ReadonlyArray<{
     yaw: number;
@@ -225,7 +188,6 @@ function createGrassTuftGeometry(): THREE.BufferGeometry {
     const spec = bladeSpecs[b];
     const cosY = Math.cos(spec.yaw);
     const sinY = Math.sin(spec.yaw);
-    // Blade tangent (width axis) and outward normal axis in XZ plane
     const tx = cosY;
     const tz = -sinY;
     const ox = sinY;
@@ -233,12 +195,11 @@ function createGrassTuftGeometry(): THREE.BufferGeometry {
 
     const baseV = b * 5;
     const localPts: ReadonlyArray<[number, number, number, number]> = [
-      // [lateral, height, outward, aoShade]
-      [-spec.baseWidth, 0.0, spec.baseOffset, 0.66],
-      [spec.baseWidth, 0.0, spec.baseOffset, 0.66],
-      [-spec.midWidth, spec.height * 0.54, spec.baseOffset + spec.leanMid, 0.9],
-      [spec.midWidth, spec.height * 0.54, spec.baseOffset + spec.leanMid, 0.9],
-      [0.0, spec.height, spec.baseOffset + spec.leanTip, 1.08],
+      [-spec.baseWidth, 0.0, spec.baseOffset, 0.68],
+      [spec.baseWidth, 0.0, spec.baseOffset, 0.68],
+      [-spec.midWidth, spec.height * 0.54, spec.baseOffset + spec.leanMid, 0.92],
+      [spec.midWidth, spec.height * 0.54, spec.baseOffset + spec.leanMid, 0.92],
+      [0.0, spec.height, spec.baseOffset + spec.leanTip, 1.1],
     ];
 
     for (let k = 0; k < 5; k++) {
@@ -248,7 +209,6 @@ function createGrassTuftGeometry(): THREE.BufferGeometry {
       positions[vi * 3 + 1] = py;
       positions[vi * 3 + 2] = tz * lat + oz * out;
 
-      // Soft upward-biased normals for seamless meadow lighting without crossed-plane seams
       const outWeight = k < 2 ? 0.32 : k < 4 ? 0.22 : 0.08;
       const nx = ox * outWeight;
       const ny = 1.0;
@@ -264,7 +224,6 @@ function createGrassTuftGeometry(): THREE.BufferGeometry {
       colors[vi * 3 + 2] = shade * (0.96 - t * 0.1);
     }
 
-    // 3 triangles per blade (9 triangles total)
     indices.push(baseV, baseV + 1, baseV + 3);
     indices.push(baseV, baseV + 3, baseV + 2);
     indices.push(baseV + 2, baseV + 3, baseV + 4);
@@ -279,11 +238,6 @@ function createGrassTuftGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
-/**
- * Lightweight dependency-free BufferGeometry merger for stylized composite meshes.
- * Preserves position, normal, color (defaults to white), and optional UV attributes,
- * and disposes all source part geometries after copying.
- */
 function mergeStylizedGeometries(
   parts: THREE.BufferGeometry[],
   includeUv = false,
@@ -365,11 +319,6 @@ function mergeStylizedGeometries(
   return merged;
 }
 
-/**
- * Storybook multi-lobe billowing crown for Ancient Mossy Oak & Autumn Canopy trees.
- * Built from 4 asymmetrically clustered, squashed & organically displaced Icosahedron(r, 1)
- * puffs with painterly blended normals and bottom-to-top + cavity AO vertex colors.
- */
 function createBillowingCanopyGeometry(): THREE.BufferGeometry {
   const puffs: ReadonlyArray<{
     r: number;
@@ -381,13 +330,9 @@ function createBillowingCanopyGeometry(): THREE.BufferGeometry {
     oz: number;
     phase: number;
   }> = [
-    // Grand sunlit central-top dome
     { r: 2.15, sx: 1.22, sy: 0.84, sz: 1.18, ox: 0.0, oy: 5.52, oz: 0.0, phase: 0.4 },
-    // Wide East-South billowing lobe
     { r: 1.68, sx: 1.18, sy: 0.78, sz: 1.12, ox: 1.44, oy: 4.24, oz: 0.56, phase: 1.9 },
-    // Wide West-South billowing lobe
     { r: 1.65, sx: 1.16, sy: 0.8, sz: 1.14, ox: -1.28, oy: 4.44, oz: 0.92, phase: 3.3 },
-    // North-West back-mid lobe
     { r: 1.6, sx: 1.18, sy: 0.78, sz: 1.14, ox: -0.18, oy: 4.34, oz: -1.42, phase: 4.8 },
   ];
 
@@ -426,7 +371,6 @@ function createBillowingCanopyGeometry(): THREE.BufferGeometry {
       const py = pos.getY(i);
       const pz = pos.getZ(i);
 
-      // Blend faceted face normal 58% toward smooth radial puff normal for painted storybook shading
       const rx = px - spec.ox;
       const ry = (py - spec.oy) * 1.2;
       const rz = pz - spec.oz;
@@ -437,15 +381,14 @@ function createBillowingCanopyGeometry(): THREE.BufferGeometry {
       const nLen = Math.hypot(nx, ny, nz) || 1;
       norm.setXYZ(i, nx / nLen, ny / nLen, nz / nLen);
 
-      // Bottom-to-top + inner cavity AO: cool deep forest shade underneath, warm sunlit top
       const tY = THREE.MathUtils.clamp((py - minY) / spanY, 0, 1);
       const coreDist = Math.hypot(px, (py - 4.4) * 0.85, pz);
       const cavityAo = 0.84 + smoothstep(0.6, 2.3, coreDist) * 0.16;
-      const shade = (0.5 + 0.65 * Math.pow(tY, 0.82)) * cavityAo;
+      const shade = (0.52 + 0.64 * Math.pow(tY, 0.82)) * cavityAo;
 
       vColors[i * 3] = shade * (0.85 + tY * 0.27);
-      vColors[i * 3 + 1] = shade * (0.95 + tY * 0.12);
-      vColors[i * 3 + 2] = shade * (1.1 - tY * 0.22);
+      vColors[i * 3 + 1] = shade * (0.96 + tY * 0.12);
+      vColors[i * 3 + 2] = shade * (1.08 - tY * 0.22);
     }
 
     g.setAttribute('color', new THREE.BufferAttribute(vColors, 3));
@@ -455,13 +398,8 @@ function createBillowingCanopyGeometry(): THREE.BufferGeometry {
   return mergeStylizedGeometries(parts, false);
 }
 
-/**
- * Gnarled flared oak trunk with mossy root buttresses and 3 upper forked boughs
- * reaching up into the billowing canopy lobes. Preserves UV for bark normal/roughness maps.
- */
 function createGnarledOakTrunkGeometry(): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
-
   const mainTrunk = new THREE.CylinderGeometry(0.32, 0.74, 4.35, 7, 4);
   mainTrunk.translate(0, 2.175, 0);
   const pos = mainTrunk.attributes.position;
@@ -474,7 +412,6 @@ function createGnarledOakTrunkGeometry(): THREE.BufferGeometry {
     const t = THREE.MathUtils.clamp(y / 4.35, 0, 1);
     const angle = Math.atan2(z, x);
 
-    // Flared root buttresses at base
     if (t < 0.34) {
       const rootT = 1 - t / 0.34;
       const flare = 1 + rootT * rootT * (0.38 + 0.24 * Math.cos(angle * 4 + 0.35));
@@ -482,12 +419,10 @@ function createGnarledOakTrunkGeometry(): THREE.BufferGeometry {
       z *= flare;
     }
 
-    // Subtle organic gnarled S-bend
     x += Math.sin(t * Math.PI * 1.15) * 0.24;
     z += Math.sin(t * Math.PI * 0.85 + 0.9) * 0.15;
     pos.setXYZ(i, x, y, z);
 
-    // Mossy root collar at base, warm bark mid-trunk, canopy shadow under crown
     const mossMix = (1 - smoothstep(0.0, 1.18, y)) * 0.62;
     const crownShade = smoothstep(2.9, 4.35, y) * 0.28;
     const baseShade = 1 - crownShade;
@@ -499,7 +434,6 @@ function createGnarledOakTrunkGeometry(): THREE.BufferGeometry {
   mainTrunk.setAttribute('color', new THREE.BufferAttribute(vCol, 3));
   parts.push(mainTrunk);
 
-  // 3 gnarled upper forked boughs anchoring into canopy lobes
   const boughSpecs: ReadonlyArray<{ rotX: number; rotZ: number; ox: number; oy: number; oz: number }> = [
     { rotX: 0.2, rotZ: -0.64, ox: 0.62, oy: 3.68, oz: 0.26 },
     { rotX: 0.34, rotZ: 0.56, ox: -0.56, oy: 3.82, oz: 0.4 },
@@ -526,10 +460,6 @@ function createGnarledOakTrunkGeometry(): THREE.BufferGeometry {
   return mergeStylizedGeometries(parts, true);
 }
 
-/**
- * Volcanic Charred Tree ("Vulkan Ağacı"): twisted dark charcoal forked deadwood trunk
- * paired with subtle glowing ember-orange leaf tufts perched on the branch tips.
- */
 function createVolcanicTreeGeometries(): {
   trunkGeo: THREE.BufferGeometry;
   emberTuftsGeo: THREE.BufferGeometry;
@@ -551,7 +481,6 @@ function createVolcanicTreeGeometries(): {
     const rz = x * sinT + z * cosT + Math.cos(t * Math.PI * 1.1) * 0.22;
     mp.setXYZ(i, rx, y, rz);
 
-    // Dark charcoal bark with faint ember-singed warm highlights on upper bends
     const singe = smoothstep(0.65, 1.0, t) * 0.32;
     mc[i * 3] = 0.72 + singe * 0.6;
     mc[i * 3 + 1] = 0.68 + singe * 0.22;
@@ -586,7 +515,6 @@ function createVolcanicTreeGeometries(): {
     branch.translate(fs.ox, fs.oy, fs.oz);
     trunkParts.push(branch);
 
-    // Clustered glowing ember-orange leaf tuft at each jagged branch tip
     const tuftMain = new THREE.IcosahedronGeometry(0.46, 0);
     tuftMain.scale(1.18, 0.78, 1.12);
     tuftMain.translate(fs.tipX, fs.tipY, fs.tipZ);
@@ -604,10 +532,6 @@ function createVolcanicTreeGeometries(): {
   };
 }
 
-/**
- * Chiseled organic boulder geometry with optional mossy green top cap
- * ("Mamırlı Meşə Qayası") baked into vertex colors.
- */
 function createBoulderGeometry(mossyCap: boolean): THREE.BufferGeometry {
   const geo = new THREE.DodecahedronGeometry(1, 0);
   const pos = geo.attributes.position;
@@ -625,10 +549,10 @@ function createBoulderGeometry(mossyCap: boolean): THREE.BufferGeometry {
 
   const norm = geo.attributes.normal;
   const vColors = new Float32Array(pos.count * 3);
-  const cStone = new THREE.Color(mossyCap ? 0x7c8078 : 0x677270);
-  const cStoneUnder = new THREE.Color(mossyCap ? 0x545952 : 0x434d4f);
-  const cMoss = new THREE.Color(0x5b8c3e);
-  const cMossBright = new THREE.Color(0x74a64a);
+  const cStone = new THREE.Color(mossyCap ? 0x82877e : 0x6b7673);
+  const cStoneUnder = new THREE.Color(mossyCap ? 0x565c54 : 0x454f52);
+  const cMoss = new THREE.Color(0x5da042);
+  const cMossBright = new THREE.Color(0x7dbb4c);
   const tmp = new THREE.Color();
 
   for (let i = 0; i < pos.count; i++) {
@@ -658,9 +582,6 @@ function createBoulderGeometry(mossyCap: boolean): THREE.BufferGeometry {
   return geo;
 }
 
-/**
- * Glowing cyan-teal hexagonal crystal spike cluster for Chapter 3 "Mağara Büllur Qayası".
- */
 function createCrystalSpikeClusterGeometry(): THREE.BufferGeometry {
   const specs: ReadonlyArray<{
     rBot: number;
@@ -697,9 +618,6 @@ function createCrystalSpikeClusterGeometry(): THREE.BufferGeometry {
   return mergeStylizedGeometries(parts, false);
 }
 
-/**
- * Glowing cracked magma seam bands hugging Chapter 4 "Vulkan Bazalt Daşı" boulders.
- */
 function createMagmaSeamGeometry(): THREE.BufferGeometry {
   const ring1 = new THREE.TorusGeometry(0.95, 0.075, 4, 9);
   ring1.rotateX(Math.PI * 0.42);
@@ -713,25 +631,16 @@ function createMagmaSeamGeometry(): THREE.BufferGeometry {
   return mergeStylizedGeometries([ring1, ring2], false);
 }
 
-/**
- * Paired V-wing stylized butterfly silhouette (8 triangles, double-sided).
- * Wings tilt upward ~38 deg so scaleX/scaleY modulation produces crisp flapping.
- */
 function createButterflyGeometry(): THREE.BufferGeometry {
   const positions = new Float32Array([
-    // Central body spine
-    0.0, 0.0, 0.14, // 0: front thorax
-    0.0, 0.0, -0.14, // 1: rear abdomen
-    // Right forewing (0, 2, 3) & (0, 3, 1)
-    0.28, 0.22, 0.18, // 2: right forewing tip
-    0.22, 0.17, -0.02, // 3: right mid-edge
-    // Right hindwing (1, 3, 4)
-    0.16, 0.12, -0.2, // 4: right hindwing tip
-    // Left forewing
-    -0.28, 0.22, 0.18, // 5: left forewing tip
-    -0.22, 0.17, -0.02, // 6: left mid-edge
-    // Left hindwing
-    -0.16, 0.12, -0.2, // 7: left hindwing tip
+    0.0, 0.0, 0.14,
+    0.0, 0.0, -0.14,
+    0.28, 0.22, 0.18,
+    0.22, 0.17, -0.02,
+    0.16, 0.12, -0.2,
+    -0.28, 0.22, 0.18,
+    -0.22, 0.17, -0.02,
+    -0.16, 0.12, -0.2,
   ]);
 
   const colors = new Float32Array([
@@ -763,19 +672,16 @@ function createButterflyGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
-/**
- * Sleek swept V-wing soaring island bird silhouette (6 triangles, double-sided).
- */
 function createBirdGeometry(): THREE.BufferGeometry {
   const positions = new Float32Array([
-    0.0, 0.02, 0.56, // 0: beak/nose
-    0.0, -0.03, -0.52, // 1: tail tip
-    0.58, 0.18, 0.04, // 2: right mid-wing
-    1.22, 0.06, -0.34, // 3: right wingtip
-    0.22, 0.0, -0.28, // 4: right trailing root
-    -0.58, 0.18, 0.04, // 5: left mid-wing
-    -1.22, 0.06, -0.34, // 6: left wingtip
-    -0.22, 0.0, -0.28, // 7: left trailing root
+    0.0, 0.02, 0.56,
+    0.0, -0.03, -0.52,
+    0.58, 0.18, 0.04,
+    1.22, 0.06, -0.34,
+    0.22, 0.0, -0.28,
+    -0.58, 0.18, 0.04,
+    -1.22, 0.06, -0.34,
+    -0.22, 0.0, -0.28,
   ]);
 
   const colors = new Float32Array([
@@ -807,16 +713,13 @@ function createBirdGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
-/**
- * Gently cupped stylized forest leaf (4 triangles, double-sided) for drifting golden leaves.
- */
 function createDriftingLeafGeometry(): THREE.BufferGeometry {
   const positions = new Float32Array([
-    0.0, 0.02, 0.24, // 0: tip
-    0.13, 0.04, 0.02, // 1: right edge
-    0.0, -0.02, 0.0, // 2: center vein
-    -0.13, 0.04, 0.02, // 3: left edge
-    0.0, 0.02, -0.22, // 4: stem base
+    0.0, 0.02, 0.24,
+    0.13, 0.04, 0.02,
+    0.0, -0.02, 0.0,
+    -0.13, 0.04, 0.02,
+    0.0, 0.02, -0.22,
   ]);
   const indices = [
     0, 1, 2,
@@ -850,11 +753,13 @@ export function buildUnifiedIsland(
 ): UnifiedIslandController {
   const castShadows = options.castShadows ?? true;
   const terrainSegments = options.terrainSegments ?? 210;
-  const treeCount = options.treeCount ?? 760;
-  const maxGrassCount = Math.max(0, Math.floor(options.maxGrassCount ?? 3200));
+  // Strictly curated framing-only trees (never scatter a sprawling flat empty forest!)
+  const treeCount = Math.min(options.treeCount ?? 220, 240);
+  const maxGrassCount = Math.max(0, Math.floor(options.maxGrassCount ?? 2400));
 
   const group = new THREE.Group();
-  group.name = 'UnifiedMountainIsland';
+  group.name = 'UnifiedDioramaIsland';
+  const platforms: PlatformBox[] = [];
 
   const geometries: THREE.BufferGeometry[] = [];
   const materials: THREE.Material[] = [];
@@ -878,15 +783,15 @@ export function buildUnifiedIsland(
   // Procedural terrain micro-detail + normal + roughness + crevice AO map pack
   const terrainMaps = generateSurfaceMaps({
     size: 256,
-    repeatX: 68,
-    repeatY: 68,
+    repeatX: 48,
+    repeatY: 48,
     anisotropy: maxAniso,
-    normalStrength: 2.85,
-    roughnessMin: 0.66,
+    normalStrength: 2.6,
+    roughnessMin: 0.68,
     roughnessMax: 0.96,
-    aoStrength: 0.56,
+    aoStrength: 0.52,
     includeMicroAlbedo: true,
-    albedoTintA: [204, 212, 198],
+    albedoTintA: [212, 220, 206],
     albedoTintB: [255, 255, 250],
     heightFn: (u, v) => {
       const macro = tileableFbm(u, v, 6, 4, 107);
@@ -895,7 +800,6 @@ export function buildUnifiedIsland(
     },
   });
 
-  // Procedural bark & stone normal/roughness maps for instanced conifers & rocks
   const treeBarkMaps = generateSurfaceMaps({
     size: 64,
     repeatX: 2,
@@ -923,12 +827,13 @@ export function buildUnifiedIsland(
     heightFn: (u, v) => tileableFbm(u, v, 6, 3, 173),
   });
 
-  // Terrain mesh
+  // =========================================================================
+  // 0. STEPPED DIORAMA TERRAIN MESH + CEL-SHADED STRATA & LAVA SHADER
+  // =========================================================================
   const terrainGeo = trackGeo(
     new THREE.PlaneGeometry(ISLAND_SIZE, ISLAND_SIZE, terrainSegments, terrainSegments),
   );
   terrainGeo.rotateX(-Math.PI / 2);
-  // Copy UV to UV2 so Three.js aoMap binds cleanly on terrain
   terrainGeo.setAttribute('uv2', terrainGeo.attributes.uv);
 
   const posAttr = terrainGeo.attributes.position;
@@ -942,117 +847,121 @@ export function buildUnifiedIsland(
   const normAttr = terrainGeo.attributes.normal;
   const colors = new Float32Array(posAttr.count * 3);
 
-  const cOceanFloor = new THREE.Color(0x134a5e);
-  const cPlungeBed = new THREE.Color(0x0d5c70);
-  const cPlungeRim = new THREE.Color(0x2899a8);
-  const cSand = new THREE.Color(0xd8c18b);
-  const cGrass = new THREE.Color(0x447539);
-  const cGrassBright = new THREE.Color(0x629642);
-  const cGrassSunPool = new THREE.Color(0x88b84c);
-  const cGrassShadePool = new THREE.Color(0x295432);
-  const cPath = new THREE.Color(0xc49c68);
-  const cPathMossEdge = new THREE.Color(0x7c8f4c);
-  const cCliff = new THREE.Color(0x63675f);
-  const cCliffMoss = new THREE.Color(0x486e3d);
-  const cVolcanoDark = new THREE.Color(0x382d2f);
-  const cVolcanoWarm = new THREE.Color(0x4d3735);
-  const cLavaCrack = new THREE.Color(0xf0541e);
-  const cCaveFloor = new THREE.Color(0x243849);
-  const cAoShadow = new THREE.Color(0x1c2b29);
+  const cOceanFloor = new THREE.Color(0x165e73);
+  const cPlungeBed = new THREE.Color(0x12738a);
+  const cPlungeRim = new THREE.Color(0x32b5bf);
+  const cSand = new THREE.Color(0xe6cf92);
+  const cGrass = new THREE.Color(0x4d8c3c);
+  const cGrassBright = new THREE.Color(0x6db047);
+  const cGrassSunPool = new THREE.Color(0x8fcb54);
+  const cGrassShadePool = new THREE.Color(0x326938);
+  const cPath = new THREE.Color(0xd2a96c);
+  const cPathMossEdge = new THREE.Color(0x829c4e);
+  const cCliff = new THREE.Color(0x6e6a61);
+  const cCliffMoss = new THREE.Color(0x4e7c3e);
+  const cVolcanoDark = new THREE.Color(0x382e31);
+  const cVolcanoWarm = new THREE.Color(0x523b38);
+  const cLavaCrack = new THREE.Color(0xf56222);
+  const cCaveFloor = new THREE.Color(0x47575e);
+  const cAoShadow = new THREE.Color(0x1f2e2c);
   const tmpColor = new THREE.Color();
   const tmpVolcano = new THREE.Color();
 
   const plungeX = -36 + CH2_SHIFT.x;
   const plungeZ = -48 + CH2_SHIFT.z;
+  const caveCenterX = LANDMARKS.chapter3.caveCenter.x;
+  const caveCenterZ = LANDMARKS.chapter3.caveCenter.z;
 
   for (let i = 0; i < posAttr.count; i++) {
     const vx = posAttr.getX(i);
     const vy = posAttr.getY(i);
     const vz = posAttr.getZ(i);
     const slope = 1 - normAttr.getY(i);
-    const vDist = Math.hypot(vx, vz + 4);
+    const vDist = Math.hypot(vx, vz + 8);
     const plungeDist = Math.hypot(vx - plungeX, vz - plungeZ);
-    const nVal = valueNoise2D(vx * 0.075, vz * 0.075);
-    const nMicro = valueNoise2D(vx * 0.24 + 19.3, vz * 0.24 - 11.7);
-    // Sun-dappled clearing mottling: gentle warm golden-green light pools vs cool canopy shade pools
-    const dappleFbm = THREE.MathUtils.clamp(fbm2D(vx * 0.036 + 4.2, vz * 0.036 - 2.7, 3) * 0.65 + 0.5, 0, 1);
-    const dappleFine = valueNoise2D(vx * 0.135 - 7.1, vz * 0.135 + 5.8);
-    const dapple = dappleFbm * 0.68 + dappleFine * 0.32;
+    const nVal = valueNoise2D(vx * 0.085, vz * 0.085);
+    const nMicro = valueNoise2D(vx * 0.25 + 19.3, vz * 0.25 - 11.7);
+    const dappleFbm = THREE.MathUtils.clamp(fbm2D(vx * 0.042 + 4.2, vz * 0.042 - 2.7, 3) * 0.65 + 0.5, 0, 1);
+    const dapple = dappleFbm * 0.7 + valueNoise2D(vx * 0.14 - 7.1, vz * 0.14 + 5.8) * 0.3;
 
-    if (vy < -1.2) {
+    if (vy < -1.0) {
       tmpColor.copy(cOceanFloor);
-      if (plungeDist < 24) {
-        tmpColor.lerp(cPlungeBed, (1 - smoothstep(8, 24, plungeDist)) * 0.92);
-      }
-    } else if (vy < 1.9) {
-      tmpColor.copy(cOceanFloor).lerp(cSand, smoothstep(-1.2, 1.9, vy));
       if (plungeDist < 22) {
-        const pBlend = 1 - smoothstep(7, 22, plungeDist);
+        tmpColor.lerp(cPlungeBed, (1 - smoothstep(6, 22, plungeDist)) * 0.92);
+      }
+    } else if (vy < 2.0) {
+      tmpColor.copy(cOceanFloor).lerp(cSand, smoothstep(-1.0, 1.85, vy));
+      if (plungeDist < 20) {
+        const pBlend = 1 - smoothstep(6, 20, plungeDist);
         tmpColor.lerp(vy < 0.35 ? cPlungeBed : cPlungeRim, pBlend * 0.85);
       }
     } else {
-      // Rich sunlit mossy emerald base + sun-dappled golden-green / cool shade mottling
       tmpColor.copy(cGrass).lerp(cGrassBright, nVal * 0.55 + nMicro * 0.28);
-      if (dapple > 0.56) {
-        tmpColor.lerp(cGrassSunPool, smoothstep(0.56, 0.88, dapple) * 0.52);
+      if (dapple > 0.55) {
+        tmpColor.lerp(cGrassSunPool, smoothstep(0.55, 0.88, dapple) * 0.48);
       } else if (dapple < 0.44) {
-        tmpColor.lerp(cGrassShadePool, smoothstep(0.44, 0.14, dapple) * 0.56);
+        tmpColor.lerp(cGrassShadePool, smoothstep(0.44, 0.14, dapple) * 0.46);
       }
 
-      // Warm golden-ochre forest paths with soft mossy trail edges
+      // Warm golden ochre footpaths with mossy margins
       const pathMask = getPathMask(vx, vz);
-      if (pathMask > 0.01 && vy > 2.2 && vy < 24) {
+      if (pathMask > 0.01 && vy > 2.2 && vy < 27) {
         const edgeBand = smoothstep(0.02, 0.32, pathMask) * (1 - smoothstep(0.38, 0.72, pathMask));
         if (edgeBand > 0.01) {
-          tmpColor.lerp(cPathMossEdge, edgeBand * 0.58);
+          tmpColor.lerp(cPathMossEdge, edgeBand * 0.55);
         }
-        const centerPath = smoothstep(0.18, 0.74, pathMask);
+        const centerPath = smoothstep(0.18, 0.72, pathMask);
         if (centerPath > 0.01) {
-          tmpColor.lerp(cPath, centerPath * (0.84 + nMicro * 0.12));
+          tmpColor.lerp(cPath, centerPath * (0.86 + nMicro * 0.1));
         }
       }
 
-      // Richer mossy cliffs: mossy ledges on moderate slopes, weathered stone on sheer rock
-      const cliffMask = smoothstep(0.14, 0.36, slope);
+      // Crisp cliff faces paired with mossy lip accent
+      const cliffMask = smoothstep(0.16, 0.36, slope);
       if (cliffMask > 0.01) {
-        const mossLedge = (1 - smoothstep(0.22, 0.42, slope)) * (0.55 + nVal * 0.45);
-        tmpColor.lerp(cCliffMoss, cliffMask * mossLedge * 0.65);
-        tmpColor.lerp(cCliff, cliffMask * (1 - mossLedge * 0.48));
+        const mossLedge = (1 - smoothstep(0.22, 0.4, slope)) * (0.52 + nVal * 0.48);
+        tmpColor.lerp(cCliffMoss, cliffMask * mossLedge * 0.55);
+        tmpColor.lerp(cCliff, cliffMask * (1 - mossLedge * 0.42));
       }
 
-      // Cooler turquoise tint along plunge pool rocky banks
-      if (plungeDist < 22 && vy < 4.5) {
-        tmpColor.lerp(cPlungeRim, (1 - smoothstep(8, 22, plungeDist)) * (1 - smoothstep(1.9, 4.5, vy)) * 0.45);
+      // Turquoise tint along elevated water pool beds & banks
+      for (let pi = 0; pi < WATER_POOLS.length; pi++) {
+        const wp = WATER_POOLS[pi];
+        const nd = Math.hypot((vx - wp.x) / (wp.radiusX + 2.2), (vz - wp.z) / (wp.radiusZ + 2.2));
+        if (nd < 1.0 && vy < wp.surfaceY + 0.9) {
+          tmpColor.lerp(vy < wp.surfaceY ? cPlungeBed : cPlungeRim, (1 - nd) * 0.75);
+        }
       }
 
-      const caveDist = Math.hypot(vx - (64 + CH3_SHIFT.x), vz - (44 + CH3_SHIFT.z));
-      if (caveDist < 24) {
-        tmpColor.lerp(cCaveFloor, (1 - smoothstep(10, 24, caveDist)) * 0.86);
+      // Chapter 3 Ancient Stone Amphitheater paved slate arena floor
+      const caveDist = Math.hypot(vx - caveCenterX, vz - caveCenterZ);
+      if (caveDist < 20.5) {
+        tmpColor.lerp(cCaveFloor, (1 - smoothstep(13.5, 20.5, caveDist)) * 0.85);
       }
 
-      // Deeper obsidian volcanic basalt (0x382d2f..0x4d3735) with glowing magma fissures
-      const volcanoMask = smoothstep(20, 40, vy) * (1 - smoothstep(36, 66, vDist));
+      // Towering Volcano basalt & glowing magma cracks
+      const volcanoMask = smoothstep(16, 34, vy) * (1 - smoothstep(28, 52, vDist));
       if (volcanoMask > 0.01) {
         tmpVolcano.copy(cVolcanoDark).lerp(cVolcanoWarm, nVal * 0.65 + nMicro * 0.35);
         tmpColor.lerp(tmpVolcano, volcanoMask * 0.95);
-        const crack = smoothstep(0.74, 0.9, ridged2D(vx * 0.1, vz * 0.1, 2));
-        if (vy > 36 && crack > 0.05) {
-          tmpColor.lerp(cLavaCrack, crack * volcanoMask * 0.9);
+        const crack = smoothstep(0.75, 0.9, ridged2D(vx * 0.11, vz * 0.11, 2));
+        if (vy > 34 && crack > 0.05) {
+          tmpColor.lerp(cLavaCrack, crack * volcanoMask * 0.85);
         }
       }
 
-      // Baked Ambient Occlusion: darken concave valleys, steep cliff bases & under Ancient Tree canopy
+      // Baked crease AO in concave terraces & under Hub Ancient Oak
       const avgSurround =
-        (getTerrainHeight(vx + 3.6, vz) +
-          getTerrainHeight(vx - 3.6, vz) +
-          getTerrainHeight(vx, vz + 3.6) +
-          getTerrainHeight(vx, vz - 3.6)) *
+        (getTerrainHeight(vx + 3.0, vz) +
+          getTerrainHeight(vx - 3.0, vz) +
+          getTerrainHeight(vx, vz + 3.0) +
+          getTerrainHeight(vx, vz - 3.0)) *
         0.25;
       const concavity = Math.max(0, avgSurround - vy);
-      const valleyAo = smoothstep(0.18, 2.2, concavity) * 0.34;
-      const treeCanopyDist = Math.hypot(vx - HUB_SHIFT.x, vz - (50 + HUB_SHIFT.z));
-      const treeAo = (1 - smoothstep(4, 14, treeCanopyDist)) * 0.22;
-      const totalAo = Math.min(0.46, valleyAo + treeAo);
+      const valleyAo = smoothstep(0.22, 2.4, concavity) * 0.32;
+      const treeCanopyDist = Math.hypot(vx - HUB_SHIFT.x, vz - (56 + HUB_SHIFT.z));
+      const treeAo = (1 - smoothstep(4, 13, treeCanopyDist)) * 0.18;
+      const totalAo = Math.min(0.42, valleyAo + treeAo);
       if (totalAo > 0.01) {
         tmpColor.lerp(cAoShadow, totalAo);
       }
@@ -1069,20 +978,25 @@ export function buildUnifiedIsland(
       vertexColors: true,
       map: terrainMaps.albedoMap,
       normalMap: terrainMaps.normalMap,
-      normalScale: new THREE.Vector2(1.05, 1.05),
+      normalScale: new THREE.Vector2(0.95, 0.95),
       roughnessMap: terrainMaps.roughnessMap,
       aoMap: terrainMaps.aoMap,
-      aoMapIntensity: 0.52,
-      roughness: 0.92,
+      aoMapIntensity: 0.48,
+      roughness: 0.9,
       metalness: 0.02,
     }),
   );
+  // Apply crisp BotW / A Short Hike slope strata + overhanging mossy cliff lip + lava fissure glow!
+  applyStylizedTerrainShader(terrainMat, shaderTime);
+
   const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
   terrainMesh.receiveShadow = true;
   terrainMesh.castShadow = castShadows;
   group.add(terrainMesh);
 
-  // Subdivided Ocean Plane with GLSL Gerstner Waves + Procedural Ripples + Fresnel Sky/Sun Reflections
+  // =========================================================================
+  // 0B. OCEAN, COMPACT SHORE FOAM RING & ARCHIPELAGO HORIZON
+  // =========================================================================
   const oceanUniforms = {
     uTime: shaderTime,
     uSunDir: { value: new THREE.Vector3(28, 48, 22).normalize() },
@@ -1091,14 +1005,13 @@ export function buildUnifiedIsland(
     uFogColor: { value: new THREE.Color(0xb3dcf0) },
     uFogDensity: { value: 0.00145 },
   };
-  const oceanGeo = trackGeo(new THREE.PlaneGeometry(1180, 1180, 80, 80));
+  const oceanGeo = trackGeo(new THREE.PlaneGeometry(1080, 1080, 80, 80));
   oceanGeo.rotateX(-Math.PI / 2);
   const oceanMat = trackMat(createOceanWaterMaterial(oceanUniforms));
   const oceanMesh = new THREE.Mesh(oceanGeo, oceanMat);
   oceanMesh.position.y = SEA_LEVEL;
   group.add(oceanMesh);
 
-  // Reusable helpers
   const dummy = new THREE.Object3D();
   const upVec = new THREE.Vector3(0, 1, 0);
   const normalVec = new THREE.Vector3();
@@ -1106,22 +1019,22 @@ export function buildUnifiedIsland(
   const yawQuat = new THREE.Quaternion();
   const instColor = new THREE.Color();
 
-  // Animated shore foam ring (150 inner + 110 outer wave crests)
-  const foamGeo = trackGeo(new THREE.CircleGeometry(2.6, 8));
+  // Compact animated shore foam ring hugging our tight diorama silhouette (centered at x=0, z=18)
+  const foamGeo = trackGeo(new THREE.CircleGeometry(2.3, 8));
   foamGeo.rotateX(-Math.PI / 2);
   const foamMat = trackMat(
     new THREE.MeshBasicMaterial({
-      color: 0xeaf9ff,
+      color: 0xeefbff,
       transparent: true,
-      opacity: 0.46,
+      opacity: 0.52,
       depthWrite: false,
     }),
   );
   const outerWaveMat = trackMat(
     new THREE.MeshBasicMaterial({
-      color: 0xcbf2ff,
+      color: 0xcff5ff,
       transparent: true,
-      opacity: 0.28,
+      opacity: 0.3,
       depthWrite: false,
     }),
   );
@@ -1132,65 +1045,66 @@ export function buildUnifiedIsland(
     scale: number;
     phase: number;
   }
-  const foamCount = 190;
+  const islandCenterZ = 18;
+  const foamCount = 180;
   const foamMesh = new THREE.InstancedMesh(foamGeo, foamMat, foamCount);
   foamMesh.frustumCulled = false;
   const innerWaves: ShoreWaveNode[] = [];
 
   for (let i = 0; i < foamCount; i++) {
     const angle = (i / foamCount) * Math.PI * 2;
-    let lo = 126;
-    let hi = 216;
-    for (let s = 0; s < 8; s++) {
+    let lo = 46;
+    let hi = 132;
+    for (let s = 0; s < 9; s++) {
       const mid = (lo + hi) * 0.5;
-      if (getTerrainHeight(Math.cos(angle) * mid, Math.sin(angle) * mid) > 0.05) {
+      if (getTerrainHeight(Math.cos(angle) * mid, islandCenterZ + Math.sin(angle) * mid) > 0.05) {
         lo = mid;
       } else {
         hi = mid;
       }
     }
-    const r = (lo + hi) * 0.5 + 1.6;
-    const sc = 0.95 + (i % 4) * 0.32;
+    const r = (lo + hi) * 0.5 + 1.4;
+    const sc = 0.85 + (i % 4) * 0.28;
     const phase = angle * 4 + (i % 7) * 0.45;
     innerWaves.push({ angle, baseR: r, scale: sc, phase });
-    dummy.position.set(Math.cos(angle) * r, 0.09, Math.sin(angle) * r);
+    dummy.position.set(Math.cos(angle) * r, 0.09, islandCenterZ + Math.sin(angle) * r);
     dummy.rotation.set(0, angle, 0);
-    dummy.scale.set(sc * 1.5, 1, sc * 0.72);
+    dummy.scale.set(sc * 1.45, 1, sc * 0.68);
     dummy.updateMatrix();
     foamMesh.setMatrixAt(i, dummy.matrix);
   }
   foamMesh.instanceMatrix.needsUpdate = true;
   group.add(foamMesh);
 
-  const outerWaveCount = 140;
+  const outerWaveCount = 120;
   const outerWaveMesh = new THREE.InstancedMesh(foamGeo, outerWaveMat, outerWaveCount);
   outerWaveMesh.frustumCulled = false;
   const outerWaves: ShoreWaveNode[] = [];
   for (let i = 0; i < outerWaveCount; i++) {
     const src = innerWaves[Math.floor((i / outerWaveCount) * innerWaves.length)];
-    const r = src.baseR + 7.2 + (i % 3) * 1.8;
-    const sc = 1.05 + (i % 3) * 0.36;
+    const r = src.baseR + 5.8 + (i % 3) * 1.6;
+    const sc = 0.95 + (i % 3) * 0.3;
     const phase = src.angle * 3.5 + 1.9 + (i % 5) * 0.5;
     outerWaves.push({ angle: src.angle, baseR: r, scale: sc, phase });
-    dummy.position.set(Math.cos(src.angle) * r, 0.07, Math.sin(src.angle) * r);
+    dummy.position.set(Math.cos(src.angle) * r, 0.07, islandCenterZ + Math.sin(src.angle) * r);
     dummy.rotation.set(0, src.angle, 0);
-    dummy.scale.set(sc * 1.95, 1, sc * 0.55);
+    dummy.scale.set(sc * 1.85, 1, sc * 0.5);
     dummy.updateMatrix();
     outerWaveMesh.setMatrixAt(i, dummy.matrix);
   }
   outerWaveMesh.instanceMatrix.needsUpdate = true;
   group.add(outerWaveMesh);
 
-  // Distant horizon sea mountains (far archipelago ring for epic depth)
+  // Distant horizon sea mountains (compact framing ring)
   const peakGeo = trackGeo(new THREE.ConeGeometry(1, 1, 7));
-  const peakMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x5c8f9e, roughness: 0.96 }));
-  const peaksMesh = new THREE.InstancedMesh(peakGeo, peakMat, 36);
-  for (let i = 0; i < 36; i++) {
-    const angle = (i / 36) * Math.PI * 2 + (i % 3) * 0.08;
-    const dist = 465 + (i % 4) * 32;
-    const width = 44 + ((i * 13) % 34);
-    const height = 28 + ((i * 19) % 40);
-    dummy.position.set(Math.cos(angle) * dist, height * 0.42 - 1.5, Math.sin(angle) * dist);
+  const peakMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x6296a6, roughness: 0.96 }));
+  const peaksMesh = new THREE.InstancedMesh(peakGeo, peakMat, 30);
+  for (let i = 0; i < 30; i++) {
+    const angle = (i / 30) * Math.PI * 2 + (i % 3) * 0.08;
+    const dist = 355 + (i % 4) * 28;
+    const width = 36 + ((i * 13) % 28);
+    const height = 22 + ((i * 19) % 32);
+    dummy.position.set(Math.cos(angle) * dist, height * 0.4 - 1.5, Math.sin(angle) * dist);
     dummy.rotation.set(0, angle + i, 0);
     dummy.scale.set(width, height, width * 0.72);
     dummy.updateMatrix();
@@ -1199,152 +1113,939 @@ export function buildUnifiedIsland(
   peaksMesh.instanceMatrix.needsUpdate = true;
   group.add(peaksMesh);
 
-  // Mid-distance outer archipelago sea stacks & pine-topped islets (r = 225..310)
-  const isletRockMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x67726b, roughness: 0.9 }));
-  const isletGrassMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x4b7e40, roughness: 0.85 }));
-  const isletPineMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x2f6339, roughness: 0.82 }));
+  // Stylized mid-distance archipelago islets matching the concept art horizon (r = 132..190)
+  const isletRockMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x737b72, roughness: 0.9 }));
+  const isletGrassMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x569c46, roughness: 0.84 }));
+  const isletPineMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x35743e, roughness: 0.8 }));
   const isletSpecs: ReadonlyArray<[number, number, number, number]> = [
-    [-215, 125, 14, 18],
-    [-255, 22, 18, 26],
-    [-205, -145, 15, 22],
-    [-75, -245, 20, 30],
-    [125, -225, 17, 24],
-    [235, -75, 16, 21],
-    [245, 95, 19, 28],
-    [135, 215, 14, 17],
-    [-115, 225, 16, 20],
-    [15, 245, 12, 14],
+    [-142, 68, 10, 12],
+    [-156, -24, 12, 16],
+    [-124, -102, 11, 15],
+    [-44, -148, 13, 18],
+    [82, -138, 13, 17],
+    [148, -42, 11, 14],
+    [152, 58, 12, 16],
+    [98, 146, 10, 11],
+    [-92, 152, 11, 13],
   ];
   const isletRockGeo = trackGeo(new THREE.DodecahedronGeometry(1, 1));
   const isletCapGeo = trackGeo(new THREE.CylinderGeometry(0.85, 1.02, 0.25, 7));
-  const isletTreeGeo = trackGeo(new THREE.ConeGeometry(2.6, 8.2, 6));
+  const isletTreeGeo = trackGeo(new THREE.ConeGeometry(2.1, 6.4, 6));
   for (let i = 0; i < isletSpecs.length; i++) {
     const [ix, iz, rad, ht] = isletSpecs[i];
     const ig = new THREE.Group();
-    ig.position.set(ix, -0.8, iz);
+    ig.position.set(ix, -0.6, iz);
     const stack = new THREE.Mesh(isletRockGeo, isletRockMat);
     stack.scale.set(rad, ht * 0.62, rad * 0.86);
-    stack.position.y = ht * 0.26;
+    stack.position.y = ht * 0.24;
     stack.rotation.y = i * 1.1;
     ig.add(stack);
     const cap = new THREE.Mesh(isletCapGeo, isletGrassMat);
-    cap.scale.set(rad * 0.78, 1.8, rad * 0.68);
-    cap.position.y = ht * 0.54;
+    cap.scale.set(rad * 0.78, 1.5, rad * 0.68);
+    cap.position.y = ht * 0.52;
     ig.add(cap);
-    for (let t = 0; t < 3; t++) {
-      const a = t * 2.1 + i;
+    for (let t = 0; t < 2; t++) {
+      const a = t * 2.5 + i;
       const pine = new THREE.Mesh(isletTreeGeo, isletPineMat);
-      const sc = 0.8 + (t % 2) * 0.35;
+      const sc = 0.75 + (t % 2) * 0.3;
       pine.scale.setScalar(sc);
-      pine.position.set(Math.cos(a) * rad * 0.36, ht * 0.56 + 3.6 * sc, Math.sin(a) * rad * 0.3);
+      pine.position.set(Math.cos(a) * rad * 0.34, ht * 0.54 + 2.8 * sc, Math.sin(a) * rad * 0.28);
       ig.add(pine);
     }
     group.add(ig);
   }
 
-  // Volcano lava rivers (scaled up for the towering ~72m peak)
-  const lavaMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xff5a1f,
-      emissive: 0xe63800,
-      emissiveIntensity: 1.55,
-      roughness: 0.35,
-    }),
-  );
-  for (const a of [0.65, 2.35, -1.05]) {
-    const pts: THREE.Vector3[] = [];
-    for (let s = 0; s <= 14; s++) {
-      const r = 7.5 + s * 3.4;
-      const sway = Math.sin(s * 0.85 + a * 3) * 1.7;
-      const lx = Math.cos(a) * r - Math.sin(a) * sway;
-      const lz = -4 + Math.sin(a) * r + Math.cos(a) * sway;
-      pts.push(new THREE.Vector3(lx, getTerrainHeight(lx, lz) + 0.42, lz));
-    }
-    const curve = new THREE.CatmullRomCurve3(pts);
-    const tube = new THREE.Mesh(trackGeo(new THREE.TubeGeometry(curve, 26, 0.86, 6, false)), lavaMat);
-    group.add(tube);
-  }
-
-  // Chapter 2 waterfall sheets with scrolling water flow texture + churning plunge foam ring
-  const waterfallTopY = getTerrainHeight(-27 + CH2_SHIFT.x, -36 + CH2_SHIFT.z);
-  const waterfallTex = trackTex(createWaterfallFlowTexture());
-  const waterfallMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      map: waterfallTex,
-      color: 0x99f0ff,
-      emissive: 0x2692b3,
-      emissiveIntensity: 0.46,
-      transparent: true,
-      opacity: 0.82,
-      roughness: 0.16,
-      side: THREE.DoubleSide,
-    }),
-  );
-  for (let i = 0; i < 3; i++) {
-    const sheet = new THREE.Mesh(
-      trackGeo(new THREE.PlaneGeometry(3.4 - i * 0.45, waterfallTopY + 2.0)),
-      waterfallMat,
-    );
-    sheet.position.set(
-      -31.8 + CH2_SHIFT.x + (i - 1) * 1.8,
-      waterfallTopY * 0.48,
-      -42.2 + CH2_SHIFT.z + (i - 1) * 1.15,
-    );
-    sheet.rotation.y = -Math.PI * 0.25;
-    sheet.rotation.x = 0.24;
-    group.add(sheet);
-  }
+  // =========================================================================
+  // 0C. MULTI-TIER WATERFALL NETWORK, ELEVATED POOLS, LOTUS PONDS & LAVA RIVER
+  // =========================================================================
+  const poolWaterMat = trackMat(createCascadeWaterMaterial(shaderTime, false));
+  const waterfallCascadeMat = trackMat(createCascadeWaterMaterial(shaderTime, true));
+  const lavaFlowMat = trackMat(createLavaFlowMaterial(shaderTime));
 
   const plungeFoamTex = trackTex(
-    createSoftRadialTexture('rgba(235, 251, 255, 0.85)', 'rgba(182, 240, 255, 0.34)', 0.2, 0.56),
+    createSoftRadialTexture('rgba(240, 253, 255, 0.9)', 'rgba(176, 240, 255, 0.36)', 0.22, 0.58),
   );
   const plungeFoamMat = trackMat(
     new THREE.MeshBasicMaterial({
       map: plungeFoamTex,
-      color: 0xe8fbff,
+      color: 0xeefcff,
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.78,
       depthWrite: false,
     }),
   );
-  const plungeFoamRing = new THREE.Mesh(trackGeo(new THREE.RingGeometry(2.4, 5.8, 24)), plungeFoamMat);
+
+  // Render every elevated pool in WATER_POOLS
+  const lilypadMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x4ca642, roughness: 0.65, side: THREE.DoubleSide }));
+  const lotusMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffa8c8,
+      emissive: 0xd9487d,
+      emissiveIntensity: 0.24,
+      roughness: 0.42,
+    }),
+  );
+  const lilypadGeo = trackGeo(new THREE.CylinderGeometry(0.95, 0.95, 0.06, 9, 1, false, 0, Math.PI * 1.84));
+  const lotusGeo = trackGeo(new THREE.ConeGeometry(0.32, 0.28, 6));
+
+  const animatedFoamRings: Array<{ mesh: THREE.Mesh; phase: number; baseScale: number }> = [];
+
+  for (let i = 0; i < WATER_POOLS.length; i++) {
+    const wp = WATER_POOLS[i];
+    if (wp.id === 'ch2_plunge_pool') continue; // Ocean surface fills sea-level plunge bay!
+
+    if (wp.id === 'volcano_cold_pool') {
+      // Outer turquoise crater basin hugging chapter4.ts's inner 3.6m steam geyser rim without Z-fighting
+      const basinGeo = trackGeo(new THREE.RingGeometry(3.3, 6.8, 28));
+      basinGeo.rotateX(-Math.PI / 2);
+      const basinMesh = new THREE.Mesh(basinGeo, poolWaterMat);
+      basinMesh.position.set(wp.x, wp.surfaceY - 0.05, wp.z);
+      group.add(basinMesh);
+      continue;
+    }
+
+    const discGeo = trackGeo(new THREE.CircleGeometry(1, 24));
+    discGeo.rotateX(-Math.PI / 2);
+    const disc = new THREE.Mesh(discGeo, poolWaterMat);
+    const edgeInset = wp.id === 'ch2_upper_pool' || wp.id === 'ch2_mid_pool' ? 0.8 : 0.96;
+    disc.position.set(wp.x, wp.surfaceY, wp.z);
+    disc.scale.set(wp.radiusX * edgeInset, 1, wp.radiusZ * edgeInset);
+    group.add(disc);
+
+    // Floating notched lilypads & pink lotus flowers on Lotus Pond & West Creek Pool!
+    if (wp.hasLilypads) {
+      const padCount = wp.id === 'central_lotus_pond' ? 14 : 8;
+      for (let p = 0; p < padCount; p++) {
+        const ang = (p / padCount) * Math.PI * 2 + (p % 3) * 0.42;
+        const radFrac = 0.24 + ((p * 0.37) % 0.52);
+        const lx = wp.x + Math.cos(ang) * wp.radiusX * radFrac;
+        const lz = wp.z + Math.sin(ang) * wp.radiusZ * radFrac;
+        const sc = 0.72 + (p % 4) * 0.24;
+        const pad = new THREE.Mesh(lilypadGeo, lilypadMat);
+        pad.position.set(lx, wp.surfaceY + 0.05, lz);
+        pad.rotation.y = ang + p;
+        pad.scale.set(sc, 1, sc * 0.92);
+        group.add(pad);
+        if (p % 3 === 0) {
+          const lotus = new THREE.Mesh(lotusGeo, lotusMat);
+          lotus.position.set(lx, wp.surfaceY + 0.16, lz);
+          lotus.rotation.x = Math.PI;
+          group.add(lotus);
+        }
+      }
+    }
+  }
+
+  // Helper to build crisp cascading GLSL waterfalls + animated splash foam
+  const addWaterfallSheet = (
+    x1: number,
+    y1: number,
+    z1: number,
+    x2: number,
+    y2: number,
+    z2: number,
+    width: number,
+  ) => {
+    const dx = x2 - x1;
+    const dy = y1 - y2;
+    const dz = z2 - z1;
+    const horiz = Math.hypot(dx, dz) || 0.01;
+    const length = Math.hypot(horiz, dy);
+    const yaw = Math.atan2(dx, dz);
+    const pitch = Math.atan2(horiz, dy);
+
+    const sheetGeo = trackGeo(new THREE.PlaneGeometry(width, Math.max(1.2, length - 0.1), 3, 8));
+    // Gentle outward waterfall bow
+    const sp = sheetGeo.attributes.position;
+    for (let k = 0; k < sp.count; k++) {
+      const ny = sp.getY(k) / (Math.max(1.2, length - 0.1) * 0.5);
+      const bow = (1 - ny * ny) * 0.55;
+      sp.setZ(k, bow);
+    }
+    sheetGeo.computeVertexNormals();
+
+    const sheet = new THREE.Mesh(sheetGeo, waterfallCascadeMat);
+    sheet.position.set((x1 + x2) * 0.5, (y1 + y2) * 0.5 - 0.22, (z1 + z2) * 0.5);
+    sheet.rotation.order = 'YXZ';
+    sheet.rotation.y = yaw;
+    sheet.rotation.x = -pitch;
+    group.add(sheet);
+
+    // Churning white foam ring at waterfall splashdown
+    const splashRing = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(width * 1.9, width * 1.9)), plungeFoamMat);
+    splashRing.rotation.x = -Math.PI / 2;
+    splashRing.position.set(x2, y2 + 0.14, z2);
+    group.add(splashRing);
+    animatedFoamRings.push({ mesh: splashRing, phase: x2 * 0.3 + z2 * 0.2, baseScale: 1.0 });
+  };
+
+  // 1) Volcano Cold Pool -> West Ridge Cascade -> Ch2 Upper Grotto Pool
+  addWaterfallSheet(-5.8, 46.5, -5.2, -19.5, 36.2, -16.0, 3.6);
+  addWaterfallSheet(-21.0, 36.0, -17.5, -38.8, 25.9, -32.2, 4.0);
+  // 2) Ch2 Upper Grotto Waterfall -> Ch2 Mid Cascade Pool
+  addWaterfallSheet(-42.0, 25.9, -35.8, -46.2, 13.9, -41.0, 4.8);
+  // 3) Ch2 Mid Cascade -> Plunge Pool & Waterwheel Bay (main double-sheet falls!)
+  addWaterfallSheet(-48.5, 13.9, -44.8, -51.6, SEA_LEVEL + 0.06, -49.2, 5.4);
+  // 4) West Creek Waterfall Cascade beside Ch1 -> West Creek Pool -> West Coastal Bay
+  addWaterfallSheet(-32.8, 10.6, 51.5, -28.8, 5.55, 60.5, 3.8);
+  addWaterfallSheet(-28.4, 5.55, 72.5, -30.5, SEA_LEVEL + 0.06, 80.5, 4.4);
+  // 5) Central Lotus Pond Spillway -> East Turquoise Bay under East Suspension Bridge
+  addWaterfallSheet(22.2, 6.1, 67.2, 26.8, SEA_LEVEL + 0.06, 76.2, 4.2);
+
+  // Chapter 2 main plunge foam ring right beside waterwheel
+  const plungeFoamRing = new THREE.Mesh(trackGeo(new THREE.RingGeometry(2.2, 5.6, 24)), plungeFoamMat);
   plungeFoamRing.rotation.x = -Math.PI / 2;
-  plungeFoamRing.position.set(-35.6 + CH2_SHIFT.x, SEA_LEVEL + 0.14, -47.2 + CH2_SHIFT.z);
+  plungeFoamRing.position.set(plungeX + 0.4, SEA_LEVEL + 0.14, plungeZ + 0.8);
   group.add(plungeFoamRing);
 
-  const plungeFoamInner = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(7.8, 7.8)), plungeFoamMat);
-  plungeFoamInner.rotation.x = -Math.PI / 2;
-  plungeFoamInner.position.set(-35.6 + CH2_SHIFT.x, SEA_LEVEL + 0.12, -47.2 + CH2_SHIFT.z);
-  group.add(plungeFoamInner);
+  // Chapter 2 Upper Waterfall Grotto Stone Arch (iconic waterfall cave from concept art!)
+  const grottoStoneMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x676f69,
+      normalMap: rockMaps.normalMap,
+      normalScale: new THREE.Vector2(1.0, 1.0),
+      roughnessMap: rockMaps.roughnessMap,
+      roughness: 0.9,
+    }),
+  );
+  const grottoDarkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x1e282d, roughness: 0.95 }));
+  const grottoGroup = new THREE.Group();
+  grottoGroup.position.set(-40.2, 25.8, -33.2);
+  grottoGroup.rotation.y = -Math.PI * 0.25;
+  const grottoArch = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(4.4, 1.45, 7, 14, Math.PI)), grottoStoneMat);
+  grottoArch.castShadow = castShadows;
+  grottoArch.receiveShadow = true;
+  grottoGroup.add(grottoArch);
+  const grottoBack = new THREE.Mesh(trackGeo(new THREE.CircleGeometry(3.7, 12, 0, Math.PI)), grottoDarkMat);
+  grottoBack.position.z = -0.8;
+  grottoGroup.add(grottoBack);
+  group.add(grottoGroup);
 
-  // Chapter 3 cave arch rings framing the open West doorway throat into the cavern
-  const caveFloorY = LANDMARKS.chapter3.caveCenter.y;
-  const caveArchMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x32404d, roughness: 0.88 }));
-  const caveArchSpecs: ReadonlyArray<[number, number, number]> = [
-    [53.0 + CH3_SHIFT.x, 46.2 + CH3_SHIFT.z, 8.6],
-    [57.4 + CH3_SHIFT.x, 45.2 + CH3_SHIFT.z, 9.8],
-    [61.8 + CH3_SHIFT.x, 44.3 + CH3_SHIFT.z, 11.2],
+  // Volcano Dramatic Eastern Molten Lava River + Glowing Magma Pool (concept art centerpiece!)
+  const lavaPts: THREE.Vector3[] = [
+    new THREE.Vector3(3.8, getTerrainHeight(3.8, -16.5) + 0.3, -16.5),
+    new THREE.Vector3(6.8, getTerrainHeight(6.8, -8.0) + 0.42, -8.0),
+    new THREE.Vector3(9.0, getTerrainHeight(9.0, 2.0) + 0.48, 2.0),
+    new THREE.Vector3(10.8, getTerrainHeight(10.8, 12.5) + 0.48, 12.5),
+    new THREE.Vector3(12.4, getTerrainHeight(12.4, 24.0) + 0.45, 24.0),
+    new THREE.Vector3(13.8, getTerrainHeight(13.8, 35.5) + 0.42, 35.5),
+    new THREE.Vector3(15.2, getTerrainHeight(15.2, 46.0) + 0.38, 46.0),
   ];
-  for (let i = 0; i < caveArchSpecs.length; i++) {
-    const [ax, az, rad] = caveArchSpecs[i];
-    const arch = new THREE.Mesh(
-      trackGeo(new THREE.TorusGeometry(rad, 0.92, 6, 16, Math.PI)),
-      caveArchMat,
-    );
-    arch.position.set(ax, caveFloorY - 0.35, az);
-    arch.rotation.y = Math.PI * 0.57;
-    arch.castShadow = castShadows;
-    arch.receiveShadow = true;
-    group.add(arch);
+  const lavaCurve = new THREE.CatmullRomCurve3(lavaPts);
+  const lavaRiverMesh = new THREE.Mesh(
+    trackGeo(new THREE.TubeGeometry(lavaCurve, 36, 1.35, 7, false)),
+    lavaFlowMat,
+  );
+  lavaRiverMesh.scale.set(1.15, 0.48, 1);
+  group.add(lavaRiverMesh);
+
+  // Secondary western summit caldera fissure ribbon
+  const lavaWestPts: THREE.Vector3[] = [
+    new THREE.Vector3(-4.2, getTerrainHeight(-4.2, -16.0) + 0.28, -16.0),
+    new THREE.Vector3(-9.5, getTerrainHeight(-9.5, -18.5) + 0.34, -18.5),
+    new THREE.Vector3(-15.5, getTerrainHeight(-15.5, -22.0) + 0.32, -22.0),
+  ];
+  const lavaWestCurve = new THREE.CatmullRomCurve3(lavaWestPts);
+  group.add(new THREE.Mesh(trackGeo(new THREE.TubeGeometry(lavaWestCurve, 16, 0.72, 6, false)), lavaFlowMat));
+
+  // Glowing Magma Pool at the foot of the eastern lava waterfall (above the thatched huts!)
+  const magmaPoolY = getTerrainHeight(15.5, 47.5) + 0.28;
+  const magmaPoolGeo = trackGeo(new THREE.CircleGeometry(3.8, 18));
+  magmaPoolGeo.rotateX(-Math.PI / 2);
+  const magmaPoolMesh = new THREE.Mesh(magmaPoolGeo, lavaFlowMat);
+  magmaPoolMesh.position.set(15.5, magmaPoolY, 47.5);
+  group.add(magmaPoolMesh);
+
+  // =========================================================================
+  // 0D. DIORAMA ARCHITECTURE: WALKABLE BRIDGES, PIERS, HUTS, AMPHITHEATER,
+  //     VOLCANO SCAFFOLDS, WATCHTOWERS & SCULPTED STONE FROG IDOLS
+  // =========================================================================
+  const bridgePlankMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x9b6b3e,
+      normalMap: treeBarkMaps.normalMap,
+      normalScale: new THREE.Vector2(0.75, 0.75),
+      roughnessMap: treeBarkMaps.roughnessMap,
+      roughness: 0.86,
+    }),
+  );
+  const bridgePostMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x674226,
+      normalMap: treeBarkMaps.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughness: 0.9,
+    }),
+  );
+  const ropeMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xc9aa72, roughness: 0.92 }));
+  const hutWallMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xc7a272,
+      normalMap: treeBarkMaps.normalMap,
+      normalScale: new THREE.Vector2(0.5, 0.5),
+      roughness: 0.88,
+    }),
+  );
+  const cottageRoofMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x8e4c2e, roughness: 0.85 }));
+  const thatchRoofMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xdeb04e,
+      normalMap: treeBarkMaps.normalMap,
+      normalScale: new THREE.Vector2(0.8, 0.8),
+      roughness: 0.9,
+    }),
+  );
+  const awningRedMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xd4523b, roughness: 0.76 }));
+  const awningTealMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x2fa89c, roughness: 0.76 }));
+  const windowGlowMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffe8a3,
+      emissive: 0xffa638,
+      emissiveIntensity: 1.25,
+      roughness: 0.25,
+    }),
+  );
+  const ancientStoneMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x8e998c,
+      normalMap: rockMaps.normalMap,
+      normalScale: new THREE.Vector2(1.0, 1.0),
+      roughnessMap: rockMaps.roughnessMap,
+      roughness: 0.86,
+      metalness: 0.04,
+    }),
+  );
+  const ancientMossMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x5c8b47,
+      normalMap: rockMaps.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughness: 0.88,
+    }),
+  );
+  const totemVolcanoStoneMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x524442,
+      normalMap: rockMaps.normalMap,
+      normalScale: new THREE.Vector2(1.1, 1.1),
+      roughness: 0.88,
+    }),
+  );
+  const goldTrimMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xebb842,
+      emissive: 0x6b4508,
+      emissiveIntensity: 0.25,
+      roughness: 0.35,
+      metalness: 0.65,
+    }),
+  );
+  const amphCrystalMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x76fff2,
+      emissive: 0x1fd4c4,
+      emissiveIntensity: 1.35,
+      roughness: 0.16,
+      metalness: 0.14,
+    }),
+  );
+
+  // Reusable Walkable Suspension / Plank Bridge Builder (adds stepped solid PlatformBox segments!)
+  const addWalkableBridge = (
+    idPrefix: string,
+    ax: number,
+    az: number,
+    ay: number,
+    bx: number,
+    bz: number,
+    by: number,
+    width: number,
+    archSag = 0.55,
+    withPillars = true,
+  ) => {
+    const dx = bx - ax;
+    const dz = bz - az;
+    const len = Math.hypot(dx, dz) || 1;
+    const yaw = Math.atan2(dx, dz);
+    const steps = Math.max(4, Math.ceil(len / 1.65));
+    const segLen = len / steps;
+    const plankGeo = trackGeo(new THREE.BoxGeometry(width, 0.26, segLen * 0.9));
+    const postGeo = trackGeo(new THREE.CylinderGeometry(0.11, 0.14, 1.35, 6));
+    const sideRailGeo = trackGeo(new THREE.BoxGeometry(0.12, 0.12, segLen + 0.18));
+
+    const perpX = -dz / len;
+    const perpZ = dx / len;
+    const halfW = width * 0.5;
+
+    for (let s = 0; s < steps; s++) {
+      const t0 = s / steps;
+      const t1 = (s + 1) / steps;
+      const tm = (t0 + t1) * 0.5;
+      const mx = ax + dx * tm;
+      const mz = az + dz * tm;
+      const sag = Math.sin(tm * Math.PI) * archSag;
+      const my = ay + (by - ay) * tm - sag;
+
+      const plank = new THREE.Mesh(plankGeo, bridgePlankMat);
+      plank.position.set(mx, my - 0.12, mz);
+      plank.rotation.y = yaw;
+      plank.castShadow = castShadows;
+      plank.receiveShadow = true;
+      group.add(plank);
+
+      // Push walkable solid PlatformBox covering this bridge segment (generous XY footprint)
+      const padX = Math.abs(perpX) * halfW + Math.abs(dx / len) * (segLen * 0.6) + 0.28;
+      const padZ = Math.abs(perpZ) * halfW + Math.abs(dz / len) * (segLen * 0.6) + 0.28;
+      platforms.push({
+        id: `${idPrefix}_seg_${s}`,
+        minX: mx - padX,
+        maxX: mx + padX,
+        minY: my - 0.85,
+        maxY: my + 0.04,
+        minZ: mz - padZ,
+        maxZ: mz + padZ,
+        kind: 'solid',
+        active: true,
+      });
+
+      // Side rope/timber rails
+      for (const side of [-1, 1]) {
+        const rx = mx + perpX * side * (halfW - 0.12);
+        const rz = mz + perpZ * side * (halfW - 0.12);
+        const rail = new THREE.Mesh(sideRailGeo, ropeMat);
+        rail.position.set(rx, my + 0.88, rz);
+        rail.rotation.y = yaw;
+        group.add(rail);
+
+        if (s % 2 === 0 || s === steps - 1) {
+          const post = new THREE.Mesh(postGeo, bridgePostMat);
+          post.position.set(rx, my + 0.56, rz);
+          post.castShadow = castShadows;
+          group.add(post);
+
+          if (withPillars && (s === 0 || s === steps - 1 || s === Math.floor(steps / 2))) {
+            const groundBelow = Math.min(getTerrainHeight(rx, rz), SEA_LEVEL - 0.5);
+            const pileH = Math.max(1.2, my - groundBelow + 0.6);
+            const pile = new THREE.Mesh(
+              trackGeo(new THREE.CylinderGeometry(0.18, 0.22, pileH, 6)),
+              bridgePostMat,
+            );
+            pile.position.set(rx, my - pileH * 0.5, rz);
+            pile.castShadow = castShadows;
+            group.add(pile);
+          }
+        }
+      }
+    }
+  };
+
+  // 6 Iconic Walkable Bridges & Scaffold Stairs
+  // 1) Hub West Suspension Bridge across West Creek Pool -> Chapter 1
+  addWalkableBridge('bridge_hub_west', -20.5, 76.5, 7.65, -37.2, 68.8, 8.2, 3.6, 0.35, true);
+  // 2) Hub East Suspension Bridge across East Bay & Lotus Spillway -> Chapter 3 Road
+  addWalkableBridge('bridge_hub_east', 20.5, 78.6, 7.65, 37.5, 72.5, 12.15, 3.6, 0.3, true);
+  // 3) Hub North Ceremonial Lotus Bridge -> Chapter 4 Red Bridge Seal Portal
+  addWalkableBridge('bridge_hub_north', 0, 62.6, 8.15, 0, 54.4, 12.15, 4.4, -0.32, true);
+  // 4) Ch1 Mushroom Valley Wooden Stair-Bridge from Hollow Log West Exit
+  addWalkableBridge('bridge_ch1_valley', -63.8, 50.6, 12.0, -67.2, 45.2, 7.1, 3.4, -0.1, false);
+  // 5) NE Cliff Rope Bridge connecting Amphitheater North Shoulder -> NE Ancient Frog Shrine
+  addWalkableBridge('bridge_ne_shrine', 53.5, 25.5, 22.7, 40.5, 12.0, 25.5, 3.2, 0.4, true);
+  // 6) Volcano Upper Timber Scaffold Staircase: Terrace 3 (z=12.6) -> Cold Water Basin Rim (z=4.2)
+  addWalkableBridge('bridge_ch4_upper', 0, 12.8, 37.4, 0, 4.0, 46.55, 4.6, 0.0, true);
+
+  // Reusable Level-0 Walkable Wooden Pier (Estakada) Builder
+  const addWoodenPier = (id: string, x: number, z: number, yaw: number, length: number, width: number) => {
+    const deckY = 1.38;
+    const pg = new THREE.Group();
+    pg.position.set(x, 0, z);
+    pg.rotation.y = yaw;
+
+    const plankCount = Math.max(5, Math.floor(length / 1.15));
+    const stepL = length / plankCount;
+    const pGeo = trackGeo(new THREE.BoxGeometry(width, 0.22, stepL * 0.86));
+    const pileGeo = trackGeo(new THREE.CylinderGeometry(0.18, 0.22, 4.4, 6));
+
+    for (let i = 0; i < plankCount; i++) {
+      const lz = (i + 0.5) * stepL;
+      const plank = new THREE.Mesh(pGeo, bridgePlankMat);
+      plank.position.set(0, deckY, lz);
+      plank.castShadow = castShadows;
+      plank.receiveShadow = true;
+      pg.add(plank);
+
+      if (i % 2 === 0 || i === plankCount - 1) {
+        for (const side of [-1, 1]) {
+          const pile = new THREE.Mesh(pileGeo, bridgePostMat);
+          pile.position.set(side * (width * 0.44), deckY - 1.55, lz);
+          pile.castShadow = castShadows;
+          pg.add(pile);
+        }
+      }
+    }
+    // Side stringer beams
+    const beamGeo = trackGeo(new THREE.BoxGeometry(0.22, 0.24, length));
+    for (const side of [-1, 1]) {
+      const beam = new THREE.Mesh(beamGeo, bridgePostMat);
+      beam.position.set(side * (width * 0.42), deckY - 0.16, length * 0.5);
+      pg.add(beam);
+    }
+    // Warm harbor lantern post at end of pier
+    const lPost = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.1, 0.14, 2.3, 6)), bridgePostMat);
+    lPost.position.set(width * 0.44, deckY + 1.1, length - 0.4);
+    pg.add(lPost);
+    const lBulb = new THREE.Mesh(trackGeo(new THREE.OctahedronGeometry(0.22, 0)), windowGlowMat);
+    lBulb.position.set(width * 0.44, deckY + 2.3, length - 0.4);
+    pg.add(lBulb);
+    group.add(pg);
+
+    // Push solid walkable PlatformBox along the pier
+    const dirX = Math.sin(yaw);
+    const dirZ = Math.cos(yaw);
+    const segments = 4;
+    for (let s = 0; s < segments; s++) {
+      const dist = ((s + 0.5) / segments) * length;
+      const wx = x + dirX * dist;
+      const wz = z + dirZ * dist;
+      const rPad = Math.max(width * 0.55, (length / segments) * 0.58);
+      platforms.push({
+        id: `${id}_seg_${s}`,
+        minX: wx - rPad,
+        maxX: wx + rPad,
+        minY: deckY - 1.2,
+        maxY: deckY + 0.14,
+        minZ: wz - rPad,
+        maxZ: wz + rPad,
+        kind: 'solid',
+        active: true,
+      });
+    }
+  };
+
+  // 3 Iconic Coastal Level-0 Wooden Piers jutting out from Sandy Beach Coves
+  addWoodenPier('pier_south_hub', 0, 105.0, 0, 11.5, 3.6);
+  addWoodenPier('pier_east_cove', 54.0, 82.8, 0.42, 10.5, 3.3);
+  addWoodenPier('pier_sw_cove', -56.0, 80.8, -0.45, 10.0, 3.3);
+
+  // Cozy Timber Cottages, Round Thatched Huts & Striped Market Stalls
+  const addVillageStructure = (
+    x: number,
+    z: number,
+    yaw: number,
+    style: 'cottage' | 'thatch' | 'stall_red' | 'stall_teal',
+  ) => {
+    const gy = getTerrainHeight(x, z);
+    const hg = new THREE.Group();
+    hg.position.set(x, gy - 0.12, z);
+    hg.rotation.y = yaw;
+
+    if (style === 'cottage') {
+      const base = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.2, 0.55, 3.6)), ancientStoneMat);
+      base.position.y = 0.25;
+      hg.add(base);
+      const body = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.8, 2.5, 3.2)), hutWallMat);
+      body.position.y = 1.65;
+      body.castShadow = castShadows;
+      body.receiveShadow = true;
+      hg.add(body);
+      const roof = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(3.4, 2.25, 4)), cottageRoofMat);
+      roof.position.y = 3.95;
+      roof.rotation.y = Math.PI * 0.25;
+      roof.castShadow = castShadows;
+      hg.add(roof);
+      const door = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.95, 1.55, 0.18)), bridgePostMat);
+      door.position.set(0, 1.25, 1.62);
+      hg.add(door);
+      for (const wx of [-1.15, 1.15]) {
+        const win = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.62, 0.62, 0.16)), windowGlowMat);
+        win.position.set(wx, 1.85, 1.62);
+        hg.add(win);
+      }
+      // Chimney
+      const chim = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.55, 1.35, 0.55)), ancientStoneMat);
+      chim.position.set(1.1, 4.15, -0.5);
+      hg.add(chim);
+    } else if (style === 'thatch') {
+      const base = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(2.15, 2.35, 0.5, 9)), ancientStoneMat);
+      base.position.y = 0.22;
+      hg.add(base);
+      const body = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(1.9, 2.05, 2.25, 9)), hutWallMat);
+      body.position.y = 1.55;
+      body.castShadow = castShadows;
+      body.receiveShadow = true;
+      hg.add(body);
+      const roof = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(2.75, 2.45, 9)), thatchRoofMat);
+      roof.position.y = 3.75;
+      roof.castShadow = castShadows;
+      hg.add(roof);
+      const door = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.88, 1.4, 0.24)), bridgePostMat);
+      door.position.set(0, 1.18, 1.92);
+      hg.add(door);
+      const win = new THREE.Mesh(trackGeo(new THREE.CircleGeometry(0.32, 8)), windowGlowMat);
+      win.position.set(1.38, 1.75, 1.38);
+      win.rotation.y = Math.PI * 0.25;
+      hg.add(win);
+    } else {
+      // Market Stall with awning
+      const counter = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.8, 1.05, 1.35)), bridgePlankMat);
+      counter.position.y = 0.55;
+      counter.castShadow = castShadows;
+      hg.add(counter);
+      for (const sx of [-1.25, 1.25]) {
+        for (const sz of [-0.55, 0.55]) {
+          const p = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.08, 0.09, 2.5, 5)), bridgePostMat);
+          p.position.set(sx, 1.25, sz);
+          hg.add(p);
+        }
+      }
+      const awning = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(3.2, 0.16, 1.95)),
+        style === 'stall_red' ? awningRedMat : awningTealMat,
+      );
+      awning.position.set(0, 2.52, 0.1);
+      awning.rotation.x = 0.24;
+      awning.castShadow = castShadows;
+      hg.add(awning);
+    }
+    group.add(hg);
+  };
+
+  // Hub Plaza Cottages & Market Stalls (clear of all Hub trees, rocks & arches!)
+  addVillageStructure(-15.5, 84.5, 1.15, 'cottage');
+  addVillageStructure(15.2, 85.2, -1.15, 'cottage');
+  addVillageStructure(-7.6, 94.8, 0.35, 'stall_red');
+  addVillageStructure(7.8, 94.6, -0.35, 'stall_teal');
+  // Thatched Village Huts overlooking the Central Lotus Pond & Volcano Magma Pool (concept art!)
+  addVillageStructure(16.8, 44.8, -0.5, 'thatch');
+  addVillageStructure(23.5, 47.6, -1.1, 'thatch');
+  addVillageStructure(27.5, 57.5, -1.7, 'thatch');
+  addVillageStructure(46.2, 76.2, 0.7, 'cottage');
+
+  // Sculpted Ancient Stone Frog Statues (Amphitheater Idol, NE Shrine Statue, Volcano Totem Beacon!)
+  const addSculptedStoneFrog = (
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    scale: number,
+    style: 'amphitheater' | 'shrine' | 'totem',
+  ) => {
+    const fg = new THREE.Group();
+    fg.position.set(x, y, z);
+    fg.rotation.y = yaw;
+    fg.scale.setScalar(scale);
+
+    const bodyMat = style === 'totem' ? totemVolcanoStoneMat : ancientStoneMat;
+    const eyeMat =
+      style === 'totem'
+        ? lavaFlowMat
+        : style === 'amphitheater'
+          ? amphCrystalMat
+          : goldTrimMat;
+
+    if (style === 'totem') {
+      // Towering carved cylindrical Frog Totem Pillar crowning the Volcano Summit
+      const plinth = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(2.4, 2.9, 1.8, 8)), bodyMat);
+      plinth.position.y = 0.9;
+      fg.add(plinth);
+      const pillar = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(1.9, 2.3, 6.4, 8)), bodyMat);
+      pillar.position.y = 4.6;
+      pillar.castShadow = castShadows;
+      fg.add(pillar);
+      // Carved stone crown & frog face relief
+      const head = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.4, 2.2, 2.8)), bodyMat);
+      head.position.set(0, 7.6, 0.25);
+      head.castShadow = castShadows;
+      fg.add(head);
+      for (const sx of [-1.05, 1.05]) {
+        const brow = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.75, 8, 7)), bodyMat);
+        brow.position.set(sx, 8.7, 0.95);
+        fg.add(brow);
+        const eye = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.42, 8, 6)), eyeMat);
+        eye.position.set(sx, 8.65, 1.48);
+        fg.add(eye);
+      }
+      const mouth = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.4, 0.55, 0.6)), lavaFlowMat);
+      mouth.position.set(0, 7.15, 1.5);
+      fg.add(mouth);
+      // Crown crenellations
+      for (let c = -1; c <= 1; c++) {
+        const merlon = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.72, 1.15, 0.72)), bodyMat);
+        merlon.position.set(c * 1.1, 9.25, 0);
+        fg.add(merlon);
+      }
+    } else {
+      // Iconic Seated Stone Frog Idol (rounded wide body, bulging eyes, wide carved smile, mossy shoulders)
+      const dais = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.4, 1.1, 3.8)), bodyMat);
+      dais.position.y = 0.55;
+      dais.castShadow = castShadows;
+      dais.receiveShadow = true;
+      fg.add(dais);
+
+      const torso = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(1.55, 10, 8)), bodyMat);
+      torso.scale.set(1.15, 0.95, 1.05);
+      torso.position.set(0, 2.15, -0.1);
+      torso.castShadow = castShadows;
+      fg.add(torso);
+
+      const head = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(1.22, 10, 8)), bodyMat);
+      head.scale.set(1.25, 0.78, 1.1);
+      head.position.set(0, 3.35, 0.25);
+      head.castShadow = castShadows;
+      fg.add(head);
+
+      // Haunches & front legs
+      for (const sx of [-1.25, 1.25]) {
+        const haunch = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.78, 8, 6)), bodyMat);
+        haunch.scale.set(0.85, 0.75, 1.2);
+        haunch.position.set(sx, 1.55, -0.3);
+        fg.add(haunch);
+
+        const arm = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.28, 0.34, 1.25, 6)), bodyMat);
+        arm.position.set(sx * 0.72, 1.65, 0.88);
+        arm.rotation.x = 0.25;
+        fg.add(arm);
+
+        const eyeRidge = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.46, 8, 6)), bodyMat);
+        eyeRidge.position.set(sx * 0.62, 4.02, 0.72);
+        fg.add(eyeRidge);
+
+        const eye = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.24, 7, 6)), eyeMat);
+        eye.position.set(sx * 0.62, 4.0, 1.06);
+        fg.add(eye);
+      }
+
+      // Mossy cap on head & shoulders
+      const mossCap = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.95, 8, 6)), ancientMossMat);
+      mossCap.scale.set(1.2, 0.32, 0.9);
+      mossCap.position.set(0, 4.15, -0.05);
+      fg.add(mossCap);
+    }
+
+    group.add(fg);
+  };
+
+  // Wooden Lookout Watchtower Builder
+  const addWatchtower = (x: number, z: number, yaw: number, height: number) => {
+    const gy = getTerrainHeight(x, z);
+    const tg = new THREE.Group();
+    tg.position.set(x, gy - 0.15, z);
+    tg.rotation.y = yaw;
+
+    const legH = height;
+    const spread = 1.45;
+    for (const sx of [-spread, spread]) {
+      for (const sz of [-spread, spread]) {
+        const leg = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.14, 0.2, legH, 6)), bridgePostMat);
+        leg.position.set(sx, legH * 0.5, sz);
+        leg.castShadow = castShadows;
+        tg.add(leg);
+      }
+    }
+    // Cross braces
+    for (let h = 1.8; h < legH - 1.2; h += 2.6) {
+      const b1 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(spread * 2.1, 0.14, 0.14)), bridgePlankMat);
+      b1.position.set(0, h, spread);
+      tg.add(b1);
+      const b2 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(spread * 2.1, 0.14, 0.14)), bridgePlankMat);
+      b2.position.set(0, h, -spread);
+      tg.add(b2);
+    }
+    const deck = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.8, 0.26, 3.8)), bridgePlankMat);
+    deck.position.y = legH;
+    deck.castShadow = castShadows;
+    tg.add(deck);
+    const roof = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(3.15, 1.95, 4)), cottageRoofMat);
+    roof.position.y = legH + 2.85;
+    roof.rotation.y = Math.PI * 0.25;
+    roof.castShadow = castShadows;
+    tg.add(roof);
+    for (const sx of [-1.5, 1.5]) {
+      for (const sz of [-1.5, 1.5]) {
+        const up = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.11, 0.11, 2.2, 5)), bridgePostMat);
+        up.position.set(sx, legH + 1.1, sz);
+        tg.add(up);
+      }
+    }
+    group.add(tg);
+  };
+
+  // Treasure Chest Discovery Pocket Prop
+  const addTreasureChest = (x: number, z: number, yaw: number) => {
+    const gy = getTerrainHeight(x, z);
+    const cg = new THREE.Group();
+    cg.position.set(x, gy, z);
+    cg.rotation.y = yaw;
+    const box = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.45, 0.85, 0.95)), bridgePostMat);
+    box.position.y = 0.42;
+    box.castShadow = castShadows;
+    cg.add(box);
+    const lid = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.47, 0.47, 1.46, 8, 1, false, 0, Math.PI)), bridgePlankMat);
+    lid.rotation.z = Math.PI * 0.5;
+    lid.position.y = 0.84;
+    cg.add(lid);
+    const clasp = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.26, 0.34, 0.14)), goldTrimMat);
+    clasp.position.set(0, 0.78, 0.49);
+    cg.add(clasp);
+    group.add(cg);
+  };
+
+  // Watchtowers (matching concept art: Ch1/Ch2 overlook + NE Shrine peak!)
+  addWatchtower(-47.5, 45.5, 0.4, 7.6);
+  addWatchtower(41.5, 9.2, -0.65, 6.8);
+
+  // Ch1 Mossy Stone Frog Tower overlooking the Mushroom Valley
+  const frogTowerX = -83.2;
+  const frogTowerZ = 27.0;
+  const frogTowerY = getTerrainHeight(frogTowerX, frogTowerZ);
+  const frogTowerBase = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(1.9, 2.35, 5.2, 8)), ancientStoneMat);
+  frogTowerBase.position.set(frogTowerX, frogTowerY + 2.4, frogTowerZ);
+  frogTowerBase.castShadow = castShadows;
+  group.add(frogTowerBase);
+  addSculptedStoneFrog(frogTowerX, frogTowerY + 4.9, frogTowerZ, 0.8, 0.52, 'shrine');
+
+  // NE Discovery Pocket: Stepped Ancient Frog Shrine + Discovery Chests
+  const neShrineY = getTerrainHeight(31.5, 2.5);
+  addSculptedStoneFrog(31.5, neShrineY - 0.1, 2.5, 0.45, 1.35, 'shrine');
+  addTreasureChest(35.8, 8.8, 0.4);
+  addTreasureChest(51.5, 78.0, -0.5);
+
+  // =========================================================================
+  // 0E. CHAPTER 3: CIRCULAR ANCIENT STONE AMPHITHEATER-CAVE RING (70, 42)
+  // =========================================================================
+  const caveFloorY = LANDMARKS.chapter3.caveCenter.y;
+  const amphRingGroup = new THREE.Group();
+  amphRingGroup.position.set(caveCenterX, caveFloorY, caveCenterZ);
+
+  // Decorative recessed center rune mosaic ring on the open amphitheater floor
+  const floorRing = new THREE.Mesh(trackGeo(new THREE.RingGeometry(4.2, 5.3, 24)), ancientStoneMat);
+  floorRing.rotation.x = -Math.PI / 2;
+  floorRing.position.y = 0.08;
+  amphRingGroup.add(floorRing);
+
+  const totalBays = 16;
+  const amphRadius = 17.8;
+  const bayArc = (Math.PI * 2) / totalBays;
+  for (let b = 0; b < totalBays; b++) {
+    const angle = -Math.PI + b * bayArc;
+    // Leave wide open SW grand gateway facing cp_ch3 (52.2, 45.6) for unobstructed arena vista
+    const normAng = Math.atan2(Math.sin(angle), Math.cos(angle));
+    if (normAng > 2.18 || normAng < -2.55) continue;
+
+    const bayGroup = new THREE.Group();
+    const bx = Math.cos(angle) * amphRadius;
+    const bz = Math.sin(angle) * amphRadius;
+    bayGroup.position.set(bx, 0, bz);
+    bayGroup.rotation.y = -angle - Math.PI * 0.5;
+
+    // Stepped stone colosseum outer wall + top crenellation + inner bleacher steps
+    const outerWall = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(6.6, 8.4, 2.6)), ancientStoneMat);
+    outerWall.position.set(0, 4.0, 1.35);
+    outerWall.castShadow = castShadows;
+    outerWall.receiveShadow = true;
+    bayGroup.add(outerWall);
+
+    const mossTop = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(6.8, 0.55, 2.8)), ancientMossMat);
+    mossTop.position.set(0, 8.35, 1.35);
+    bayGroup.add(mossTop);
+
+    // 2 Inner amphitheater stone bleacher tiers
+    const tier1 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(6.2, 1.4, 1.6)), ancientStoneMat);
+    tier1.position.set(0, 0.65, -0.5);
+    tier1.receiveShadow = true;
+    bayGroup.add(tier1);
+    const tier2 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(6.2, 2.8, 1.3)), ancientStoneMat);
+    tier2.position.set(0, 1.35, 0.45);
+    bayGroup.add(tier2);
+
+    // Stone column framing each bay
+    const col = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.62, 0.78, 8.8, 7)), ancientStoneMat);
+    col.position.set(3.2, 4.2, 0.35);
+    col.castShadow = castShadows;
+    bayGroup.add(col);
+
+    // Back northern & eastern bays (5 alcoves!) feature dark glowing crystal cave arches!
+    const isBackAlcove = normAng > -2.35 && normAng < 0.45;
+    if (isBackAlcove) {
+      const alcoveDark = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.4, 5.2, 1.2)), grottoDarkMat);
+      alcoveDark.position.set(0, 3.4, 0.35);
+      bayGroup.add(alcoveDark);
+      const alcoveArch = new THREE.Mesh(
+        trackGeo(new THREE.TorusGeometry(2.35, 0.55, 6, 10, Math.PI)),
+        ancientStoneMat,
+      );
+      alcoveArch.position.set(0, 5.4, -0.15);
+      bayGroup.add(alcoveArch);
+
+      // Glowing cyan crystal spikes jutting from the alcove shadow
+      const spk = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.05, 0.48, 3.1, 5)), amphCrystalMat);
+      spk.position.set(b % 2 === 0 ? -1.35 : 1.35, 2.35, -0.45);
+      spk.rotation.z = b % 2 === 0 ? 0.22 : -0.22;
+      bayGroup.add(spk);
+    }
+
+    amphRingGroup.add(bayGroup);
+  }
+
+  // Grand SW Amphitheater Entrance Stone Archway Pillars framing the doorway well clear of cp_ch3
+  for (const side of [-1, 1]) {
+    const pCol = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.1, 8.2, 2.1)), ancientStoneMat);
+    pCol.position.set(-14.6, 4.0, 3.8 + side * 9.2);
+    pCol.castShadow = castShadows;
+    amphRingGroup.add(pCol);
+    const pCap = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.6, 0.7, 2.6)), ancientMossMat);
+    pCap.position.set(-14.6, 8.25, 3.8 + side * 9.2);
+    amphRingGroup.add(pCap);
+  }
+  group.add(amphRingGroup);
+
+  // Giant Seated Ancient Stone Frog Idol overlooking Chapter 3 Amphitheater from North Alcove!
+  addSculptedStoneFrog(caveCenterX, caveFloorY + 0.1, caveCenterZ - 14.8, 0, 1.45, 'amphitheater');
+
+  // =========================================================================
+  // 0F. CHAPTER 4: VOLCANO WOODEN SCAFFOLDING & STONE FROG TOTEM SUMMIT
+  // =========================================================================
+  const summitPos = LANDMARKS.chapter4.finalBeacon;
+  // Iconic Stone Frog Totem Beacon Monument crowning the Volcano behind (0, -18)
+  addSculptedStoneFrog(summitPos.x, summitPos.y - 0.1, summitPos.z - 5.2, 0, 1.15, 'totem');
+
+  // Wrap-around wooden volcano trestle scaffolding & stairs (matching concept art!)
+  const scaffoldArcs: ReadonlyArray<{ x: number; y: number; z: number; yaw: number; len: number }> = [
+    { x: -12.5, y: 39.5, z: 4.5, yaw: 0.45, len: 10.5 },
+    { x: -15.5, y: 45.2, z: -5.5, yaw: 0.08, len: 10.0 },
+    { x: -11.0, y: 51.8, z: -15.0, yaw: -0.55, len: 9.5 },
+    { x: 11.8, y: 47.5, z: -9.5, yaw: 0.35, len: 9.5 },
+    { x: 14.2, y: 38.0, z: 1.8, yaw: -0.15, len: 9.0 },
+  ];
+  for (const sc of scaffoldArcs) {
+    const sg = new THREE.Group();
+    sg.position.set(sc.x, sc.y, sc.z);
+    sg.rotation.y = sc.yaw;
+    const deck = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.6, 0.28, sc.len)), bridgePlankMat);
+    deck.castShadow = castShadows;
+    sg.add(deck);
+    for (const lz of [-sc.len * 0.42, 0, sc.len * 0.42]) {
+      for (const lx of [-1.1, 1.1]) {
+        const leg = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.14, 0.18, 9.5, 5)), bridgePostMat);
+        leg.position.set(lx, -4.6, lz);
+        sg.add(leg);
+      }
+      const railPost = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.09, 0.1, 1.15, 5)), bridgePostMat);
+      railPost.position.set(1.15, 0.65, lz);
+      sg.add(railPost);
+    }
+    const sideRail = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.12, 0.12, sc.len)), bridgePlankMat);
+    sideRail.position.set(1.15, 1.1, 0);
+    sg.add(sideRail);
+    group.add(sg);
   }
 
   // Biome PointLights
-  const volcanoLight = new THREE.PointLight(0xff6b2b, 38, 95, 1.45);
-  volcanoLight.position.set(0, LANDMARKS.chapter4.finalBeacon.y + 8, -10);
+  const volcanoLight = new THREE.PointLight(0xff6b2b, 42, 92, 1.4);
+  volcanoLight.position.set(4, summitPos.y + 7, -12);
   group.add(volcanoLight);
 
-  const caveLight = new THREE.PointLight(0x38f2d6, 28, 42, 1.5);
-  caveLight.position.set(64 + CH3_SHIFT.x, caveFloorY + 6.5, 44 + CH3_SHIFT.z);
+  const caveLight = new THREE.PointLight(0x38f2d6, 32, 46, 1.4);
+  caveLight.position.set(caveCenterX, caveFloorY + 7.5, caveCenterZ);
   group.add(caveLight);
 
   // Deterministic RNG
@@ -1355,7 +2056,7 @@ export function buildUnifiedIsland(
   };
 
   // =========================================================================
-  // 1. INSTANCED STONE STEPPING PAVERS ALONG ALL 4 ROUTES
+  // 1. INSTANCED STONE STEPPING PAVERS ALONG ALL 4 COMPACT ROUTES
   // =========================================================================
   interface PaverPlacement {
     x: number;
@@ -1380,27 +2081,29 @@ export function buildUnifiedIsland(
 
       for (let s = 0; s <= stepCount; s++) {
         const t = s / stepCount;
-        const jitter = (s % 2 === 0 ? 1 : -1) * (0.28 + rand() * 0.26);
+        const jitter = (s % 2 === 0 ? 1 : -1) * (0.24 + rand() * 0.22);
         const px = ax + (bx - ax) * t + perpX * jitter;
         const pz = az + (bz - az) * t + perpZ * jitter;
-        // Skip Hub dais, hollow log interior, mushroom valley floor, checkpoints, signposts, vistas, cave center & volcano bridge
-        if (Math.hypot(px, pz - (62 + HUB_SHIFT.z)) < 10.2) continue;
+        if (Math.hypot(px, pz - (62 + HUB_SHIFT.z)) < 10.0) continue;
         if (Math.hypot(px + 54 - CH1_SHIFT.x, pz - (24 + CH1_SHIFT.z)) < 5.4) continue;
-        if (Math.hypot(px + 65 - CH1_SHIFT.x, pz - (14 + CH1_SHIFT.z)) < 8.6) continue;
+        if (Math.hypot(px + 65 - CH1_SHIFT.x, pz - (14 + CH1_SHIFT.z)) < 8.4) continue;
         if (Math.hypot(px + 75.5 - CH1_SHIFT.x, pz - (2.5 + CH1_SHIFT.z)) < 5.2) continue;
-        if (rKey === 'chapter4' && pz < 49.5) continue;
-        if (Math.hypot(px - (64 + CH3_SHIFT.x), pz - (44 + CH3_SHIFT.z)) < 12.8) continue;
-        if (SIGNPOST_COORDS.some((s) => Math.hypot(px - s.x, pz - s.z) < 2.2)) continue;
+        // Skip under West & East bridges
+        if (px < -20 && px > -37 && pz > 66 && pz < 79) continue;
+        if (px > 20 && px < 38 && pz > 70 && pz < 81) continue;
+        if (rKey === 'chapter4' && pz < 53.5) continue;
+        if (Math.hypot(px - caveCenterX, pz - caveCenterZ) < 16.5) continue;
+        if (SIGNPOST_COORDS.some((sp) => Math.hypot(px - sp.x, pz - sp.z) < 2.2)) continue;
         if (CHECKPOINT_COORDS.some((c) => Math.hypot(px - c.x, pz - c.z) < 2.4)) continue;
         if (VISTA_LOOKOUTS.some((v) => Math.hypot(px - v.x, pz - v.z) < 4.5)) continue;
         const py = getTerrainHeight(px, pz);
-        if (py < 2.2) continue;
+        if (py < 2.4) continue;
         pavers.push({
           x: px,
           y: py + 0.04,
           z: pz,
-          scaleX: 0.78 + rand() * 0.42,
-          scaleZ: 0.74 + rand() * 0.38,
+          scaleX: 0.78 + rand() * 0.4,
+          scaleZ: 0.74 + rand() * 0.36,
           rotY: Math.atan2(dirX, dirZ) + (rand() - 0.5) * 0.65,
           tint: rand(),
         });
@@ -1419,10 +2122,11 @@ export function buildUnifiedIsland(
       polygonOffsetUnits: -1,
     }),
   );
-  const paversInst = new THREE.InstancedMesh(paverGeo, paverMat, pavers.length);
+  const paversInst = new THREE.InstancedMesh(paverGeo, paverMat, Math.max(1, pavers.length));
+  paversInst.count = pavers.length;
   paversInst.receiveShadow = true;
-  const cPaverWarm = new THREE.Color(0xc5b89e);
-  const cPaverMoss = new THREE.Color(0x969e87);
+  const cPaverWarm = new THREE.Color(0xcabca1);
+  const cPaverMoss = new THREE.Color(0x98a489);
   for (let i = 0; i < pavers.length; i++) {
     const p = pavers[i];
     getTerrainNormal(p.x, p.z, normalVec);
@@ -1466,14 +2170,12 @@ export function buildUnifiedIsland(
     const postGroup = new THREE.Group();
     postGroup.position.set(x, sy - 0.08, z);
 
-    // 1. Stone collar footing
     const baseStone = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.42, 0.56, 0.42, 7)), signStoneBaseMat);
     baseStone.position.y = 0.2;
     baseStone.castShadow = castShadows;
     baseStone.receiveShadow = true;
     postGroup.add(baseStone);
 
-    // 2. Timber post
     const postH = 3.05;
     const post = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.14, 0.19, postH, 7)), signPostWoodMat);
     post.position.y = postH * 0.5 + 0.12;
@@ -1481,13 +2183,11 @@ export function buildUnifiedIsland(
     post.receiveShadow = true;
     postGroup.add(post);
 
-    // 3. Pitched cap
     const cap = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(0.28, 0.34, 6)), signPostWoodMat);
     cap.position.y = postH + 0.26;
     cap.castShadow = castShadows;
     postGroup.add(cap);
 
-    // 4. Directional Azerbaijani boards
     const boardGeo = trackGeo(new THREE.BoxGeometry(2.15, 0.56, 0.1));
     const tipGeo = trackGeo(new THREE.ConeGeometry(0.32, 0.4, 4));
     tipGeo.rotateZ(-Math.PI / 2);
@@ -1519,7 +2219,6 @@ export function buildUnifiedIsland(
       postGroup.add(bHolder);
     }
 
-    // 5. Iron bracket + swaying amber trail lantern
     const arm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.55, 0.06, 0.06)), signIronMat);
     arm.position.set(-0.32, postH - 0.12, 0);
     postGroup.add(arm);
@@ -1541,23 +2240,22 @@ export function buildUnifiedIsland(
     group.add(postGroup);
   };
 
-  // Hub crossroads & Chapter 1 -> Chapter 2 junction signposts (from shared SIGNPOST_COORDS)
   createSignpost(SIGNPOST_COORDS[0].x, SIGNPOST_COORDS[0].z, [
-    { labelAz: 'Meşə Cığırı', accentHex: '#9ee878', yaw: Math.PI - 0.35, yHeight: 2.38 },
+    { labelAz: 'Meşə Cığırı', accentHex: '#9ee878', yaw: Math.PI - 0.38, yHeight: 2.38 },
   ]);
   createSignpost(SIGNPOST_COORDS[1].x, SIGNPOST_COORDS[1].z, [
-    { labelAz: 'Göbələk Mağarası', accentHex: '#5ff2dd', yaw: 0.16, yHeight: 2.38 },
+    { labelAz: 'Göbələk Mağarası', accentHex: '#5ff2dd', yaw: 0.24, yHeight: 2.38 },
   ]);
   createSignpost(SIGNPOST_COORDS[2].x, SIGNPOST_COORDS[2].z, [
     { labelAz: 'Vulkan Zirvəsi', accentHex: '#ff8a4c', yaw: Math.PI * 0.5, yHeight: 2.38 },
   ]);
   createSignpost(SIGNPOST_COORDS[3].x, SIGNPOST_COORDS[3].z, [
     { labelAz: 'Sallanma Kanyonu', accentHex: '#7be3ff', yaw: Math.PI * 0.5 - 0.1, yHeight: 2.52 },
-    { labelAz: 'Meşə Fənəri', accentHex: '#ffe07d', yaw: Math.PI - 0.45, yHeight: 1.82 },
+    { labelAz: 'Meşə Fənəri', accentHex: '#ffe07d', yaw: Math.PI - 0.48, yHeight: 1.82 },
   ]);
 
   // =========================================================================
-  // 2B. 4 HANDCRAFTED SCENIC VISTA LOOKOUTS ALONG THE EXPANDED TRAILS
+  // 2B. 4 HANDCRAFTED SCENIC VISTA LOOKOUTS
   // =========================================================================
   const deckWoodMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x7b5231, roughness: 0.86 }));
   const deckGeo = trackGeo(new THREE.BoxGeometry(4.6, 0.28, 3.8));
@@ -1591,7 +2289,6 @@ export function buildUnifiedIsland(
     vg.position.set(v.x, vy - 0.06, v.z);
     vg.rotation.y = v.yaw;
 
-    // Stone terrace footing + wooden viewing deck
     const footing = new THREE.Mesh(
       trackGeo(new THREE.CylinderGeometry(3.2, 3.6, 0.52, 8)),
       signStoneBaseMat,
@@ -1606,7 +2303,6 @@ export function buildUnifiedIsland(
     deck.receiveShadow = true;
     vg.add(deck);
 
-    // Front panoramic railing posts & crossbars
     for (const rx of [-2.05, -0.7, 0.7, 2.05]) {
       const rp = new THREE.Mesh(railPostGeo, signPostWoodMat);
       rp.position.set(rx, 1.05, -1.72);
@@ -1620,7 +2316,6 @@ export function buildUnifiedIsland(
     midRail.position.set(0, 1.08, -1.72);
     vg.add(midRail);
 
-    // Scenic viewing compass plinth in front center
     const plinth = new THREE.Mesh(plinthGeo, signStoneBaseMat);
     plinth.position.set(0, 0.96, -1.05);
     vg.add(plinth);
@@ -1629,7 +2324,6 @@ export function buildUnifiedIsland(
     scope.position.set(0, 1.62, -1.08);
     vg.add(scope);
 
-    // Floating diamond crystal discovery beacon above the compass plinth
     const beaconMat = trackMat(
       new THREE.MeshStandardMaterial({
         color: 0x7ce8d8,
@@ -1652,7 +2346,6 @@ export function buildUnifiedIsland(
       discoveredBlend: 0,
     });
 
-    // Cozy corner lantern post
     const lPost = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.1, 0.14, 2.6, 6)), signPostWoodMat);
     lPost.position.set(2.05, 1.62, -1.72);
     vg.add(lPost);
@@ -1674,7 +2367,7 @@ export function buildUnifiedIsland(
   }
 
   // =========================================================================
-  // 3. MAGIC RUNE WAYSTONES (REACTIVE TO LIT LANTERNS & SEQUENTIAL WAVES)
+  // 3. MAGIC RUNE WAYSTONES ALONG COMPACT DIORAMA ROUTES
   // =========================================================================
   const waystoneBaseMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x626b64, roughness: 0.9, metalness: 0.05 }));
   const routeRuneStyle: Record<
@@ -1689,33 +2382,27 @@ export function buildUnifiedIsland(
 
   const waystoneCoords: Record<WaystoneRouteId, ReadonlyArray<[number, number]>> = {
     chapter1: [
-      [-23.5, 96.5],
-      [-45.0, 84.5],
-      [-68.0, 69.5],
-      [-83.0, 56.5],
-      [-104.5, 34.5],
-      [-117.0, 20.5],
+      [-16.5, 79.0],
+      [-40.5, 67.2],
+      [-49.5, 57.5],
+      [-65.5, 48.2],
+      [-76.0, 34.5],
     ],
     chapter2: [
-      [-92.5, 31.0],
-      [-94.5, 8.5],
-      [-93.0, -14.5],
-      [-89.5, -40.0],
-      [-87.5, -58.5],
-      [-83.0, -74.5],
+      [-47.5, 44.0],
+      [-55.5, 19.5],
+      [-64.0, -8.5],
+      [-67.0, -21.5],
     ],
     chapter3: [
-      [23.0, 99.0],
-      [44.0, 92.5],
-      [64.5, 84.5],
-      [79.5, 77.5],
-      [95.5, 71.5],
+      [16.5, 80.2],
+      [40.5, 71.2],
+      [45.5, 61.0],
+      [49.5, 51.2],
     ],
     chapter4: [
-      [-4.2, 91.0],
-      [4.2, 79.0],
-      [-4.2, 67.5],
-      [4.2, 57.5],
+      [-4.2, 68.5],
+      [4.2, 57.0],
       [6.2, 39.5],
       [-6.2, 29.5],
       [6.2, 19.5],
@@ -1814,8 +2501,8 @@ export function buildUnifiedIsland(
   const cRuneFlash = new THREE.Color(0xfffbe6);
 
   // =========================================================================
-  // 4. CONCEPT-ART ORGANIC FOREST CANOPIES (OAKS ~62%, AUTUMN ~26%, PINES ~12%)
-  //    + VOLCANIC CHARRED TREES ("Vulkan Ağacı", ~26 around Ch4 outer slopes)
+  // 4. FRAMING-ONLY INSTANCED TREES (ZERO EMPTY FLAT WOODED PLAINS!)
+  //    Strictly placed along cliff rims, terrace edges & trail borders!
   // =========================================================================
   interface TreePlacement {
     x: number;
@@ -1830,54 +2517,72 @@ export function buildUnifiedIsland(
 
   const broadleafPlacements: TreePlacement[] = [];
   const pinePlacements: TreePlacement[] = [];
-  const maxPineTarget = Math.max(12, Math.round(treeCount * 0.125));
+  const maxPineTarget = Math.max(18, Math.round(treeCount * 0.22));
   const maxBroadleafTarget = Math.max(1, treeCount - maxPineTarget);
 
-  for (let i = 0; i < 5200 && broadleafPlacements.length + pinePlacements.length < treeCount; i++) {
+  for (let i = 0; i < 6500 && broadleafPlacements.length + pinePlacements.length < treeCount; i++) {
     const a = rand() * Math.PI * 2;
-    const r = 20 + Math.sqrt(rand()) * 148;
+    const r = 18 + Math.sqrt(rand()) * 88;
     const tx = Math.cos(a) * r;
-    const tz = Math.sin(a) * r;
+    const tz = islandCenterZ + Math.sin(a) * r;
     const ty = getTerrainHeight(tx, tz);
-    if (
-      ty < 2.3 ||
-      ty > 27.5 ||
-      isInObstacleKeepOut(tx, tz, 1.0) ||
-      Math.abs(getTerrainHeight(tx + 1.5, tz) - ty) + Math.abs(getTerrainHeight(tx, tz + 1.5) - ty) > 2.05
-    ) {
+    if (ty < 2.6 || ty > 28.5 || isInObstacleKeepOut(tx, tz, 1.0)) {
       continue;
     }
 
-    // Chapter 2 NW misty canyon ridges & high coastal cliffs favor alpine pines (~12%)
-    const inCanyonRidge = (tx < -26 && tz < -14) || ty > 18.8;
+    const slopeDeg = getSlopeDegrees(tx, tz);
+    if (slopeDeg > 37) continue;
+
+    // FRAMING-ONLY RULE: trees ONLY frame cliff edges, terrace drop-offs, or trail shoulders!
+    const rimDelta = Math.max(
+      Math.abs(getTerrainHeight(tx + 4.5, tz) - ty),
+      Math.abs(getTerrainHeight(tx - 4.5, tz) - ty),
+      Math.abs(getTerrainHeight(tx, tz + 4.5) - ty),
+      Math.abs(getTerrainHeight(tx, tz - 4.5) - ty),
+    );
+    const pm = getPathMask(tx, tz);
+    const framesTrail = pm >= 0.01 && pm <= 0.24;
+    const framesCliffOrTerrace = rimDelta >= 2.1 || slopeDeg >= 11;
+    const framesAmphitheater = Math.abs(Math.hypot(tx - caveCenterX, tz - caveCenterZ) - 24.5) < 4.5;
+    if (!framesTrail && !framesCliffOrTerrace && !framesAmphitheater) {
+      continue;
+    }
+
+    // Keep trees cleanly separated so canopies form readable clusters without clutter
+    let tooClose = false;
+    for (let k = broadleafPlacements.length - 1; k >= Math.max(0, broadleafPlacements.length - 36); k--) {
+      if (Math.hypot(tx - broadleafPlacements[k].x, tz - broadleafPlacements[k].z) < 4.2) {
+        tooClose = true;
+        break;
+      }
+    }
+    if (tooClose) continue;
+
+    const inCanyonOrHigh = (tx < -22 && tz < -10) || ty > 20.0;
     const wantsPine =
       pinePlacements.length < maxPineTarget &&
-      ((inCanyonRidge && rand() < 0.72) || (!inCanyonRidge && ty > 15.0 && rand() < 0.12));
+      ((inCanyonOrHigh && rand() < 0.72) || (!inCanyonOrHigh && ty > 15.0 && rand() < 0.2));
 
     if (wantsPine) {
       pinePlacements.push({
         x: tx,
         y: ty - 0.35,
         z: tz,
-        scale: 1.04 + rand() * 0.96,
-        scaleY: 1.02 + rand() * 0.22,
+        scale: 0.92 + rand() * 0.78,
+        scaleY: 1.0 + rand() * 0.22,
         rotY: rand() * Math.PI * 2,
         tint: rand(),
         kind: 'pine',
       });
     } else if (broadleafPlacements.length < maxBroadleafTarget) {
-      // Harmonious storybook mix: ~62% Qədim Mamırlı Palıd (Oak), ~26% Payız Ağacı (Autumn)
-      // Gently clustered via noise around Hub & Chapter 1 for painterly warm/cool groves
-      const groveNoise = valueNoise2D(tx * 0.036 + 5.7, tz * 0.036 - 3.9);
-      const inWarmZone = tz > -16 && tx < 92;
-      const autumnChance = inWarmZone ? (groveNoise > 0.52 ? 0.58 : 0.16) : 0.18;
-      const isAutumn = rand() < autumnChance;
+      const groveNoise = valueNoise2D(tx * 0.045 + 5.7, tz * 0.045 - 3.9);
+      const isAutumn = rand() < (groveNoise > 0.56 ? 0.45 : 0.16);
       broadleafPlacements.push({
         x: tx,
         y: ty - 0.32,
         z: tz,
-        scale: 1.02 + rand() * 0.92,
-        scaleY: isAutumn ? 0.96 + rand() * 0.22 : 0.92 + rand() * 0.24,
+        scale: 0.88 + rand() * 0.74,
+        scaleY: isAutumn ? 0.96 + rand() * 0.2 : 0.9 + rand() * 0.22,
         rotY: rand() * Math.PI * 2,
         tint: rand(),
         kind: isAutumn ? 'autumn' : 'oak',
@@ -1885,13 +2590,12 @@ export function buildUnifiedIsland(
     }
   }
 
-  // 4A. Broadleaf Storybook Trees: Ancient Mossy Oak + Autumn Canopy Trees (2 InstancedMeshes total)
   const oakTrunkGeo = trackGeo(createGnarledOakTrunkGeometry());
   const oakCanopyGeo = trackGeo(createBillowingCanopyGeometry());
 
   const oakTrunkMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x724e35,
+      color: 0x765136,
       vertexColors: true,
       normalMap: treeBarkMaps.normalMap,
       normalScale: new THREE.Vector2(0.95, 0.95),
@@ -1904,7 +2608,7 @@ export function buildUnifiedIsland(
     new THREE.MeshStandardMaterial({
       color: 0xffffff,
       vertexColors: true,
-      roughness: 0.8,
+      roughness: 0.78,
       metalness: 0.02,
     }),
   );
@@ -1927,12 +2631,12 @@ export function buildUnifiedIsland(
   oakCanopiesInst.castShadow = castShadows;
   oakCanopiesInst.receiveShadow = true;
 
-  const cOakDeep = new THREE.Color(0x316f37);
-  const cOakMid = new THREE.Color(0x46883e);
-  const cOakSun = new THREE.Color(0x63a146);
-  const cAutumnOchre = new THREE.Color(0xe08d2e);
-  const cAutumnBurnt = new THREE.Color(0xd66a22);
-  const cAutumnGold = new THREE.Color(0xebb33a);
+  const cOakDeep = new THREE.Color(0x367d3c);
+  const cOakMid = new THREE.Color(0x4e9b44);
+  const cOakSun = new THREE.Color(0x72b64c);
+  const cAutumnOchre = new THREE.Color(0xe69432);
+  const cAutumnBurnt = new THREE.Color(0xd96d24);
+  const cAutumnGold = new THREE.Color(0xf0bc3e);
   const cBarkWarm = new THREE.Color(0xffffff);
   const cBarkDark = new THREE.Color(0xd8cbc0);
 
@@ -1944,7 +2648,6 @@ export function buildUnifiedIsland(
     dummy.updateMatrix();
     oakTrunksInst.setMatrixAt(idx, dummy.matrix);
     oakCanopiesInst.setMatrixAt(idx, dummy.matrix);
-
     oakTrunksInst.setColorAt(idx, instColor.copy(cBarkWarm).lerp(cBarkDark, p.tint * 0.6));
 
     if (p.kind === 'autumn') {
@@ -1971,7 +2674,7 @@ export function buildUnifiedIsland(
   oakCanopiesInst.computeBoundingSphere();
   group.add(oakTrunksInst, oakCanopiesInst);
 
-  // 4B. Stylized Softer Coastal / Canyon Pines (~12% near Chapter 2 cliff ridges)
+  // 4B. Coastal & Canyon Pines
   const applyCanopyVertexAo = (
     geo: THREE.BufferGeometry,
     minY: number,
@@ -1987,7 +2690,6 @@ export function buildUnifiedIsland(
       const vy = pos.getY(i);
       const vz = pos.getZ(i);
       const t = THREE.MathUtils.clamp((vy - minY) / span, 0, 1);
-      // Soften cone skirt with subtle organic bough undulation
       if (t < 0.45) {
         const ang = Math.atan2(vz, vx);
         const swell = 1 + Math.sin(ang * 4 + vy) * 0.08 * (1 - t);
@@ -2056,9 +2758,9 @@ export function buildUnifiedIsland(
   pineCanopiesInst.castShadow = castShadows;
   pineCanopiesInst.receiveShadow = true;
 
-  const cPineDeep = new THREE.Color(0x23563d);
-  const cPineMid = new THREE.Color(0x34724a);
-  const cPineBright = new THREE.Color(0x4c8c57);
+  const cPineDeep = new THREE.Color(0x286344);
+  const cPineMid = new THREE.Color(0x3a8252);
+  const cPineBright = new THREE.Color(0x529c5c);
 
   for (let idx = 0; idx < pinePlacements.length; idx++) {
     const p = pinePlacements[idx];
@@ -2078,7 +2780,7 @@ export function buildUnifiedIsland(
   pineCanopiesInst.computeBoundingSphere();
   group.add(pineTrunksInst, pineCanopiesInst);
 
-  // 4C. Volcanic Charred Trees ("Vulkan Ağacı" — ~26 instanced trees around Ch4 outer slopes)
+  // 4C. Volcanic Charred Trees around Chapter 4 outer basalt terraces (~20)
   const volcanicTreeGeos = createVolcanicTreeGeometries();
   const volcanicTrunkGeo = trackGeo(volcanicTreeGeos.trunkGeo);
   const volcanicEmberGeo = trackGeo(volcanicTreeGeos.emberTuftsGeo);
@@ -2116,28 +2818,20 @@ export function buildUnifiedIsland(
     tint: number;
   }
   const volcanicTrees: VolcanicTreeNode[] = [];
-  for (let i = 0; i < 900 && volcanicTrees.length < 26; i++) {
+  for (let i = 0; i < 900 && volcanicTrees.length < 20; i++) {
     const a = rand() * Math.PI * 2;
-    const r = 35.5 + rand() * 28.5;
+    const r = 32.5 + rand() * 16.0;
     const vx = Math.cos(a) * r;
-    const vz = -4 + Math.sin(a) * r;
-    if (isInObstacleKeepOut(vx, vz, 1.2)) {
-      continue;
-    }
+    const vz = -6 + Math.sin(a) * r;
+    if (isInObstacleKeepOut(vx, vz, 1.0)) continue;
     const vy = getTerrainHeight(vx, vz);
-    if (vy < 11.5 || vy > 41.0) {
-      continue;
-    }
-    const slopeCheck =
-      Math.abs(getTerrainHeight(vx + 1.5, vz) - vy) + Math.abs(getTerrainHeight(vx, vz + 1.5) - vy);
-    if (slopeCheck > 3.1) {
-      continue;
-    }
+    if (vy < 12.0 || vy > 40.0) continue;
+    if (getSlopeDegrees(vx, vz) > 38) continue;
     volcanicTrees.push({
       x: vx,
       y: vy - 0.35,
       z: vz,
-      scale: 0.95 + rand() * 0.72,
+      scale: 0.88 + rand() * 0.62,
       rotY: rand() * Math.PI * 2,
       tiltX: (rand() - 0.5) * 0.16,
       tiltZ: (rand() - 0.5) * 0.16,
@@ -2180,7 +2874,7 @@ export function buildUnifiedIsland(
   group.add(volcanicTrunksInst, volcanicEmbersInst);
 
   // =========================================================================
-  // 5. WILDFLOWERS (340) & FOREST FERN TUFTS (240) WITH WIND SWAY SHADER
+  // 5. WILDFLOWERS (240) & FOREST FERN TUFTS (170) WITH WIND SWAY SHADER
   // =========================================================================
   interface FloraNode {
     x: number;
@@ -2192,21 +2886,21 @@ export function buildUnifiedIsland(
   }
   const flowerPalette = [0xffe066, 0xff8c6b, 0xcab6ff, 0xfff6dc, 0xffb3c1];
   const flowers: FloraNode[] = [];
-  for (let i = 0; i < 1800 && flowers.length < 340; i++) {
-    const nearHub = i < 300;
+  for (let i = 0; i < 1600 && flowers.length < 240; i++) {
+    const nearHub = i < 240;
     const a = rand() * Math.PI * 2;
-    const r = nearHub ? 10.0 + rand() * 32 : 22 + Math.sqrt(rand()) * 140;
+    const r = nearHub ? 8.0 + rand() * 24 : 16 + Math.sqrt(rand()) * 86;
     const fx = Math.cos(a) * r;
-    const fz = nearHub ? 62 + HUB_SHIFT.z + Math.sin(a) * r : Math.sin(a) * r;
+    const fz = nearHub ? 62 + HUB_SHIFT.z + Math.sin(a) * r : islandCenterZ + Math.sin(a) * r;
     const fy = getTerrainHeight(fx, fz);
-    if (fy < 2.3 || fy > 22 || getTerrainNormalTuple(fx, fz)[1] < 0.88 || isInFloraKeepOut(fx, fz)) {
+    if (fy < 2.3 || fy > 26 || getTerrainNormalTuple(fx, fz)[1] < 0.88 || isInFloraKeepOut(fx, fz)) {
       continue;
     }
     flowers.push({
       x: fx,
       y: fy,
       z: fz,
-      scale: 0.72 + rand() * 0.68,
+      scale: 0.72 + rand() * 0.65,
       rotY: rand() * Math.PI * 2,
       colorHex: flowerPalette[Math.floor(rand() * flowerPalette.length)],
     });
@@ -2221,8 +2915,10 @@ export function buildUnifiedIsland(
   applyFoliageWindAndRimShader(stemMat, shaderTime, 0.12, 0xd8f59a, 0.16);
   applyFoliageWindAndRimShader(blossomMat, shaderTime, 0.16, 0xfff6cc, 0.22);
 
-  const flowerStemsInst = new THREE.InstancedMesh(stemGeo, stemMat, flowers.length);
-  const flowerHeadsInst = new THREE.InstancedMesh(blossomGeo, blossomMat, flowers.length);
+  const flowerStemsInst = new THREE.InstancedMesh(stemGeo, stemMat, Math.max(1, flowers.length));
+  const flowerHeadsInst = new THREE.InstancedMesh(blossomGeo, blossomMat, Math.max(1, flowers.length));
+  flowerStemsInst.count = flowers.length;
+  flowerHeadsInst.count = flowers.length;
   for (let i = 0; i < flowers.length; i++) {
     const f = flowers[i];
     dummy.position.set(f.x, f.y - 0.08, f.z);
@@ -2240,24 +2936,23 @@ export function buildUnifiedIsland(
   flowerHeadsInst.computeBoundingSphere();
   group.add(flowerStemsInst, flowerHeadsInst);
 
-  // Fern tufts along meadow & trail edges (skip steep cliff walls)
   const ferns: FloraNode[] = [];
-  for (let i = 0; i < 1800 && ferns.length < 240; i++) {
+  for (let i = 0; i < 1500 && ferns.length < 170; i++) {
     const a = rand() * Math.PI * 2;
-    const r = 18 + Math.sqrt(rand()) * 144;
+    const r = 16 + Math.sqrt(rand()) * 88;
     const fx = Math.cos(a) * r;
-    const fz = Math.sin(a) * r;
+    const fz = islandCenterZ + Math.sin(a) * r;
     const fy = getTerrainHeight(fx, fz);
-    if (fy < 2.2 || fy > 24 || getTerrainNormalTuple(fx, fz)[1] < 0.89 || isInFloraKeepOut(fx, fz)) {
+    if (fy < 2.2 || fy > 26 || getTerrainNormalTuple(fx, fz)[1] < 0.89 || isInFloraKeepOut(fx, fz)) {
       continue;
     }
     ferns.push({
       x: fx,
       y: fy,
       z: fz,
-      scale: 0.72 + rand() * 0.8,
+      scale: 0.72 + rand() * 0.75,
       rotY: rand() * Math.PI * 2,
-      colorHex: rand() > 0.5 ? 0x3b7a3d : 0x529146,
+      colorHex: rand() > 0.5 ? 0x3f8440 : 0x589b4a,
     });
   }
   const fernGeo = trackGeo(new THREE.ConeGeometry(0.54, 0.44, 6));
@@ -2265,7 +2960,8 @@ export function buildUnifiedIsland(
   fernGeo.translate(0, 0.14, 0);
   const fernMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.84 }));
   applyFoliageWindAndRimShader(fernMat, shaderTime, 0.14, 0xdcf79e, 0.2);
-  const fernsInst = new THREE.InstancedMesh(fernGeo, fernMat, ferns.length);
+  const fernsInst = new THREE.InstancedMesh(fernGeo, fernMat, Math.max(1, ferns.length));
+  fernsInst.count = ferns.length;
   for (let i = 0; i < ferns.length; i++) {
     const f = ferns[i];
     dummy.position.set(f.x, f.y - 0.12, f.z);
@@ -2281,8 +2977,7 @@ export function buildUnifiedIsland(
   group.add(fernsInst);
 
   // =========================================================================
-  // 6. BIOME ROCKS: MAMIRLI MEŞƏ QAYASI (200), COASTAL STACKS (60),
-  //    MAĞARA BÜLLUR QAYASI (~18), AND VULKAN BAZALT DAŞI (~22)
+  // 6. BIOME ROCKS: MOSSY BOULDERS, COASTAL SEA STACKS, CRYSTAL & BASALT ROCKS
   // =========================================================================
   const mossyRockGeo = trackGeo(createBoulderGeometry(true));
   const seaRockGeo = trackGeo(createBoulderGeometry(false));
@@ -2298,35 +2993,27 @@ export function buildUnifiedIsland(
     }),
   );
 
-  // 6A. Forest Mossy Boulders ("Mamırlı Meşə Qayası") — upright so mossy top caps face skyward
-  const forestRocksInst = new THREE.InstancedMesh(mossyRockGeo, rockMat, 200);
+  // 6A. Mossy Diorama Boulders framing cliff bases & terraces (125)
+  const forestRocksInst = new THREE.InstancedMesh(mossyRockGeo, rockMat, 125);
   forestRocksInst.castShadow = castShadows;
   forestRocksInst.receiveShadow = true;
   const cMossRockLight = new THREE.Color(0xffffff);
   const cMossRockWarm = new THREE.Color(0xe6e8de);
 
   let placedForestRocks = 0;
-  for (let i = 0; i < 1400 && placedForestRocks < 200; i++) {
+  for (let i = 0; i < 1200 && placedForestRocks < 125; i++) {
     const a = rand() * Math.PI * 2;
-    const r = 22 + rand() * 140;
+    const r = 18 + rand() * 88;
     const rx = Math.cos(a) * r;
-    const rz = Math.sin(a) * r;
-    if (isInObstacleKeepOut(rx, rz, 0.6)) {
-      continue;
-    }
-    // Leave Chapter 4 volcanic slopes for Vulkan Bazalt Daşı
-    if (Math.hypot(rx, rz + 4) < 56) {
-      continue;
-    }
+    const rz = islandCenterZ + Math.sin(a) * r;
+    if (isInObstacleKeepOut(rx, rz, 0.6)) continue;
+    if (Math.hypot(rx, rz + 6) < 42) continue;
     const ry = getTerrainHeight(rx, rz);
-    if (ry < 1.8 || ry > 26.5) {
-      continue;
-    }
-    const sc = 1.15 + rand() * 2.65;
+    if (ry < 1.8 || ry > 27.5) continue;
+    const sc = 1.05 + rand() * 2.2;
     dummy.position.set(rx, ry - sc * 0.14, rz);
-    // Keep mostly upright so mossy green top cap always sits naturally on top
-    dummy.rotation.set((rand() - 0.5) * 0.28, rand() * Math.PI * 2, (rand() - 0.5) * 0.28);
-    dummy.scale.set(sc * (0.85 + rand() * 0.45), sc * (0.64 + rand() * 0.24), sc * (0.85 + rand() * 0.45));
+    dummy.rotation.set((rand() - 0.5) * 0.25, rand() * Math.PI * 2, (rand() - 0.5) * 0.25);
+    dummy.scale.set(sc * (0.85 + rand() * 0.4), sc * (0.64 + rand() * 0.24), sc * (0.85 + rand() * 0.4));
     dummy.updateMatrix();
     forestRocksInst.setMatrixAt(placedForestRocks, dummy.matrix);
     forestRocksInst.setColorAt(placedForestRocks, instColor.copy(cMossRockLight).lerp(cMossRockWarm, rand()));
@@ -2338,21 +3025,21 @@ export function buildUnifiedIsland(
   forestRocksInst.computeBoundingSphere();
   group.add(forestRocksInst);
 
-  // 6B. Coastal Sea Rocks (60 weathered stacks framing the shoreline)
-  const seaRocksInst = new THREE.InstancedMesh(seaRockGeo, rockMat, 60);
+  // 6B. Coastal Sea Rocks framing the compact turquoise bays (48 stacks)
+  const seaRocksInst = new THREE.InstancedMesh(seaRockGeo, rockMat, 48);
   seaRocksInst.castShadow = castShadows;
   seaRocksInst.receiveShadow = true;
   const cSeaRockLight = new THREE.Color(0xd2d8d6);
   const cSeaRockDark = new THREE.Color(0x9ca6a8);
-  for (let i = 0; i < 60; i++) {
-    const a = rand() * Math.PI * 2;
-    const r = 178 + rand() * 48;
+  for (let i = 0; i < 48; i++) {
+    const a = (i / 48) * Math.PI * 2 + (rand() - 0.5) * 0.14;
+    const r = 104 + rand() * 26;
     const rx = Math.cos(a) * r;
-    const rz = Math.sin(a) * r;
-    const sc = 4.2 + rand() * 6.5;
-    dummy.position.set(rx, -0.5, rz);
-    dummy.rotation.set((rand() - 0.5) * 0.8, rand() * Math.PI * 2, (rand() - 0.5) * 0.8);
-    dummy.scale.set(sc * (0.8 + rand() * 0.5), sc * 1.45, sc * (0.8 + rand() * 0.5));
+    const rz = islandCenterZ + Math.sin(a) * r;
+    const sc = 2.6 + rand() * 4.4;
+    dummy.position.set(rx, -0.4, rz);
+    dummy.rotation.set((rand() - 0.5) * 0.6, rand() * Math.PI * 2, (rand() - 0.5) * 0.6);
+    dummy.scale.set(sc * (0.8 + rand() * 0.45), sc * 1.25, sc * (0.8 + rand() * 0.45));
     dummy.updateMatrix();
     seaRocksInst.setMatrixAt(i, dummy.matrix);
     seaRocksInst.setColorAt(i, instColor.copy(cSeaRockLight).lerp(cSeaRockDark, rand()));
@@ -2362,7 +3049,7 @@ export function buildUnifiedIsland(
   seaRocksInst.computeBoundingSphere();
   group.add(seaRocksInst);
 
-  // 6C. Chapter 3 Crystal Cave Rocks ("Mağara Büllur Qayası" — ~18 around cavern perimeter & entrance)
+  // 6C. Chapter 3 Crystal Cave Rocks framing the Amphitheater cliffs & outer entrance (~18)
   const crystalSpikeGeo = trackGeo(createCrystalSpikeClusterGeometry());
   const crystalRockMat = trackMat(
     new THREE.MeshStandardMaterial({
@@ -2397,30 +3084,23 @@ export function buildUnifiedIsland(
     tiltZ: number;
   }
   const crystalRocks: SpecialRockNode[] = [];
-  const caveCenterX = 64 + CH3_SHIFT.x;
-  const caveCenterZ = 44 + CH3_SHIFT.z;
   for (let i = 0; i < 420 && crystalRocks.length < 18; i++) {
-    // First 6 flank outside the West entrance throat; remaining 12 ring the cavern perimeter
     let cx = 0;
     let cz = 0;
     if (crystalRocks.length < 6) {
       const side = crystalRocks.length % 2 === 0 ? 1 : -1;
-      cx = 82 + rand() * 14;
-      cz = 70.5 + side * (10.5 + rand() * 4.5);
+      cx = 49 + rand() * 8;
+      cz = 47 + side * (7.5 + rand() * 3.8);
     } else {
       const a = rand() * Math.PI * 2;
-      const r = 23.5 + rand() * 13.5;
+      const r = 21.2 + rand() * 6.5;
       cx = caveCenterX + Math.cos(a) * r;
       cz = caveCenterZ + Math.sin(a) * r;
     }
-    if (isInObstacleKeepOut(cx, cz, 0.5)) {
-      continue;
-    }
+    if (isInObstacleKeepOut(cx, cz, 0.4)) continue;
     const cy = getTerrainHeight(cx, cz);
-    if (cy < 2.2) {
-      continue;
-    }
-    const sc = 1.15 + rand() * 1.25;
+    if (cy < 4.0) continue;
+    const sc = 1.1 + rand() * 1.15;
     crystalRocks.push({
       x: cx,
       y: cy - sc * 0.18,
@@ -2464,7 +3144,7 @@ export function buildUnifiedIsland(
   crystalSpikesInst.computeBoundingSphere();
   group.add(crystalRockBaseInst, crystalSpikesInst);
 
-  // 6D. Chapter 4 Magma-Cracked Volcanic Basalt Rocks ("Vulkan Bazalt Daşı" — ~22 around Ch4 flanks)
+  // 6D. Chapter 4 Magma-Cracked Volcanic Basalt Rocks (~20 framing Volcano flanks)
   const magmaSeamGeo = trackGeo(createMagmaSeamGeometry());
   const basaltRockMat = trackMat(
     new THREE.MeshStandardMaterial({
@@ -2487,19 +3167,15 @@ export function buildUnifiedIsland(
   );
 
   const basaltRocks: SpecialRockNode[] = [];
-  for (let i = 0; i < 650 && basaltRocks.length < 22; i++) {
+  for (let i = 0; i < 650 && basaltRocks.length < 20; i++) {
     const a = rand() * Math.PI * 2;
-    const r = 34.8 + rand() * 30.0;
+    const r = 32.5 + rand() * 16.0;
     const bx = Math.cos(a) * r;
-    const bz = -4 + Math.sin(a) * r;
-    if (isInObstacleKeepOut(bx, bz, 0.6)) {
-      continue;
-    }
+    const bz = -6 + Math.sin(a) * r;
+    if (isInObstacleKeepOut(bx, bz, 0.5)) continue;
     const by = getTerrainHeight(bx, bz);
-    if (by < 9.5 || by > 43.0) {
-      continue;
-    }
-    const sc = 1.2 + rand() * 1.65;
+    if (by < 10.5 || by > 42.0) continue;
+    const sc = 1.15 + rand() * 1.45;
     basaltRocks.push({
       x: bx,
       y: by - sc * 0.18,
@@ -2544,7 +3220,7 @@ export function buildUnifiedIsland(
   group.add(basaltRockInst, basaltMagmaInst);
 
   // =========================================================================
-  // 7. CAVE GLOWING MUSHROOMS (46)
+  // 7. AMPHITHEATER GLOWING MUSHROOMS (36 around outer stone steps)
   // =========================================================================
   const caveMushGeo = trackGeo(new THREE.SphereGeometry(0.95, 9, 6, 0, Math.PI * 2, 0, Math.PI * 0.55));
   caveMushGeo.scale(1, 0.65, 1);
@@ -2552,21 +3228,21 @@ export function buildUnifiedIsland(
     new THREE.MeshStandardMaterial({
       color: 0x42f0d4,
       emissive: 0x17b8a2,
-      emissiveIntensity: 1.15,
+      emissiveIntensity: 1.05,
       roughness: 0.3,
     }),
   );
-  const caveMushCount = 46;
+  const caveMushCount = 36;
   const caveMushInst = new THREE.InstancedMesh(caveMushGeo, caveMushMat, caveMushCount);
   for (let i = 0; i < caveMushCount; i++) {
-    const a = rand() * Math.PI * 2;
-    const r = 2.5 + rand() * 14;
-    const mx = 64 + CH3_SHIFT.x + Math.cos(a) * r;
-    const mz = 44 + CH3_SHIFT.z + Math.sin(a) * r;
+    const a = -Math.PI * 0.88 + (i / caveMushCount) * Math.PI * 1.7;
+    const r = 13.0 + (i % 3) * 1.5;
+    const mx = caveCenterX + Math.cos(a) * r;
+    const mz = caveCenterZ + Math.sin(a) * r;
     const my = getTerrainHeight(mx, mz);
-    const sc = 0.45 + rand() * 1.15;
-    dummy.position.set(mx, my + 0.7 * sc, mz);
-    dummy.rotation.set((rand() - 0.5) * 0.3, rand() * 6, (rand() - 0.5) * 0.3);
+    const sc = 0.45 + rand() * 0.95;
+    dummy.position.set(mx, my + 0.62 * sc, mz);
+    dummy.rotation.set((rand() - 0.5) * 0.28, rand() * 6, (rand() - 0.5) * 0.28);
     dummy.scale.setScalar(sc);
     dummy.updateMatrix();
     caveMushInst.setMatrixAt(i, dummy.matrix);
@@ -2575,7 +3251,7 @@ export function buildUnifiedIsland(
   group.add(caveMushInst);
 
   // =========================================================================
-  // 8. EXPANDED BIOME AMBIENT PARTICLES (144 delicate luminous motes)
+  // 8. BIOME AMBIENT PARTICLES (144 luminous embers, mist, spores, fireflies)
   // =========================================================================
   const ambCount = 144;
   const ambGeo = trackGeo(new THREE.OctahedronGeometry(0.13, 0));
@@ -2601,35 +3277,35 @@ export function buildUnifiedIsland(
     let hex = 0xffe875;
     if (i < 38) {
       type = 'ember';
-      bx = (rand() - 0.5) * 26;
-      by = 54 + rand() * 22;
-      bz = -8 + (rand() - 0.5) * 26;
+      bx = (rand() - 0.5) * 20;
+      by = 52 + rand() * 20;
+      bz = -14 + (rand() - 0.5) * 20;
       hex = i % 3 === 0 ? 0xffb84d : 0xff6b26;
     } else if (i < 56) {
       type = 'ash';
-      bx = (rand() - 0.5) * 32;
-      by = 56 + rand() * 18;
-      bz = -6 + (rand() - 0.5) * 32;
+      bx = (rand() - 0.5) * 24;
+      by = 56 + rand() * 16;
+      bz = -16 + (rand() - 0.5) * 22;
       hex = 0x9e7d70;
     } else if (i < 82) {
       type = 'mist';
-      bx = -35 + CH2_SHIFT.x + (rand() - 0.5) * 14;
+      bx = plungeX + (rand() - 0.5) * 14;
       by = 0.8 + rand() * 9.5;
-      bz = -46 + CH2_SHIFT.z + (rand() - 0.5) * 14;
+      bz = plungeZ + (rand() - 0.5) * 14;
       hex = 0xdff8ff;
     } else if (i < 116) {
       type = 'spore';
       const ca = rand() * Math.PI * 2;
-      const cr = 1.5 + rand() * 13.5;
-      bx = 64 + CH3_SHIFT.x + Math.cos(ca) * cr;
-      by = caveFloorY + 1.2 + rand() * 7.5;
-      bz = 44 + CH3_SHIFT.z + Math.sin(ca) * cr;
+      const cr = 2.0 + rand() * 14.5;
+      bx = caveCenterX + Math.cos(ca) * cr;
+      by = caveFloorY + 1.4 + rand() * 7.5;
+      bz = caveCenterZ + Math.sin(ca) * cr;
       hex = i % 2 === 0 ? 0x5ff7e2 : 0x9cf7ff;
     } else {
       type = 'firefly';
-      bx = (rand() - 0.5) * 44;
-      by = 8.4 + rand() * 6.5;
-      bz = 56 + HUB_SHIFT.z + (rand() - 0.5) * 32;
+      bx = (rand() - 0.5) * 36;
+      by = 8.4 + rand() * 5.8;
+      bz = 58 + HUB_SHIFT.z + (rand() - 0.5) * 28;
       hex = 0xfff08a;
     }
     ambList.push({
@@ -2654,18 +3330,14 @@ export function buildUnifiedIsland(
   const caveShaftMat = trackMat(createVolumetricShaftMaterial(shaderTime, 0x62f5e6, 0.16));
 
   const shaftSpecs: ReadonlyArray<{ x: number; z: number; h: number; rx: number; rz: number; mat: THREE.ShaderMaterial }> = [
-    // Warm sunlit shafts framing Hub Ancient Tree & meadow
     { x: -7.5, z: 58 + HUB_SHIFT.z, h: 15, rx: 0.24, rz: -0.22, mat: sunShaftMat },
     { x: 9.5, z: 54 + HUB_SHIFT.z, h: 16, rx: 0.22, rz: -0.25, mat: sunShaftMat },
-    // Forest Trail glade sunbeams (Chapter 1)
-    { x: -34 + CH1_SHIFT.x, z: 32 + CH1_SHIFT.z, h: 15, rx: 0.25, rz: -0.22, mat: sunShaftMat },
-    { x: -65 + CH1_SHIFT.x, z: 14 + CH1_SHIFT.z, h: 16, rx: 0.22, rz: -0.26, mat: sunShaftMat },
-    // Waterfall Canyon misty turquoise beams (Chapter 2)
-    { x: -34 + CH2_SHIFT.x, z: -43 + CH2_SHIFT.z, h: 18, rx: 0.2, rz: -0.2, mat: canyonShaftMat },
-    { x: -49 + CH2_SHIFT.x, z: -56 + CH2_SHIFT.z, h: 18, rx: 0.2, rz: -0.22, mat: canyonShaftMat },
-    // Bioluminescent shafts inside Chapter 3 Mushroom Cave
-    { x: 60 + CH3_SHIFT.x, z: 45 + CH3_SHIFT.z, h: 10, rx: 0.12, rz: -0.1, mat: caveShaftMat },
-    { x: 67 + CH3_SHIFT.x, z: 43 + CH3_SHIFT.z, h: 10, rx: -0.1, rz: 0.12, mat: caveShaftMat },
+    { x: -50, z: 58, h: 15, rx: 0.25, rz: -0.22, mat: sunShaftMat },
+    { x: -69, z: 42, h: 16, rx: 0.22, rz: -0.26, mat: sunShaftMat },
+    { x: -46, z: -42, h: 18, rx: 0.2, rz: -0.2, mat: canyonShaftMat },
+    { x: -56, z: -50, h: 18, rx: 0.2, rz: -0.22, mat: canyonShaftMat },
+    { x: caveCenterX - 3, z: caveCenterZ + 1, h: 14, rx: 0.12, rz: -0.1, mat: caveShaftMat },
+    { x: caveCenterX + 4, z: caveCenterZ - 3, h: 14, rx: -0.1, rz: 0.12, mat: caveShaftMat },
   ];
   for (const s of shaftSpecs) {
     const gy = getTerrainHeight(s.x, s.z);
@@ -2676,7 +3348,6 @@ export function buildUnifiedIsland(
     group.add(beam);
   }
 
-  // Low-lying soft volumetric valley mist banks over canyon & coastal coves (soft radial falloff)
   const valleyMistGeo = trackGeo(new THREE.PlaneGeometry(2, 2));
   valleyMistGeo.rotateX(-Math.PI / 2);
   const valleyMistTex = trackTex(
@@ -2687,18 +3358,17 @@ export function buildUnifiedIsland(
       map: valleyMistTex,
       color: 0xe6f4fb,
       transparent: true,
-      opacity: 0.45,
+      opacity: 0.42,
       depthWrite: false,
     }),
   );
   const valleyMistNodes: Array<{ mesh: THREE.Mesh; bx: number; bz: number; phase: number; radius: number }> = [];
   const mistCoords: ReadonlyArray<[number, number, number, number]> = [
-    [-35 + CH2_SHIFT.x, 1.05, -46 + CH2_SHIFT.z, 17],
-    [-46 + CH2_SHIFT.x, 0.85, -56 + CH2_SHIFT.z, 14],
-    [-65 + CH1_SHIFT.x, 4.4, 14 + CH1_SHIFT.z, 13],
-    [120, 2.2, -45, 22],
-    [-125, 2.1, 75, 20],
-    [35, 2.2, 138, 18],
+    [plungeX, 1.05, plungeZ, 15],
+    [-46, 14.3, -41, 10],
+    [-69, 7.6, 42, 11],
+    [16.5, 6.6, 60.5, 11],
+    [-28, 6.0, 65.5, 10],
   ];
   for (let i = 0; i < mistCoords.length; i++) {
     const [mx, my, mz, rad] = mistCoords[i];
@@ -2748,9 +3418,9 @@ export function buildUnifiedIsland(
   let rainCurrentOpacity = 0;
 
   // =========================================================================
-  // 12. INSTANCED WIND-SWAYING & PLAYER-REACTIVE GRASS COVER
+  // 12. INSTANCED WIND-SWAYING & PLAYER-REACTIVE GRASS COVER (COMPACT TERRACES)
   // =========================================================================
-  const playerPosUniform = { value: new THREE.Vector3(0, 10, 62 + HUB_SHIFT.z) };
+  const playerPosUniform = { value: new THREE.Vector3(0, 8, 62 + HUB_SHIFT.z) };
   let grassSeed = 9137;
   const grassRand = () => {
     grassSeed = (grassSeed * 16807) % 2147483647;
@@ -2771,35 +3441,34 @@ export function buildUnifiedIsland(
   }
 
   const grassPlacements: GrassPlacement[] = [];
-  const cGrassMeadow = new THREE.Color(0x458038);
-  const cGrassSunlit = new THREE.Color(0x7cb346);
-  const cGrassLush = new THREE.Color(0x346a34);
-  const cGrassCanyon = new THREE.Color(0x377a52);
+  const cGrassMeadow = new THREE.Color(0x4c943c);
+  const cGrassSunlit = new THREE.Color(0x88c24a);
+  const cGrassLush = new THREE.Color(0x387838);
+  const cGrassCanyon = new THREE.Color(0x3b8856);
   const cGrassTmp = new THREE.Color();
 
   const tryPlaceGrass = (gx: number, gz: number, requirePathEdge: boolean): boolean => {
     if (grassPlacements.length >= maxGrassCount) return false;
-    // Skip Chapter 3 cave interior & Chapter 4 volcanic peak
-    if (Math.hypot(gx - 108, gz - 68) < 24) return false;
-    if (Math.hypot(gx, gz + 4) < 48) return false;
+    if (Math.hypot(gx - caveCenterX, gz - caveCenterZ) < 21.5) return false;
+    if (Math.hypot(gx, gz + 6) < 36) return false;
     if (isInFloraKeepOut(gx, gz)) return false;
 
     const pm = getPathMask(gx, gz);
     if (requirePathEdge && (pm < 0.03 || pm > 0.32)) return false;
 
     const gy = getTerrainHeight(gx, gz);
-    if (gy < SEA_LEVEL + 1.0 || gy > 27) return false;
+    if (gy < SEA_LEVEL + 2.2 || gy > 27) return false;
 
     const [nx, ny, nz] = getTerrainNormalTuple(gx, gz);
     if (ny < 0.88) return false;
 
-    const nBiome = valueNoise2D(gx * 0.068 + 11.4, gz * 0.068 - 7.2);
-    const nPatch = valueNoise2D(gx * 0.21 - 4.1, gz * 0.21 + 9.6);
+    const nBiome = valueNoise2D(gx * 0.075 + 11.4, gz * 0.075 - 7.2);
+    const nPatch = valueNoise2D(gx * 0.22 - 4.1, gz * 0.22 + 9.6);
     cGrassTmp.copy(cGrassMeadow).lerp(cGrassSunlit, nBiome * 0.68 + nPatch * 0.22);
     if (nBiome < 0.36) {
       cGrassTmp.lerp(cGrassLush, (0.36 - nBiome) * 1.15);
     }
-    if (gx < -45 && gz < -15) {
+    if (gx < -32 && gz < -12) {
       cGrassTmp.lerp(cGrassCanyon, 0.38);
     }
 
@@ -2812,7 +3481,7 @@ export function buildUnifiedIsland(
       ny,
       nz,
       scaleXZ: (0.82 + grassRand() * 0.5) * edgeScale,
-      scaleY: (0.78 + grassRand() * 0.58) * edgeScale,
+      scaleY: (0.78 + grassRand() * 0.56) * edgeScale,
       rotY: grassRand() * Math.PI * 2,
       colorHex: cGrassTmp.getHex(),
     });
@@ -2820,15 +3489,14 @@ export function buildUnifiedIsland(
   };
 
   if (maxGrassCount > 0) {
-    // Pass 1 (~45%): Dense lush clusters framing path borders (getPathMask in 0.03..0.32)
-    const pathTarget = Math.floor(maxGrassCount * 0.45);
-    const grassRoutes: ReadonlyArray<WaystoneRouteId> = ['chapter1', 'chapter2', 'chapter3', 'chapter4'];
+    // Pass 1 (~50%): Lush tufts framing path borders
+    const pathTarget = Math.floor(maxGrassCount * 0.5);
     for (let pass = 0; pass < 3 && grassPlacements.length < pathTarget; pass++) {
-      for (const rKey of grassRoutes) {
+      for (const rKey of routeKeys) {
         for (const [ax, az, bx, bz] of ROUTE_PATHS[rKey]) {
           if (grassPlacements.length >= pathTarget) break;
           const segLen = Math.hypot(bx - ax, bz - az);
-          const steps = Math.max(4, Math.floor(segLen / 1.9));
+          const steps = Math.max(4, Math.floor(segLen / 1.8));
           const perpX = -(bz - az) / (segLen || 1);
           const perpZ = (bx - ax) / (segLen || 1);
           for (let s = 0; s <= steps && grassPlacements.length < pathTarget; s++) {
@@ -2837,11 +3505,10 @@ export function buildUnifiedIsland(
             const cz = az + (bz - az) * t;
             for (const side of [-1, 1]) {
               if (grassPlacements.length >= pathTarget) break;
-              const offset = 4.5 + grassRand() * 2.55;
+              const offset = 3.8 + grassRand() * 2.4;
               const bxEdge = cx + perpX * side * offset;
               const bzEdge = cz + perpZ * side * offset;
               if (tryPlaceGrass(bxEdge, bzEdge, true)) {
-                // Cluster companion tuft right beside the path border
                 if (grassPlacements.length < pathTarget && grassRand() > 0.35) {
                   tryPlaceGrass(
                     bxEdge + (grassRand() - 0.5) * 1.4,
@@ -2856,34 +3523,25 @@ export function buildUnifiedIsland(
       }
     }
 
-    // Pass 2 (~30%): Lush sunlit meadows across Hub, Chapter 1 & Chapter 2
-    const biomeMeadowTarget = Math.floor(maxGrassCount * 0.76);
+    // Pass 2 (remaining): Terrace grass across Hub, Ch1, Ch2 & NE Shrine
     const meadowCenters: ReadonlyArray<[number, number, number, number]> = [
-      [0, 62 + HUB_SHIFT.z, 11, 56], // Hub sunlit meadow
-      [-86, 42, 6, 54], // Chapter 1 forest glades
-      [-86, -30, 6, 62], // Chapter 2 canyon ridge meadows
+      [0, 84, 11, 24],
+      [-62, 46, 6, 32],
+      [-58, -18, 6, 28],
+      [35.5, 6.5, 4, 16],
+      [42, 68, 4, 16],
     ];
-    for (let i = 0; i < maxGrassCount * 4 && grassPlacements.length < biomeMeadowTarget; i++) {
+    for (let i = 0; i < maxGrassCount * 6 && grassPlacements.length < maxGrassCount; i++) {
       const [mx, mz, minR, maxR] = meadowCenters[i % meadowCenters.length];
       const a = grassRand() * Math.PI * 2;
       const r = minR + Math.sqrt(grassRand()) * (maxR - minR);
       const gx = mx + Math.cos(a) * r;
       const gz = mz + Math.sin(a) * r;
-      if (tryPlaceGrass(gx, gz, false) && grassPlacements.length < biomeMeadowTarget && grassRand() > 0.48) {
-        tryPlaceGrass(gx + (grassRand() - 0.5) * 1.7, gz + (grassRand() - 0.5) * 1.7, false);
+      if (tryPlaceGrass(gx, gz, false) && grassPlacements.length < maxGrassCount && grassRand() > 0.45) {
+        tryPlaceGrass(gx + (grassRand() - 0.5) * 1.5, gz + (grassRand() - 0.5) * 1.5, false);
       }
     }
 
-    // Pass 3 (remaining): Open sunlit island meadows
-    for (let i = 0; i < maxGrassCount * 8 && grassPlacements.length < maxGrassCount; i++) {
-      const a = grassRand() * Math.PI * 2;
-      const r = 22 + Math.sqrt(grassRand()) * 134;
-      const gx = Math.cos(a) * r;
-      const gz = Math.sin(a) * r;
-      tryPlaceGrass(gx, gz, false);
-    }
-
-    // Deterministic Fisher-Yates shuffle so quality density presets thin grass evenly everywhere
     for (let i = grassPlacements.length - 1; i > 0; i--) {
       const j = Math.floor(grassRand() * (i + 1));
       const tmp = grassPlacements[i];
@@ -3018,13 +3676,9 @@ export function buildUnifiedIsland(
   let footprintsActiveCount = 0;
 
   // =========================================================================
-  // 14. LIVING WORLD WILDLIFE & ATMOSPHERIC AIR ("CANLILIQ HİSSİ")
-  //     - 36 Fluttering Butterflies (Hub, Ch1 trails, wildflower patches)
-  //     - 14 Soaring Island Birds (coast, canyon waterfall, volcano ridges)
-  //     - 110 Drifting Golden Leaves (55) & Sunlit Forest Pollen Motes (55)
-  //     - 28 Chapter 2 Waterfall Luminous Mist Spray Puffs
+  // 14. LIVING WORLD WILDLIFE & ATMOSPHERIC AIR (COMPACT DIORAMA COORDS)
   // =========================================================================
-  const butterflyCount = 36;
+  const butterflyCount = 32;
   const butterflyGeo = trackGeo(createButterflyGeometry());
   const butterflyMat = trackMat(
     new THREE.MeshBasicMaterial({
@@ -3051,36 +3705,33 @@ export function buildUnifiedIsland(
   }
   const butterflyPalette = [0xffd94a, 0x5cd6ff, 0xff7f5c, 0xffbd4a, 0x7be0ff, 0xff9466];
   const ch1ButterflySpots: ReadonlyArray<[number, number]> = [
-    [-26, 94],
-    [-46, 82],
-    [-68, 68],
-    [-86, 48],
-    [-104, 34],
-    [-112, 24],
+    [-28, 70],
+    [-46, 62],
+    [-58, 52],
+    [-69, 42],
+    [16.5, 60.5],
+    [35.5, 6.5],
   ];
   const butterflies: ButterflyNode[] = [];
   for (let i = 0; i < butterflyCount; i++) {
     let bx = 0;
-    let bz = 104;
-    if (i < 14) {
-      // Hub sunlit clearing & flower beds
+    let bz = 84;
+    if (i < 12) {
       const a = rand() * Math.PI * 2;
-      const r = 6.5 + rand() * 22;
+      const r = 5.5 + rand() * 18;
       bx = Math.cos(a) * r;
       bz = 62 + HUB_SHIFT.z + Math.sin(a) * r;
-    } else if (i < 26) {
-      // Chapter 1 trails & forest glades
-      const spot = ch1ButterflySpots[(i - 14) % ch1ButterflySpots.length];
-      bx = spot[0] + (rand() - 0.5) * 14;
-      bz = spot[1] + (rand() - 0.5) * 14;
+    } else if (i < 24) {
+      const spot = ch1ButterflySpots[(i - 12) % ch1ButterflySpots.length];
+      bx = spot[0] + (rand() - 0.5) * 11;
+      bz = spot[1] + (rand() - 0.5) * 11;
     } else if (flowers.length > 0) {
-      // Directly over wildflower patches
-      const fl = flowers[Math.floor(((i - 26) / 10) * flowers.length) % flowers.length];
-      bx = fl.x + (rand() - 0.5) * 3.5;
-      bz = fl.z + (rand() - 0.5) * 3.5;
+      const fl = flowers[Math.floor(((i - 24) / 8) * flowers.length) % flowers.length];
+      bx = fl.x + (rand() - 0.5) * 3.0;
+      bz = fl.z + (rand() - 0.5) * 3.0;
     } else {
-      bx = (rand() - 0.5) * 28;
-      bz = 98 + (rand() - 0.5) * 22;
+      bx = (rand() - 0.5) * 24;
+      bz = 82 + (rand() - 0.5) * 18;
     }
     const groundY = Math.max(SEA_LEVEL + 1.8, getTerrainHeight(bx, bz));
     const pathYaw = rand() * Math.PI * 2;
@@ -3088,21 +3739,20 @@ export function buildUnifiedIsland(
       cx: bx,
       cy: groundY + 1.15 + rand() * 1.95,
       cz: bz,
-      rx: 1.9 + rand() * 2.6,
-      rz: 1.5 + rand() * 2.2,
+      rx: 1.9 + rand() * 2.4,
+      rz: 1.5 + rand() * 2.0,
       cosYaw: Math.cos(pathYaw),
       sinYaw: Math.sin(pathYaw),
       speed: 0.65 + rand() * 0.55,
       flapSpeed: 10.5 + rand() * 5.0,
       phase: rand() * Math.PI * 2,
-      scale: 0.78 + rand() * 0.52,
+      scale: 0.78 + rand() * 0.5,
     });
     butterflyInst.setColorAt(i, instColor.setHex(butterflyPalette[i % butterflyPalette.length]));
   }
   if (butterflyInst.instanceColor) butterflyInst.instanceColor.needsUpdate = true;
   group.add(butterflyInst);
 
-  // Soaring Island Birds (14 gliding silhouettes over coast, canyon waterfall & volcano ridges)
   const birdCount = 14;
   const birdGeo = trackGeo(createBirdGeometry());
   const birdMat = trackMat(
@@ -3132,32 +3782,29 @@ export function buildUnifiedIsland(
   const birds: BirdNode[] = [];
   for (let i = 0; i < birdCount; i++) {
     let cx = 0;
-    let cz = 0;
+    let cz = islandCenterZ;
     let baseY = 34;
-    let rx = 70;
-    let rz = 62;
+    let rx = 56;
+    let rz = 50;
     if (i < 6) {
-      // Circling gracefully over island coast & southern sunlit bays
       const sector = (i / 6) * Math.PI * 2;
-      cx = Math.cos(sector) * 48;
-      cz = Math.sin(sector) * 48;
+      cx = Math.cos(sector) * 34;
+      cz = islandCenterZ + Math.sin(sector) * 34;
       baseY = 26 + rand() * 14;
-      rx = 34 + rand() * 34;
-      rz = 28 + rand() * 30;
+      rx = 28 + rand() * 24;
+      rz = 24 + rand() * 22;
     } else if (i < 10) {
-      // Soaring above Chapter 2 canyon waterfall & cliffs
-      cx = -74 + (rand() - 0.5) * 18;
-      cz = -82 + (rand() - 0.5) * 18;
-      baseY = 31 + rand() * 14;
-      rx = 22 + rand() * 18;
-      rz = 20 + rand() * 16;
+      cx = plungeX + (rand() - 0.5) * 14;
+      cz = plungeZ + (rand() - 0.5) * 14;
+      baseY = 30 + rand() * 12;
+      rx = 18 + rand() * 14;
+      rz = 16 + rand() * 14;
     } else {
-      // High thermal glides around the volcano ridges
-      cx = (rand() - 0.5) * 14;
-      cz = -6 + (rand() - 0.5) * 14;
-      baseY = 46 + rand() * 12;
-      rx = 28 + rand() * 22;
-      rz = 26 + rand() * 20;
+      cx = (rand() - 0.5) * 12;
+      cz = -10 + (rand() - 0.5) * 12;
+      baseY = 52 + rand() * 12;
+      rx = 24 + rand() * 18;
+      rz = 22 + rand() * 18;
     }
     birds.push({
       cx,
@@ -3168,7 +3815,7 @@ export function buildUnifiedIsland(
       speed: 0.14 + rand() * 0.11,
       dir: i % 2 === 0 ? 1 : -1,
       phase: rand() * Math.PI * 2,
-      scale: 0.92 + rand() * 0.55,
+      scale: 0.92 + rand() * 0.52,
       bobAmp: 1.4 + rand() * 1.8,
     });
     birdInst.setColorAt(i, instColor.setHex(i >= 10 ? 0xeae2d6 : 0xffffff));
@@ -3176,8 +3823,7 @@ export function buildUnifiedIsland(
   if (birdInst.instanceColor) birdInst.instanceColor.needsUpdate = true;
   group.add(birdInst);
 
-  // Drifting Golden Leaves (55) & Sunlit Forest Pollen Motes (55) = 110 instanced particles
-  const driftingLeafCount = 55;
+  const driftingLeafCount = 50;
   const driftingLeafGeo = trackGeo(createDriftingLeafGeometry());
   const driftingLeafMat = trackMat(
     new THREE.MeshStandardMaterial({
@@ -3207,9 +3853,9 @@ export function buildUnifiedIsland(
   const leafPalette = [0xf2b93b, 0xe3842b, 0xffd966, 0x82c64b, 0xd66a22];
   const driftingLeaves: DriftingLeafNode[] = [];
   for (let i = 0; i < driftingLeafCount; i++) {
-    const inHub = i < 28;
-    const lx = inHub ? (rand() - 0.5) * 66 : -22 - rand() * 98;
-    const lz = inHub ? 62 + HUB_SHIFT.z + (rand() - 0.5) * 52 : 14 + rand() * 88;
+    const inHub = i < 25;
+    const lx = inHub ? (rand() - 0.5) * 44 : -24 - rand() * 64;
+    const lz = inHub ? 62 + HUB_SHIFT.z + (rand() - 0.5) * 34 : 20 + rand() * 54;
     const gy = Math.max(SEA_LEVEL + 2.0, getTerrainHeight(lx, lz));
     driftingLeaves.push({
       bx: lx,
@@ -3219,14 +3865,14 @@ export function buildUnifiedIsland(
       fallSpeed: 0.72 + rand() * 0.55,
       swayAmp: 1.6 + rand() * 1.9,
       phase: rand() * Math.PI * 2,
-      scale: 0.78 + rand() * 0.62,
+      scale: 0.78 + rand() * 0.6,
     });
     driftingLeavesInst.setColorAt(i, instColor.setHex(leafPalette[i % leafPalette.length]));
   }
   if (driftingLeavesInst.instanceColor) driftingLeavesInst.instanceColor.needsUpdate = true;
   group.add(driftingLeavesInst);
 
-  const pollenCount = 55;
+  const pollenCount = 50;
   const pollenGeo = trackGeo(new THREE.OctahedronGeometry(0.085, 0));
   const pollenMat = trackMat(
     new THREE.MeshBasicMaterial({
@@ -3250,13 +3896,13 @@ export function buildUnifiedIsland(
   const pollenPalette = [0xfff2a8, 0xffe27a, 0xe4fa9c, 0xfff8cf];
   const pollenMotes: PollenMoteNode[] = [];
   for (let i = 0; i < pollenCount; i++) {
-    const inHub = i < 28;
-    const px = inHub ? (rand() - 0.5) * 60 : -24 - rand() * 94;
-    const pz = inHub ? 62 + HUB_SHIFT.z + (rand() - 0.5) * 48 : 16 + rand() * 82;
+    const inHub = i < 25;
+    const px = inHub ? (rand() - 0.5) * 44 : -24 - rand() * 64;
+    const pz = inHub ? 62 + HUB_SHIFT.z + (rand() - 0.5) * 34 : 22 + rand() * 52;
     const gy = Math.max(SEA_LEVEL + 2.0, getTerrainHeight(px, pz));
     pollenMotes.push({
       bx: px,
-      by: gy + 1.2 + rand() * 6.8,
+      by: gy + 1.2 + rand() * 6.5,
       bz: pz,
       speed: 0.42 + rand() * 0.46,
       phase: rand() * Math.PI * 2,
@@ -3267,7 +3913,7 @@ export function buildUnifiedIsland(
   if (pollenInst.instanceColor) pollenInst.instanceColor.needsUpdate = true;
   group.add(pollenInst);
 
-  // Chapter 2 Waterfall Luminous Mist Spray Puffs (28 soft translucent mist plumes at plunge pool)
+  // Chapter 2 Waterfall Luminous Mist Spray Puffs (28)
   const waterfallSprayCount = 28;
   const waterfallSprayGeo = trackGeo(new THREE.IcosahedronGeometry(0.68, 1));
   const waterfallSprayMat = trackMat(
@@ -3293,8 +3939,8 @@ export function buildUnifiedIsland(
     phase: number;
     baseScale: number;
   }
-  const waterfallSprayOriginX = -35.6 + CH2_SHIFT.x;
-  const waterfallSprayOriginZ = -47.2 + CH2_SHIFT.z;
+  const waterfallSprayOriginX = plungeX + 0.4;
+  const waterfallSprayOriginZ = plungeZ + 0.8;
   const waterfallSprays: WaterfallSprayNode[] = [];
   for (let i = 0; i < waterfallSprayCount; i++) {
     waterfallSprays.push({
@@ -3309,13 +3955,13 @@ export function buildUnifiedIsland(
   group.add(waterfallSprayInst);
 
   let lastElapsed = 0;
-
   scene.add(group);
 
   return {
     group,
     terrainMesh,
     oceanMesh,
+    platforms,
     lights: { volcanoLight, caveLight },
     getHeight: getTerrainHeight,
     getNormal: getTerrainNormal,
@@ -3405,25 +4051,23 @@ export function buildUnifiedIsland(
         playerPosUniform.value.set(atmo.playerPos.x, atmo.playerPos.y, atmo.playerPos.z);
       }
 
-      // Sync Ocean shader with live sky/sun/fog atmosphere
       if (atmo?.sunDir) oceanUniforms.uSunDir.value.copy(atmo.sunDir);
       if (atmo?.skyColor) oceanUniforms.uSkyColor.value.copy(atmo.skyColor);
       if (atmo?.horizonColor) oceanUniforms.uHorizonColor.value.copy(atmo.horizonColor);
       if (atmo?.fogColor) oceanUniforms.uFogColor.value.copy(atmo.fogColor);
       if (atmo?.fogDensity !== undefined) oceanUniforms.uFogDensity.value = atmo.fogDensity;
 
-      // Ocean surge & animated shore wave crests
       const seaY = SEA_LEVEL + Math.sin(elapsed * 1.1) * 0.14;
       oceanMesh.position.y = seaY;
 
       for (let i = 0; i < foamCount; i++) {
         const w = innerWaves[i];
         const wave = Math.sin(elapsed * 1.45 + w.phase);
-        const r = w.baseR + wave * 1.15;
+        const r = w.baseR + wave * 1.05;
         const sc = w.scale * (0.92 + wave * 0.14);
-        dummy.position.set(Math.cos(w.angle) * r, seaY + 0.08, Math.sin(w.angle) * r);
+        dummy.position.set(Math.cos(w.angle) * r, seaY + 0.08, islandCenterZ + Math.sin(w.angle) * r);
         dummy.rotation.set(0, w.angle, 0);
-        dummy.scale.set(sc * 1.4, 1, sc * 0.72);
+        dummy.scale.set(sc * 1.4, 1, sc * 0.68);
         dummy.updateMatrix();
         foamMesh.setMatrixAt(i, dummy.matrix);
       }
@@ -3432,40 +4076,42 @@ export function buildUnifiedIsland(
       for (let i = 0; i < outerWaveCount; i++) {
         const w = outerWaves[i];
         const wave = Math.sin(elapsed * 1.25 + w.phase);
-        const r = w.baseR + wave * 1.8;
-        const sc = w.scale * (0.85 + Math.max(0, wave) * 0.28);
-        dummy.position.set(Math.cos(w.angle) * r, seaY + 0.06, Math.sin(w.angle) * r);
+        const r = w.baseR + wave * 1.5;
+        const sc = w.scale * (0.85 + Math.max(0, wave) * 0.25);
+        dummy.position.set(Math.cos(w.angle) * r, seaY + 0.06, islandCenterZ + Math.sin(w.angle) * r);
         dummy.rotation.set(0, w.angle, 0);
-        dummy.scale.set(sc * 1.85, 1, sc * 0.5);
+        dummy.scale.set(sc * 1.8, 1, sc * 0.48);
         dummy.updateMatrix();
         outerWaveMesh.setMatrixAt(i, dummy.matrix);
       }
       outerWaveMesh.instanceMatrix.needsUpdate = true;
 
-      // Lava, magma basalt seams, volcanic embers, waterfall flow, plunge foam & cave crystals
+      // Volcanic pulse, waterfall splash rings & crystal cave glow
       const lavaPulse = Math.sin(elapsed * 3.2);
-      lavaMat.emissiveIntensity = 1.6 + lavaPulse * 0.3;
       basaltMagmaMat.emissiveIntensity = 1.38 + lavaPulse * 0.28;
       volcanicEmberMat.emissiveIntensity = 0.96 + Math.sin(elapsed * 2.7 + 0.9) * 0.22;
-      waterfallTex.offset.y = (waterfallTex.offset.y + dt * 1.65) % 1;
-      waterfallMat.opacity = 0.78 + Math.sin(elapsed * 5) * 0.07;
 
       const plungePulse = 1 + Math.sin(elapsed * 3.4) * 0.09;
       plungeFoamRing.scale.set(plungePulse, plungePulse, 1);
       plungeFoamRing.rotation.z = elapsed * 0.55;
-      plungeFoamInner.scale.setScalar(0.95 + Math.cos(elapsed * 4.1) * 0.08);
-      const cavePulse = Math.sin(elapsed * 2.1);
-      caveMushMat.emissiveIntensity = 0.52 + cavePulse * 0.12;
-      crystalSpikeMat.emissiveIntensity = 0.76 + Math.sin(elapsed * 2.4 + 1.1) * 0.14;
-
-      // Drift low-lying valley mist smoothly
-      for (let i = 0; i < valleyMistNodes.length; i++) {
-        const vm = valleyMistNodes[i];
-        vm.mesh.position.x = vm.bx + Math.sin(elapsed * 0.18 + vm.phase) * 3.6;
-        vm.mesh.position.z = vm.bz + Math.cos(elapsed * 0.14 + vm.phase) * 3.0;
+      for (let i = 0; i < animatedFoamRings.length; i++) {
+        const fr = animatedFoamRings[i];
+        const s = fr.baseScale * (0.94 + Math.sin(elapsed * 3.8 + fr.phase) * 0.09);
+        fr.mesh.scale.setScalar(s);
       }
 
-      // Biome-aware Rain / Canyon Drizzle particles following the player
+      const cavePulse = Math.sin(elapsed * 2.1);
+      caveMushMat.emissiveIntensity = 0.55 + cavePulse * 0.12;
+      crystalSpikeMat.emissiveIntensity = 0.8 + Math.sin(elapsed * 2.4 + 1.1) * 0.14;
+      amphCrystalMat.emissiveIntensity = 1.25 + Math.sin(elapsed * 2.2) * 0.2;
+
+      for (let i = 0; i < valleyMistNodes.length; i++) {
+        const vm = valleyMistNodes[i];
+        vm.mesh.position.x = vm.bx + Math.sin(elapsed * 0.18 + vm.phase) * 2.8;
+        vm.mesh.position.z = vm.bz + Math.cos(elapsed * 0.14 + vm.phase) * 2.4;
+      }
+
+      // Biome-aware Rain / Canyon Drizzle
       const targetRain = computeBiomeRainIntensity(atmo?.zone ?? 'hub', elapsed);
       rainCurrentOpacity = THREE.MathUtils.damp(rainCurrentOpacity, targetRain * 0.44, 2.2, dt);
       rainMat.opacity = rainCurrentOpacity;
@@ -3491,14 +4137,12 @@ export function buildUnifiedIsland(
         rainInst.instanceMatrix.needsUpdate = true;
       }
 
-      // Sway hanging signpost lanterns
       for (let i = 0; i < hangingLanterns.length; i++) {
         const hl = hangingLanterns[i];
         hl.pivot.rotation.z = Math.sin(elapsed * 2.1 + hl.phase) * 0.11;
         hl.pivot.rotation.x = Math.cos(elapsed * 1.7 + hl.phase) * 0.07;
       }
 
-      // 4 Scenic Vista Discovery Crystal Beacons
       for (let i = 0; i < vistaBeacons.length; i++) {
         const vb = vistaBeacons[i];
         const discovered = isVistaDiscovered(vb.id, atmo?.discoveredVistaIds);
@@ -3506,7 +4150,6 @@ export function buildUnifiedIsland(
         const b = vb.discoveredBlend;
         const pulse = 0.5 + 0.5 * Math.sin(elapsed * 2.6 + vb.phase);
 
-        // Unvisited: warm amber-teal pulse; Discovered: radiant golden-emerald shine
         cVistaTmpColor.copy(cVistaAmber).lerp(cVistaTeal, pulse);
         vb.mat.color.copy(cVistaTmpColor).lerp(cVistaEmerald, b * 0.72).lerp(cVistaGold, b * pulse * 0.35);
 
@@ -3521,7 +4164,6 @@ export function buildUnifiedIsland(
         vb.mesh.scale.set(0.92 * sc, 1.28 * sc, 0.92 * sc);
       }
 
-      // Reactive Magic Rune Waystones + Sequential Route Wave Pulse
       for (const rKey of routeKeys) {
         const targetGlow = getRouteRuneGlowTarget(rKey, lanternsLit, finalBeaconLit);
         routeGlowCurrent[rKey] = THREE.MathUtils.damp(routeGlowCurrent[rKey], targetGlow, 4.5, dt);
@@ -3557,7 +4199,6 @@ export function buildUnifiedIsland(
         }
       }
 
-      // Pooled Water Splash Ripples
       if (ripplesActiveCount > 0) {
         for (let i = 0; i < WATER_RIPPLE_POOL; i++) {
           const r = waterRipples[i];
@@ -3585,7 +4226,6 @@ export function buildUnifiedIsland(
         rippleInst.instanceMatrix.needsUpdate = true;
       }
 
-      // Pooled Trail Footprints / Dust Marks
       if (footprintsActiveCount > 0) {
         for (let i = 0; i < FOOTPRINT_POOL; i++) {
           const fp = footprints[i];
@@ -3612,7 +4252,6 @@ export function buildUnifiedIsland(
         footprintInst.instanceMatrix.needsUpdate = true;
       }
 
-      // Biome ambient particles
       for (let i = 0; i < ambCount; i++) {
         const p = ambList[i];
         const t = elapsed * p.speed + p.phase;
@@ -3649,12 +4288,10 @@ export function buildUnifiedIsland(
       }
       ambInst.instanceMatrix.needsUpdate = true;
 
-      // Living Wildlife: Fluttering Butterflies along gentle figure-8 paths
       const activeButterflies = butterflyInst.count;
       for (let i = 0; i < activeButterflies; i++) {
         const bf = butterflies[i];
         const t = elapsed * bf.speed + bf.phase;
-        // Figure-8 local coordinates & analytical velocity tangent
         const lx = Math.sin(t) * bf.rx;
         const lz = Math.sin(t * 2) * 0.5 * bf.rz;
         const dlx = Math.cos(t) * bf.rx;
@@ -3681,7 +4318,6 @@ export function buildUnifiedIsland(
       }
       butterflyInst.instanceMatrix.needsUpdate = true;
 
-      // Living Wildlife: Soaring Island Birds circling high over coast, canyon & volcano
       const activeBirds = birdInst.count;
       for (let i = 0; i < activeBirds; i++) {
         const bd = birds[i];
@@ -3694,7 +4330,6 @@ export function buildUnifiedIsland(
         const vx = -sinA * bd.rx * bd.dir;
         const vz = cosA * bd.rz * bd.dir;
 
-        // Mostly graceful thermal glide with periodic gentle wingbeat flex
         const glideCycle = Math.sin(elapsed * 0.55 + bd.phase * 2.0);
         const flapAmp = glideCycle > 0.35 ? (glideCycle - 0.35) * 1.1 : 0.08;
         const wingFlex = 1 + Math.sin(elapsed * 5.6 + bd.phase) * flapAmp;
@@ -3711,7 +4346,6 @@ export function buildUnifiedIsland(
       }
       birdInst.instanceMatrix.needsUpdate = true;
 
-      // Drifting Golden Leaves tumbling lazily across Hub & Chapter 1 glades
       const activeLeaves = driftingLeavesInst.count;
       for (let i = 0; i < activeLeaves; i++) {
         const lf = driftingLeaves[i];
@@ -3720,7 +4354,6 @@ export function buildUnifiedIsland(
         const ly = lf.groundY + 0.35 + (1 - progress) * lf.fallHeight;
         const lx = lf.bx + Math.sin(t * 0.85) * lf.swayAmp + Math.cos(t * 0.38) * 0.9;
         const lz = lf.bz + Math.cos(t * 0.72) * lf.swayAmp;
-        // Soft fade-in at canopy release & fade-out right before touching grass
         const envelope = Math.sin(progress * Math.PI);
         const sc = lf.scale * (0.2 + 0.8 * Math.min(1, envelope * 2.4));
 
@@ -3732,7 +4365,6 @@ export function buildUnifiedIsland(
       }
       driftingLeavesInst.instanceMatrix.needsUpdate = true;
 
-      // Sunlit Forest Pollen Motes floating gently through sunlit glades
       const activePollen = pollenInst.count;
       for (let i = 0; i < activePollen; i++) {
         const pm = pollenMotes[i];
@@ -3750,7 +4382,6 @@ export function buildUnifiedIsland(
       }
       pollenInst.instanceMatrix.needsUpdate = true;
 
-      // Chapter 2 Waterfall Luminous Mist Spray rising & shimmering above the plunge pool
       const activeSpray = waterfallSprayInst.count;
       for (let i = 0; i < activeSpray; i++) {
         const sp = waterfallSprays[i];
@@ -3774,18 +4405,28 @@ export function buildUnifiedIsland(
     },
     dispose: () => {
       scene.remove(group);
+      foamMesh.dispose();
+      outerWaveMesh.dispose();
+      peaksMesh.dispose();
+      paversInst.dispose();
       oakTrunksInst.dispose();
       oakCanopiesInst.dispose();
       pineTrunksInst.dispose();
       pineCanopiesInst.dispose();
       volcanicTrunksInst.dispose();
       volcanicEmbersInst.dispose();
+      flowerStemsInst.dispose();
+      flowerHeadsInst.dispose();
+      fernsInst.dispose();
       forestRocksInst.dispose();
       seaRocksInst.dispose();
       crystalRockBaseInst.dispose();
       crystalSpikesInst.dispose();
       basaltRockInst.dispose();
       basaltMagmaInst.dispose();
+      caveMushInst.dispose();
+      ambInst.dispose();
+      rainInst.dispose();
       butterflyInst.dispose();
       birdInst.dispose();
       driftingLeavesInst.dispose();

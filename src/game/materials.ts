@@ -29,6 +29,8 @@ export interface MaterialLibrary {
   lanternUnlit: THREE.MeshStandardMaterial;
   bugGlow: THREE.MeshStandardMaterial;
   vine: THREE.MeshStandardMaterial;
+  thatchRoof: THREE.MeshStandardMaterial;
+  ancientMossStone: THREE.MeshStandardMaterial;
   contactShadow: THREE.MeshBasicMaterial;
   barkMaps: ProceduralSurfaceMaps;
   stoneMaps: ProceduralSurfaceMaps;
@@ -698,6 +700,31 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
         normalScale: new THREE.Vector2(0.48, 0.48),
         roughness: 0.7,
         metalness: 0.04,
+      }),
+    ),
+    thatchRoof: trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xd9a84e,
+        normalMap: barkMaps.normalMap,
+        normalScale: new THREE.Vector2(0.75, 0.75),
+        roughnessMap: barkMaps.roughnessMap,
+        aoMap: barkMaps.aoMap,
+        aoMapIntensity: 0.55,
+        roughness: 0.88,
+        metalness: 0.02,
+      }),
+    ),
+    ancientMossStone: trackMat(
+      new THREE.MeshStandardMaterial({
+        map: stoneTex,
+        color: 0x9aa494,
+        normalMap: stoneMaps.normalMap,
+        normalScale: new THREE.Vector2(1.05, 1.05),
+        roughnessMap: stoneMaps.roughnessMap,
+        aoMap: stoneMaps.aoMap,
+        aoMapIntensity: 0.7,
+        roughness: 0.84,
+        metalness: 0.05,
       }),
     ),
     contactShadow: trackMat(

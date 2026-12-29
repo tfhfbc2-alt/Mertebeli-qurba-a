@@ -47,7 +47,15 @@ import {
   writeGraphicsQuality,
   writeSavedRun,
 } from './saveState';
-import { LANDMARKS, SEA_LEVEL, getPathMask, getTerrainHeight } from './terrain';
+import {
+  LANDMARKS,
+  MAX_WALKABLE_SLOPE_DEGREES,
+  SEA_LEVEL,
+  WATER_POOLS,
+  getPathMask,
+  getSlopeDegrees,
+  getTerrainHeight,
+} from './terrain';
 import type {
   AchievementId,
   BugCollectible,
@@ -489,6 +497,7 @@ export class FrogGameEngine {
     this.player.position.set(spawn.x, spawn.y, spawn.z);
 
     this.allPlatforms.push(
+      ...this.island.platforms,
       ...this.hub.platforms,
       ...this.ch1.platforms,
       ...this.ch2.platforms,
@@ -1762,6 +1771,51 @@ export class FrogGameEngine {
       }
     }
 
+    // Natural steep-cliff barrier (46°+ rock walls prevent bypassing bridges/puzzles on foot)
+    const hasWalkablePlatformAt = (cx: number, cz: number): boolean => {
+      for (const plat of this.allPlatforms) {
+        if (
+          !plat.active ||
+          plat.kind === 'ceiling' ||
+          plat.kind === 'steam_updraft' ||
+          plat.kind === 'water_hazard' ||
+          plat.kind === 'lava_hazard'
+        ) {
+          continue;
+        }
+        if (
+          cx + radius * 0.65 >= plat.minX &&
+          cx - radius * 0.65 <= plat.maxX &&
+          cz + radius * 0.65 >= plat.minZ &&
+          cz - radius * 0.65 <= plat.maxZ &&
+          plat.maxY >= p.position.y - 1.35 &&
+          plat.maxY <= p.position.y + 0.85
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    if (!blockedX && !hasWalkablePlatformAt(nextX, p.position.z)) {
+      const nextTerrY = getTerrainHeight(nextX, p.position.z);
+      if (
+        nextTerrY > p.position.y + 0.12 &&
+        getSlopeDegrees(nextX, p.position.z) > MAX_WALKABLE_SLOPE_DEGREES
+      ) {
+        blockedX = true;
+      }
+    }
+    if (!blockedZ && !hasWalkablePlatformAt(p.position.x, nextZ)) {
+      const nextTerrY = getTerrainHeight(p.position.x, nextZ);
+      if (
+        nextTerrY > p.position.y + 0.12 &&
+        getSlopeDegrees(p.position.x, nextZ) > MAX_WALKABLE_SLOPE_DEGREES
+      ) {
+        blockedZ = true;
+      }
+    }
+
     if (blockedX) p.velocity.x = 0;
     else p.position.x = nextX;
 
@@ -1891,18 +1945,17 @@ export class FrogGameEngine {
   }
 
   private getWaterRippleSurfaceY(x: number, y: number, z: number): number | null {
-    // Shallow coastal shoreline around island perimeter
+    // Shallow coastal shoreline around island perimeter & sandy coves
     if (y <= SEA_LEVEL + 0.92 && y >= SEA_LEVEL - 0.5) {
       return SEA_LEVEL + 0.08;
     }
-    // Chapter 2 waterfall plunge pool & shallow rocky edge
-    if (Math.hypot(x + 70, z + 92) < 12.2 && y <= 1.25) {
-      return Math.max(SEA_LEVEL + 0.08, y + 0.05);
-    }
-    // Chapter 4 cold water pool on volcanic plateau
-    const pool = LANDMARKS.chapter4.coldWaterPool;
-    if (Math.hypot(x - pool.x, z - pool.z) < 3.6 && Math.abs(y - pool.y) < 1.1) {
-      return pool.y + 0.06;
+    // Dynamic check across all multi-tier carved diorama water pools (Lotus Pond, Creek, Cascades, Cold Pool)
+    for (let i = 0; i < WATER_POOLS.length; i++) {
+      const wp = WATER_POOLS[i];
+      const nd = Math.hypot((x - wp.x) / (wp.radiusX + 1.0), (z - wp.z) / (wp.radiusZ + 1.0));
+      if (nd <= 1.0 && y <= wp.surfaceY + 0.55 && y >= wp.bedY - 0.4) {
+        return wp.surfaceY + 0.05;
+      }
     }
     return null;
   }
@@ -2041,10 +2094,10 @@ export class FrogGameEngine {
       ),
     );
 
-    // 4. Chapter 3 interior cave dome wall/ceiling containment when inside the cavern
+    // 4. Chapter 3 open-sky circular stone amphitheater wall containment when inside the arena
     const cave = LANDMARKS.chapter3.caveCenter;
     const pivotCaveDist = Math.hypot(ox - cave.x, oz - cave.z);
-    if (pivotCaveDist < 17.0) {
+    if (pivotCaveDist < 17.5) {
       const capSteps = 10;
       const limit = closestHit ?? maxDist;
       for (let i = 1; i <= capSteps; i++) {
@@ -2052,9 +2105,9 @@ export class FrogGameEngine {
         const sx = ox + dx * t;
         const sy = oy + dy * t;
         const sz = oz + dz * t;
-        const inOpenWestMouth = sx < cave.x - 6 && Math.abs(sz - 70.5) < 6.4;
+        const inOpenWestMouth = sx < cave.x - 5 && Math.abs(sz - (cave.z + 3.5)) < 6.8;
         const r = Math.hypot(sx - cave.x, sz - cave.z);
-        if ((!inOpenWestMouth && r > 15.6) || sy > cave.y + 8.8) {
+        if (!inOpenWestMouth && r > 16.2 && sy < cave.y + 8.6) {
           consider(t);
           break;
         }
@@ -2125,7 +2178,7 @@ export class FrogGameEngine {
     this._targetLook.set(px, py + 1.38, pz);
     this._desiredCam.set(cx, Math.max(py + vertOffset, rawMinCamY), cz);
 
-    // Spring-Arm collision check: pulls camera smoothly inward when terrain, cave walls, tree trunk, or rocks occlude
+    // Spring-Arm collision check: pulls camera smoothly inward when terrain, amphitheater walls, tree trunk, or rocks occlude
     const idealRayDist = this._desiredCam.distanceTo(this._targetLook);
     const obstacleHitDist = this.resolveSpringArmHitDist(this._targetLook, this._desiredCam);
     const resolvedDist = computeSpringArmDistance(idealRayDist, 1.85, obstacleHitDist, 0.48);
@@ -2175,7 +2228,7 @@ export class FrogGameEngine {
     const warmth = computeWarmth(this.lanternsLit, this.finalBeaconLit);
     const targetFog = this._fogColorCur;
     if (zone === 'chapter3') {
-      targetFog.copy(this._fogColorCave);
+      targetFog.copy(this._fogColorCave).lerp(this._fogColorCool, 0.42);
     } else if (zone === 'chapter4' && !this.finalBeaconLit) {
       targetFog.copy(this._fogColorVolcano);
     } else if (zone === 'chapter2') {
@@ -2186,14 +2239,14 @@ export class FrogGameEngine {
     (this.scene.background as THREE.Color).lerp(targetFog, 1 - Math.exp(-3 * dt));
     this.fog.color.copy(this.scene.background as THREE.Color);
 
-    const targetSkyOpacity = zone === 'chapter3' ? 0 : zone === 'chapter4' && !this.finalBeaconLit ? 0.24 : 1;
+    const targetSkyOpacity = zone === 'chapter3' ? 0.85 : zone === 'chapter4' && !this.finalBeaconLit ? 0.35 : 1;
     this.skyUniforms.uTime.value = this.totalTime;
     this.skyUniforms.uOpacity.value = THREE.MathUtils.damp(this.skyUniforms.uOpacity.value, targetSkyOpacity, 3, dt);
     this.skyUniforms.uHorizonColor.value.lerp(targetFog, 1 - Math.exp(-2.5 * dt));
 
     const targetDensity =
       zone === 'chapter3'
-        ? 0.017
+        ? 0.0038
         : zone === 'chapter2'
           ? 0.00235 - warmth * 0.00032
           : zone === 'chapter4' && !this.finalBeaconLit
@@ -2204,14 +2257,14 @@ export class FrogGameEngine {
     this.fog.density = THREE.MathUtils.damp(this.fog.density, targetDensity, 2.5, dt);
 
     const targetEnv =
-      zone === 'chapter3' ? 0.08 : zone === 'chapter4' && !this.finalBeaconLit ? 0.16 : 0.24;
+      zone === 'chapter3' ? 0.18 : zone === 'chapter4' && !this.finalBeaconLit ? 0.16 : 0.24;
     this.scene.environmentIntensity = THREE.MathUtils.damp(this.scene.environmentIntensity, targetEnv, 3, dt);
 
-    const targetSun = zone === 'chapter3' ? 0.14 : zone === 'chapter4' && !this.finalBeaconLit ? 1.52 : 1.88 + warmth * 0.28;
+    const targetSun = zone === 'chapter3' ? 1.05 : zone === 'chapter4' && !this.finalBeaconLit ? 1.52 : 1.88 + warmth * 0.28;
     this.sunLight.intensity = THREE.MathUtils.damp(this.sunLight.intensity, targetSun, 3, dt);
     this.sunLight.color.lerpColors(this._sunCool, this._sunWarm, warmth);
 
-    // Keep soft shadow frustum tightly centered on the frog tower across the 440m island
+    // Keep soft shadow frustum tightly centered on the frog tower across the compact diorama island
     this.sunLight.target.position.set(
       this.player.position.x,
       this.player.position.y,
@@ -2223,7 +2276,7 @@ export class FrogGameEngine {
       this.player.position.z + this.sunDirection.z * 68,
     );
 
-    const targetHemi = zone === 'chapter3' ? 0.18 : zone === 'chapter4' && !this.finalBeaconLit ? 0.34 : 0.42 + warmth * 0.08;
+    const targetHemi = zone === 'chapter3' ? 0.36 : zone === 'chapter4' && !this.finalBeaconLit ? 0.34 : 0.42 + warmth * 0.08;
     this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, targetHemi, 3, dt);
 
     // Biome-aware opposing rim/fill light for animated-film silhouette separation

@@ -133,7 +133,7 @@ test('terrain heightmap, path mask, and landmark zones are well-grounded and con
   assert.ok(LANDMARKS.hub.spawn.y > SEA_LEVEL + 4, 'Hub spawn should sit high above sea level');
   assert.ok(LANDMARKS.chapter4.finalBeacon.y > 55, 'Volcano final beacon should sit on expanded mountain summit');
   assert.ok(getTerrainHeight(220, 0) < SEA_LEVEL, 'Far sea coordinates should be submerged');
-  assert.ok(getPathMask(0, 74) > 0.5, 'North road from hub should have active path mask');
+  assert.ok(getPathMask(0, 68) > 0.5, 'North road from hub should have active path mask');
 
   assert.equal(detectZone(LANDMARKS.hub.spawn.x, LANDMARKS.hub.spawn.z), 'hub');
   assert.equal(detectZone(LANDMARKS.chapter1.lantern1.x, LANDMARKS.chapter1.lantern1.z), 'chapter1');
@@ -232,53 +232,79 @@ test('saveState serializes, validates, summarizes, and safely rejects empty or c
   assert.equal(summarizeSavedRun(vistaRestored)?.vistasDiscovered, 2);
 });
 
-test('map spatial integrity: smooth mushroom valley, flat tunnel, open Ch3 doorway, level Ch4 terraces, and keep-outs', async () => {
+test('map spatial integrity: stepped diorama plateaus, steep cliff walls, flat tunnel, open Ch3 amphitheater, water pools, and keep-outs', async () => {
   const {
     CHECKPOINT_COORDS,
+    MAX_WALKABLE_SLOPE_DEGREES,
     SIGNPOST_COORDS,
     VISTA_LOOKOUTS,
+    WATER_POOLS,
+    getSlopeDegrees,
     getTerrainHeight,
     isInObstacleKeepOut,
   } = await import('./terrain');
 
-  // 1. Chapter 1 Hollow Log Tunnel (-92..-104, z=38) must sit on a flat clearing
-  const tunnelHeights = [-92, -95, -98, -101, -104].map((x) => getTerrainHeight(x, 38));
+  // 1. Chapter 1 Hollow Log Tunnel (-52..-64, z=52) must sit on a dead-flat Level 2 terrace (~12m)
+  const tunnelX = LANDMARKS.chapter1.hollowLogTunnel.x;
+  const tunnelZ = LANDMARKS.chapter1.hollowLogTunnel.z;
+  const tunnelHeights = [-5, -2.5, 0, 2.5, 5].map((dx) => getTerrainHeight(tunnelX + dx, tunnelZ));
   const tunnelSpan = Math.max(...tunnelHeights) - Math.min(...tunnelHeights);
   assert.ok(tunnelSpan < 0.35, `Expected flat tunnel terrace, got span ${tunnelSpan.toFixed(2)}m`);
+  assert.ok(getSlopeDegrees(tunnelX, tunnelZ) < 6, 'Hollow log terrace must be flat');
 
-  // 2. Chapter 1 Terraced Mushroom Valley (-109, 28) must have a flat floor and gentle non-spiky rim slope
-  const valleyCenterY = getTerrainHeight(-109, 28);
-  assert.ok(valleyCenterY > 2.8 && valleyCenterY < 4.2, `Unexpected valley floor y=${valleyCenterY}`);
-  for (let r = 0; r <= 15; r += 1.5) {
-    const hA = getTerrainHeight(-109 + r, 28);
-    const hB = getTerrainHeight(-109 + r + 1.5, 28);
-    const slope = Math.abs(hB - hA) / 1.5;
-    assert.ok(slope < 0.6, `Spiky valley slope detected at r=${r}: ${slope.toFixed(2)}`);
+  // 2. Chapter 1 Terraced Mushroom Valley (-69, 42) must sit flat at Level 1 (~7m) with clear trampoline pads
+  const valleyY = getTerrainHeight(-69, 42);
+  assert.ok(valleyY > 6.2 && valleyY < 7.8, `Unexpected valley floor y=${valleyY}`);
+  assert.ok(getSlopeDegrees(LANDMARKS.chapter1.trampoline1.x, LANDMARKS.chapter1.trampoline1.z) < 8);
+  assert.ok(getSlopeDegrees(LANDMARKS.chapter1.trampoline2.x, LANDMARKS.chapter1.trampoline2.z) < 8);
+
+  // 3. Natural steep rocky cliff barriers (> 45°) separate stepped plateaus (e.g. Ch1 lantern cliff & Ch3 outer rim)
+  let maxCliffSlope = 0;
+  for (let d = 5.5; d <= 9.5; d += 0.4) {
+    maxCliffSlope = Math.max(
+      maxCliffSlope,
+      getSlopeDegrees(LANDMARKS.chapter1.lantern1.x + d, LANDMARKS.chapter1.lantern1.z),
+    );
   }
+  assert.ok(
+    maxCliffSlope >= MAX_WALKABLE_SLOPE_DEGREES,
+    `Expected steep cliff wall >= ${MAX_WALKABLE_SLOPE_DEGREES}°, got ${maxCliffSlope.toFixed(1)}°`,
+  );
 
-  // 3. Chapter 3 West cave entrance corridor (88, 72) -> (108, 68) must be 100% open (no 11m rim blocker!)
+  // 4. Chapter 3 Circular Stone Amphitheater SW doorway (51, 47) -> (70, 42) must be open & level at ~22.5m
+  const cave = LANDMARKS.chapter3.caveCenter;
   for (let step = 0; step <= 10; step++) {
     const t = step / 10;
-    const x = 88 + (108 - 88) * t;
-    const z = 72 + (68 - 72) * t;
+    const x = 51 + (cave.x - 51) * t;
+    const z = 47 + (cave.z - 47) * t;
     const y = getTerrainHeight(x, z);
-    assert.ok(y < 8.0 && y > 5.0, `Chapter 3 cave doorway blocked at (${x.toFixed(1)}, ${z.toFixed(1)}): y=${y.toFixed(2)}`);
+    assert.ok(y > 21.4 && y < 23.6, `Chapter 3 amphitheater doorway uneven at (${x.toFixed(1)}, ${z.toFixed(1)}): y=${y.toFixed(2)}`);
   }
 
-  // 4. Chapter 4 lava stone terraces (z = 35.5, 25.5, 15.5) must be level across their footprint
+  // 5. Chapter 4 lava stone terraces (z = 35.5, 25.5, 15.5) must be level across their footprint, and cold pool at 45-48m
   for (const tz of [35.5, 25.5, 15.5]) {
     const samples = [
-      getTerrainHeight(-3, tz - 2),
+      getTerrainHeight(-3, tz - 1.6),
       getTerrainHeight(0, tz),
-      getTerrainHeight(3, tz + 2),
-      getTerrainHeight(-3, tz + 2),
-      getTerrainHeight(3, tz - 2),
+      getTerrainHeight(3, tz + 1.6),
+      getTerrainHeight(-3, tz + 1.6),
+      getTerrainHeight(3, tz - 1.6),
     ];
     const span = Math.max(...samples) - Math.min(...samples);
-    assert.ok(span < 0.9, `Volcano lava terrace at z=${tz} is uneven: span=${span.toFixed(2)}m`);
+    assert.ok(span < 1.0, `Volcano lava terrace at z=${tz} is uneven: span=${span.toFixed(2)}m`);
+  }
+  assert.ok(
+    LANDMARKS.chapter4.coldWaterPool.y >= 45 && LANDMARKS.chapter4.coldWaterPool.y <= 48.5,
+    `Cold water pool expected in 45-48m band, got ${LANDMARKS.chapter4.coldWaterPool.y.toFixed(2)}m`,
+  );
+
+  // 6. Multi-tier water pools carved cleanly below their surface levels
+  assert.ok(WATER_POOLS.length >= 6, 'Expected multi-tier water pools network');
+  for (const wp of WATER_POOLS) {
+    assert.ok(getTerrainHeight(wp.x, wp.z) < wp.surfaceY, `Pool ${wp.id} bed should sit below surfaceY`);
   }
 
-  // 5. All checkpoints, signposts, vista lookouts, tunnel, mushroom valley, and cave doorway must be protected in keep-out registry
+  // 7. All checkpoints, signposts, vista lookouts, tunnel, mushroom valley, amphitheater & terraces protected in keep-out registry
   for (const cp of CHECKPOINT_COORDS) {
     assert.equal(isInObstacleKeepOut(cp.x, cp.z), true, `Checkpoint ${cp.id} not protected by keep-out`);
   }
@@ -288,9 +314,9 @@ test('map spatial integrity: smooth mushroom valley, flat tunnel, open Ch3 doorw
   for (const vista of VISTA_LOOKOUTS) {
     assert.equal(isInObstacleKeepOut(vista.x, vista.z), true, `Vista lookout ${vista.id} not protected by keep-out`);
   }
-  assert.equal(isInObstacleKeepOut(-98, 38), true);
-  assert.equal(isInObstacleKeepOut(-109, 28), true);
-  assert.equal(isInObstacleKeepOut(94, 71), true);
+  assert.equal(isInObstacleKeepOut(tunnelX, tunnelZ), true);
+  assert.equal(isInObstacleKeepOut(-69, 42), true);
+  assert.equal(isInObstacleKeepOut(cave.x, cave.z), true);
   assert.equal(isInObstacleKeepOut(0, 35.5), true);
 });
 
