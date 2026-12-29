@@ -15,13 +15,21 @@ export interface Chapter4Controller {
   platforms: PlatformBox[];
   bugs: BugCollectible[];
   checkpoint: CheckpointData;
+  sealGatePos: Vec3Like;
   readonly finalBeaconLit: boolean;
   getLavaCoolRemaining: () => number;
   getTongueCandidates: () => TongueCandidate[];
   handleTongueAction: (id: string) => { message: string | null; victoryTriggered?: boolean };
   spawnEmberBoulder: (origin: Vec3Like) => void;
   forceIgniteFinalBeacon: () => void;
-  update: (dt: number, elapsed: number, allLanternsLit: boolean) => void;
+  forceOpenSeal: () => void;
+  update: (
+    dt: number,
+    elapsed: number,
+    sealOpen: boolean,
+    sealUnlockProgress?: number,
+    lanternsLit?: readonly [boolean, boolean, boolean],
+  ) => void;
   reset: () => void;
 }
 
@@ -100,15 +108,27 @@ export function buildChapter4Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
     sealGate.add(band);
   }
 
+  const runeCoreMats: THREE.MeshStandardMaterial[] = [];
+  const runeCoreMeshes: THREE.Mesh[] = [];
   for (const rx of [-2.4, 0, 2.4]) {
     const runeFrame = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.62, 0.24, 6), mats.volcanoRock);
     runeFrame.rotation.x = Math.PI / 2;
     runeFrame.position.set(rx, 0.4, 0.66);
     sealGate.add(runeFrame);
 
-    const runeCore = new THREE.Mesh(new THREE.OctahedronGeometry(0.34, 0), mats.lanternFlame);
+    const runeCoreMat = new THREE.MeshStandardMaterial({
+      color: 0x5d442b,
+      emissive: 0x261708,
+      emissiveIntensity: 0.14,
+      roughness: 0.48,
+      metalness: 0.35,
+    });
+    runeCoreMats.push(runeCoreMat);
+
+    const runeCore = new THREE.Mesh(new THREE.OctahedronGeometry(0.34, 0), runeCoreMat);
     runeCore.position.set(rx, 0.4, 0.76);
     sealGate.add(runeCore);
+    runeCoreMeshes.push(runeCore);
   }
   group.add(sealGate);
 
@@ -320,11 +340,18 @@ export function buildChapter4Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
   let steamTimer = 0;
   let finalBeaconLit = false;
 
+  const sealGatePos: Vec3Like = {
+    x: bridgeStart.x,
+    y: bridgeStart.y,
+    z: bridgeStart.z,
+  };
+
   return {
     group,
     platforms,
     bugs,
     checkpoint,
+    sealGatePos,
     get finalBeaconLit() {
       return finalBeaconLit;
     },
@@ -406,10 +433,65 @@ export function buildChapter4Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
       const side = Math.random() > 0.5 ? 1 : -1;
       boulderVel.set(side * 2.4, 3.8, 6.2);
     },
-    update: (dt, elapsed, allLanternsLit) => {
-      sealPlatform.active = !allLanternsLit;
-      const targetSealY = allLanternsLit ? sealOpenY : sealClosedY;
-      sealGate.position.y = THREE.MathUtils.damp(sealGate.position.y, targetSealY, 4.5, dt);
+    update: (
+      dt,
+      elapsed,
+      sealOpen,
+      sealUnlockProgress = sealOpen ? 1 : 0,
+      lanternsLit = sealOpen ? ([true, true, true] as const) : ([false, false, false] as const),
+    ) => {
+      const unlockProg = THREE.MathUtils.clamp(sealUnlockProgress, 0, 1);
+      const isUnlocking = unlockProg > 0 && unlockProg < 1;
+
+      for (let i = 0; i < runeCoreMats.length; i++) {
+        const mat = runeCoreMats[i];
+        const mesh = runeCoreMeshes[i];
+        const lit = lanternsLit[i] || sealOpen;
+        if (isUnlocking) {
+          const localT = THREE.MathUtils.clamp((unlockProg - i * 0.16) / 0.32, 0, 1);
+          if (localT > 0) {
+            const surge = Math.sin(localT * Math.PI);
+            mat.color.setHex(0xfff0a6);
+            mat.emissive.setHex(0xffc940);
+            mat.emissiveIntensity = 1.65 + localT * 0.95 + surge * 1.45 + Math.sin(elapsed * 10 - i * 1.2) * 0.18;
+            mesh.scale.setScalar(1 + surge * 0.28 + localT * 0.08);
+            mesh.rotation.y = elapsed * 2.6 + i;
+          } else if (lit) {
+            mat.color.setHex(0xffe484);
+            mat.emissive.setHex(0xffb830);
+            mat.emissiveIntensity = 1.5 + Math.sin(elapsed * 3.2 + i * 1.1) * 0.18;
+            mesh.scale.setScalar(1.04);
+            mesh.rotation.y = elapsed * 1.2 + i;
+          } else {
+            mat.color.setHex(0x5d442b);
+            mat.emissive.setHex(0x261708);
+            mat.emissiveIntensity = 0.14;
+            mesh.scale.setScalar(1);
+          }
+        } else if (lit) {
+          mat.color.setHex(0xffe484);
+          mat.emissive.setHex(0xffb830);
+          mat.emissiveIntensity = 1.55 + Math.sin(elapsed * 3.2 + i * 1.1) * 0.2;
+          mesh.scale.setScalar(1.05);
+          mesh.rotation.y = elapsed * 1.2 + i;
+        } else {
+          mat.color.setHex(0x5d442b);
+          mat.emissive.setHex(0x261708);
+          mat.emissiveIntensity = 0.14;
+          mesh.scale.setScalar(1);
+        }
+      }
+
+      sealPlatform.active = !sealOpen && unlockProg < 0.85;
+      let targetSealY = sealClosedY;
+      if (sealOpen) {
+        targetSealY = sealOpenY;
+      } else if (unlockProg >= 0.45) {
+        const dropT = THREE.MathUtils.clamp((unlockProg - 0.45) / 0.55, 0, 1);
+        const smoothDrop = dropT * dropT * (3 - 2 * dropT);
+        targetSealY = THREE.MathUtils.lerp(sealClosedY, sealOpenY, smoothDrop);
+      }
+      sealGate.position.y = THREE.MathUtils.damp(sealGate.position.y, targetSealY, isUnlocking ? 6.5 : 4.5, dt);
 
       for (const u of lavaUnits) {
         u.coolTimer = tickLavaCoolTimer(u.coolTimer, dt);
@@ -478,7 +560,26 @@ export function buildChapter4Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
       beaconRig.coreMat.emissiveIntensity = 2.6;
       beaconRig.beamMesh.visible = true;
     },
+    forceOpenSeal: () => {
+      sealGate.position.y = sealOpenY;
+      sealPlatform.active = false;
+      for (let i = 0; i < runeCoreMats.length; i++) {
+        runeCoreMats[i].color.setHex(0xffe484);
+        runeCoreMats[i].emissive.setHex(0xffb830);
+        runeCoreMats[i].emissiveIntensity = 1.6;
+        runeCoreMeshes[i].scale.setScalar(1.05);
+      }
+    },
     reset: () => {
+      sealGate.position.y = sealClosedY;
+      sealPlatform.active = true;
+      for (let i = 0; i < runeCoreMats.length; i++) {
+        runeCoreMats[i].color.setHex(0x5d442b);
+        runeCoreMats[i].emissive.setHex(0x261708);
+        runeCoreMats[i].emissiveIntensity = 0.14;
+        runeCoreMeshes[i].scale.setScalar(1);
+        runeCoreMeshes[i].rotation.set(0, 0, 0);
+      }
       for (const u of lavaUnits) {
         u.coolTimer = 0;
         u.platform.coolTimer = 0;

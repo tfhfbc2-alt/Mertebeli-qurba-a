@@ -1,7 +1,10 @@
-import { detectZoneFromCoords } from './terrain';
+import { VISTA_LOOKOUTS, detectZoneFromCoords, type VistaLookoutSpec } from './terrain';
 import type {
   CrystalPuzzleResult,
   DamageResult,
+  GolemSealStage,
+  GraphicsPresetConfig,
+  GraphicsQuality,
   ScaleLiftState,
   SpringState,
   TongueCandidate,
@@ -11,10 +14,14 @@ import type {
 
 export const MAX_HEARTS = 3;
 export const TOTAL_BUGS = 15;
+export const TOTAL_VISTAS = VISTA_LOOKOUTS.length;
 export const NORMAL_HEIGHT = 2.55;
 export const SQUASH_HEIGHT = 1.15;
 export const LAVA_COOL_DURATION = 14;
 export const DEFAULT_TONGUE_RANGE = 13.5;
+export const GOLEM_UNLOCK_DURATION = 2.4;
+export const VISTA_CINEMATIC_DURATION = 3.0;
+export const LANTERN_CINEMATIC_DURATION = 1.8;
 
 export const ZONE_NAMES_AZ: Record<ZoneId, string> = {
   hub: 'Mərkəz · Qədim Ağac',
@@ -203,4 +210,114 @@ export function getSurfaceDustColorHex(zone: ZoneId, onPath: boolean): number {
   if (zone === 'chapter2') return 0xc8ebf5;
   if (onPath) return 0xd4be94;
   return 0xb8cf92;
+}
+
+export const GRAPHICS_PRESETS: Record<GraphicsQuality, GraphicsPresetConfig> = {
+  low: {
+    quality: 'low',
+    labelAz: 'Aşağı',
+    shadowsEnabled: false,
+    shadowMapSize: 512,
+    bloomEnabled: false,
+    grassDensity: 0.35,
+    maxDpr: 1.0,
+  },
+  medium: {
+    quality: 'medium',
+    labelAz: 'Orta',
+    shadowsEnabled: true,
+    shadowMapSize: 1024,
+    bloomEnabled: true,
+    grassDensity: 0.7,
+    maxDpr: 1.25,
+  },
+  high: {
+    quality: 'high',
+    labelAz: 'Yüksək',
+    shadowsEnabled: true,
+    shadowMapSize: 2048,
+    bloomEnabled: true,
+    grassDensity: 1.0,
+    maxDpr: 1.5,
+  },
+};
+
+export function parseGraphicsQuality(raw: unknown): GraphicsQuality {
+  if (raw === 'low' || raw === 'medium' || raw === 'high') {
+    return raw;
+  }
+  return 'high';
+}
+
+export function getGraphicsPreset(quality: GraphicsQuality): GraphicsPresetConfig {
+  return GRAPHICS_PRESETS[quality] ?? GRAPHICS_PRESETS.high;
+}
+
+export function findNearbyVista(x: number, z: number, maxDist = 5.4): VistaLookoutSpec | null {
+  let best: VistaLookoutSpec | null = null;
+  let bestDist = maxDist;
+  for (let i = 0; i < VISTA_LOOKOUTS.length; i++) {
+    const v = VISTA_LOOKOUTS[i];
+    const d = Math.hypot(x - v.x, z - v.z);
+    if (d < bestDist) {
+      bestDist = d;
+      best = v;
+    }
+  }
+  return best;
+}
+
+export function getVistaProgressSummary(discoveredIds: readonly string[]): {
+  count: number;
+  total: number;
+  allDiscovered: boolean;
+} {
+  const valid = new Set(VISTA_LOOKOUTS.map((v) => v.id));
+  const seen = new Set<string>();
+  for (const id of discoveredIds) {
+    if (valid.has(id)) seen.add(id);
+  }
+  const count = seen.size;
+  return {
+    count,
+    total: TOTAL_VISTAS,
+    allDiscovered: count >= TOTAL_VISTAS,
+  };
+}
+
+export function evaluateGolemSealStage(
+  allLanternsLit: boolean,
+  playerNearGate: boolean,
+  unlockElapsed: number,
+  unlockDuration = GOLEM_UNLOCK_DURATION,
+): GolemSealStage {
+  if (!allLanternsLit) {
+    return playerNearGate ? 'warning' : 'sealed';
+  }
+  if (unlockElapsed < unlockDuration) {
+    return 'unlocking';
+  }
+  return 'open';
+}
+
+export function computeSpringArmDistance(
+  desiredDist: number,
+  minDist: number,
+  obstacleHitDist: number | null,
+  padding = 0.45,
+): number {
+  const clampedMin = Math.max(0.8, minDist);
+  const clampedDesired = Math.max(clampedMin, desiredDist);
+  if (obstacleHitDist === null || !Number.isFinite(obstacleHitDist)) {
+    return clampedDesired;
+  }
+  return Math.max(clampedMin, Math.min(clampedDesired, obstacleHitDist - padding));
+}
+
+export function stepSpringArm(currentDist: number, targetDist: number, dt: number): number {
+  const clampedDt = Math.min(Math.max(dt, 0), 0.05);
+  // Snap inward quickly on occlusion to prevent wall clipping, ease back out smoothly when clear
+  const speed = targetDist < currentDist ? 18 : 5.5;
+  const alpha = 1 - Math.exp(-speed * clampedDt);
+  return currentDist + (targetDist - currentDist) * alpha;
 }

@@ -76,6 +76,37 @@ export const BugIcon: React.FC = () => (
   </svg>
 );
 
+export const VistaIcon: React.FC = () => (
+  <svg viewBox="0 0 28 28" className="w-5 h-5 md:w-6 md:h-6 shrink-0" aria-hidden="true">
+    <circle cx="18.8" cy="8.2" r="3.1" fill="#f7c85c" stroke="#0c1513" strokeWidth="1.5" />
+    <path
+      d="M18.8 3.2V4.1M23.3 8.2H22.4M22.1 4.9L21.4 5.6"
+      stroke="#ffe699"
+      strokeWidth="1.3"
+      strokeLinecap="round"
+    />
+    <path
+      d="M10.5 21.5L17.4 12.2L24.5 21.5H10.5Z"
+      fill="#267d78"
+      stroke="#0c1513"
+      strokeWidth="1.7"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M3.5 21.5L10.8 10.6L18.2 21.5H3.5Z"
+      fill="#4ab8ab"
+      stroke="#0c1513"
+      strokeWidth="1.7"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M8.6 13.9L10.8 10.6L13.0 13.9L11.6 13.1L10.8 14.3L10.0 13.1L8.6 13.9Z"
+      fill="#fff1b8"
+    />
+    <path d="M3 22.8H25" stroke="#f4be5e" strokeWidth="1.8" strokeLinecap="round" />
+  </svg>
+);
+
 export const FrogTowerEmblem: React.FC = () => (
   <svg viewBox="0 0 112 112" className="w-16 h-16 md:w-24 md:h-24 shrink-0" aria-hidden="true">
     <circle cx="56" cy="58" r="46" fill="#182b27" fillOpacity="0.84" stroke="#62946e" strokeWidth="2" />

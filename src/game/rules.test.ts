@@ -206,10 +206,30 @@ test('saveState serializes, validates, summarizes, and safely rejects empty or c
   assert.deepEqual(summary, {
     lanternsLitCount: 1,
     bugsCollected: 2,
+    vistasDiscovered: 0,
     zone: 'chapter2',
     zoneNameAz: 'Bölüm 2 · Sallanma Kanyonu',
     elapsedSec: 142,
   });
+
+  // Vista-only progress should count as meaningful and deduplicate/filter invalid vista IDs
+  const vistaSaveRaw = JSON.stringify({
+    version: 1,
+    checkpointId: 'cp_hub',
+    lanternsLit: [false, false, false],
+    finalBeaconLit: false,
+    collectedBugIds: [],
+    discoveredVistaIds: ['vista_west_forest', 'vista_west_forest', 'invalid_vista_id', 'vista_volcano_gate'],
+    puzzles: { ch1BridgeDropped: false, ch2BridgeDropped: false, ch3DoorOpen: false, ch4SealOpen: false },
+    hearts: 3,
+    elapsedPlaySec: 45,
+    freeExplore: false,
+    savedAt: 3000,
+  });
+  const vistaRestored = parseSavedRun(vistaSaveRaw);
+  assert.ok(vistaRestored);
+  assert.deepEqual(vistaRestored.discoveredVistaIds, ['vista_west_forest', 'vista_volcano_gate']);
+  assert.equal(summarizeSavedRun(vistaRestored)?.vistasDiscovered, 2);
 });
 
 test('map spatial integrity: smooth mushroom valley, flat tunnel, open Ch3 doorway, level Ch4 terraces, and keep-outs', async () => {
@@ -291,4 +311,72 @@ test('procedural tileable noise wraps seamlessly and biome weather stays dry in 
   assert.ok(computeBiomeRainIntensity('chapter2', 30) > 0.6);
   const hubShower = computeBiomeRainIntensity('hub', 32);
   assert.ok(hubShower >= 0 && hubShower <= 0.6);
+});
+
+test('graphics quality presets scale shadows, bloom, grass density, and DPR cleanly', async () => {
+  const { getGraphicsPreset, parseGraphicsQuality } = await import('./rules');
+
+  assert.equal(parseGraphicsQuality('low'), 'low');
+  assert.equal(parseGraphicsQuality('medium'), 'medium');
+  assert.equal(parseGraphicsQuality('high'), 'high');
+  assert.equal(parseGraphicsQuality('ultra'), 'high');
+  assert.equal(parseGraphicsQuality(null), 'high');
+
+  const low = getGraphicsPreset('low');
+  const med = getGraphicsPreset('medium');
+  const high = getGraphicsPreset('high');
+
+  assert.equal(low.labelAz, 'Aşağı');
+  assert.equal(med.labelAz, 'Orta');
+  assert.equal(high.labelAz, 'Yüksək');
+  assert.equal(low.shadowsEnabled, false);
+  assert.equal(low.bloomEnabled, false);
+  assert.ok(low.grassDensity < med.grassDensity && med.grassDensity < high.grassDensity);
+  assert.ok(low.shadowMapSize < med.shadowMapSize && med.shadowMapSize < high.shadowMapSize);
+  assert.ok(low.maxDpr <= med.maxDpr && med.maxDpr <= high.maxDpr);
+});
+
+test('scenic vista proximity detection and 4/4 collection progress track valid lookouts', async () => {
+  const { TOTAL_VISTAS, findNearbyVista, getVistaProgressSummary } = await import('./rules');
+  const { VISTA_LOOKOUTS } = await import('./terrain');
+
+  assert.equal(TOTAL_VISTAS, 4);
+  const first = VISTA_LOOKOUTS[0];
+  assert.equal(findNearbyVista(first.x + 1.2, first.z - 0.8)?.id, first.id);
+  assert.equal(findNearbyVista(0, 110), null);
+
+  assert.deepEqual(getVistaProgressSummary([]), { count: 0, total: 4, allDiscovered: false });
+  assert.deepEqual(getVistaProgressSummary([first.id, first.id, 'bogus']), {
+    count: 1,
+    total: 4,
+    allDiscovered: false,
+  });
+  assert.deepEqual(
+    getVistaProgressSummary(VISTA_LOOKOUTS.map((v) => v.id)),
+    { count: 4, total: 4, allDiscovered: true },
+  );
+});
+
+test('padlock lava golem seal stage transitions through sealed, warning, unlocking, and open', async () => {
+  const { GOLEM_UNLOCK_DURATION, evaluateGolemSealStage } = await import('./rules');
+
+  assert.equal(evaluateGolemSealStage(false, false, 0), 'sealed');
+  assert.equal(evaluateGolemSealStage(false, true, 0), 'warning');
+  assert.equal(evaluateGolemSealStage(true, true, 0), 'unlocking');
+  assert.equal(evaluateGolemSealStage(true, true, GOLEM_UNLOCK_DURATION * 0.5), 'unlocking');
+  assert.equal(evaluateGolemSealStage(true, false, GOLEM_UNLOCK_DURATION), 'open');
+});
+
+test('spring-arm camera distance clamps cleanly against obstacles and pulls in faster than easing out', async () => {
+  const { computeSpringArmDistance, stepSpringArm } = await import('./rules');
+
+  assert.equal(computeSpringArmDistance(5.5, 1.85, null), 5.5);
+  assert.equal(computeSpringArmDistance(5.5, 1.85, 3.6, 0.45), 3.15);
+  assert.equal(computeSpringArmDistance(5.5, 1.85, 1.2, 0.45), 1.85);
+
+  const pullIn = stepSpringArm(5.5, 2.5, 0.05);
+  const easeOut = stepSpringArm(2.5, 5.5, 0.05);
+  const pullInDelta = 5.5 - pullIn;
+  const easeOutDelta = easeOut - 2.5;
+  assert.ok(pullInDelta > easeOutDelta * 2, `Expected fast pull-in (${pullInDelta}) vs gentle ease-out (${easeOutDelta})`);
 });

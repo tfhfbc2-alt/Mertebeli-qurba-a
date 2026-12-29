@@ -1,7 +1,8 @@
 import * as THREE from 'three';
-import { getRouteRuneGlowTarget, type WaystoneRouteId } from './rules';
+import { getGraphicsPreset, getRouteRuneGlowTarget, type WaystoneRouteId } from './rules';
 import {
   applyFoliageWindAndRimShader,
+  applyGrassWindAndBendShader,
   computeBiomeRainIntensity,
   createOceanWaterMaterial,
   createVolumetricShaftMaterial,
@@ -29,13 +30,14 @@ import {
   smoothstep,
   valueNoise2D,
 } from './terrain';
-import type { Vec3Like, ZoneId } from './types';
+import type { GraphicsQuality, Vec3Like, ZoneId } from './types';
 
 export interface UnifiedIslandOptions {
   castShadows?: boolean;
   terrainSegments?: number;
   treeCount?: number;
   maxAnisotropy?: number;
+  maxGrassCount?: number;
 }
 
 export interface IslandAtmosphereSync {
@@ -46,6 +48,7 @@ export interface IslandAtmosphereSync {
   horizonColor?: THREE.Color;
   fogColor?: THREE.Color;
   fogDensity?: number;
+  discoveredVistaIds?: ReadonlySet<string> | readonly string[];
 }
 
 export interface UnifiedIslandController {
@@ -58,6 +61,10 @@ export interface UnifiedIslandController {
   };
   getHeight: (x: number, z: number) => number;
   getNormal: (x: number, z: number, target?: THREE.Vector3) => THREE.Vector3;
+  setGraphicsQuality: (quality: GraphicsQuality) => void;
+  spawnWaterRipple: (x: number, y: number, z: number, maxScale?: number) => void;
+  spawnFootprint: (x: number, y: number, z: number, yaw: number, colorHex?: number) => void;
+  triggerRuneWave: (route: WaystoneRouteId) => void;
   update: (
     dt: number,
     elapsed: number,
@@ -165,6 +172,101 @@ function createWoodenSignTexture(labelAz: string, accentHex: string): THREE.Canv
   return tex;
 }
 
+/**
+ * Procedural 3-blade crossed grass tuft (9 triangles total, base at y=0,
+ * tapered tips at y=0.58..0.72, slight outward curve, soft upward-biased normals).
+ */
+function createGrassTuftGeometry(): THREE.BufferGeometry {
+  const bladeSpecs: ReadonlyArray<{
+    yaw: number;
+    height: number;
+    baseWidth: number;
+    midWidth: number;
+    baseOffset: number;
+    leanMid: number;
+    leanTip: number;
+  }> = [
+    { yaw: 0.0, height: 0.68, baseWidth: 0.095, midWidth: 0.056, baseOffset: 0.032, leanMid: 0.045, leanTip: 0.145 },
+    { yaw: 2.12, height: 0.58, baseWidth: 0.09, midWidth: 0.052, baseOffset: 0.038, leanMid: 0.05, leanTip: 0.16 },
+    { yaw: 4.24, height: 0.72, baseWidth: 0.092, midWidth: 0.054, baseOffset: 0.034, leanMid: 0.04, leanTip: 0.135 },
+  ];
+
+  const vertCount = bladeSpecs.length * 5;
+  const positions = new Float32Array(vertCount * 3);
+  const normals = new Float32Array(vertCount * 3);
+  const colors = new Float32Array(vertCount * 3);
+  const indices: number[] = [];
+
+  for (let b = 0; b < bladeSpecs.length; b++) {
+    const spec = bladeSpecs[b];
+    const cosY = Math.cos(spec.yaw);
+    const sinY = Math.sin(spec.yaw);
+    // Blade tangent (width axis) and outward normal axis in XZ plane
+    const tx = cosY;
+    const tz = -sinY;
+    const ox = sinY;
+    const oz = cosY;
+
+    const baseV = b * 5;
+    const localPts: ReadonlyArray<[number, number, number, number]> = [
+      // [lateral, height, outward, aoShade]
+      [-spec.baseWidth, 0.0, spec.baseOffset, 0.66],
+      [spec.baseWidth, 0.0, spec.baseOffset, 0.66],
+      [-spec.midWidth, spec.height * 0.54, spec.baseOffset + spec.leanMid, 0.9],
+      [spec.midWidth, spec.height * 0.54, spec.baseOffset + spec.leanMid, 0.9],
+      [0.0, spec.height, spec.baseOffset + spec.leanTip, 1.08],
+    ];
+
+    for (let k = 0; k < 5; k++) {
+      const [lat, py, out, shade] = localPts[k];
+      const vi = baseV + k;
+      positions[vi * 3] = tx * lat + ox * out;
+      positions[vi * 3 + 1] = py;
+      positions[vi * 3 + 2] = tz * lat + oz * out;
+
+      // Soft upward-biased normals for seamless meadow lighting without crossed-plane seams
+      const outWeight = k < 2 ? 0.32 : k < 4 ? 0.22 : 0.08;
+      const nx = ox * outWeight;
+      const ny = 1.0;
+      const nz = oz * outWeight;
+      const invLen = 1 / Math.hypot(nx, ny, nz);
+      normals[vi * 3] = nx * invLen;
+      normals[vi * 3 + 1] = ny * invLen;
+      normals[vi * 3 + 2] = nz * invLen;
+
+      const t = py / spec.height;
+      colors[vi * 3] = shade * (0.92 + t * 0.12);
+      colors[vi * 3 + 1] = shade * (0.98 + t * 0.06);
+      colors[vi * 3 + 2] = shade * (0.96 - t * 0.1);
+    }
+
+    // 3 triangles per blade (9 triangles total)
+    indices.push(baseV, baseV + 1, baseV + 3);
+    indices.push(baseV, baseV + 3, baseV + 2);
+    indices.push(baseV + 2, baseV + 3, baseV + 4);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+function isVistaDiscovered(
+  id: string,
+  discovered?: ReadonlySet<string> | readonly string[],
+): boolean {
+  if (!discovered) return false;
+  if (discovered instanceof Set) return discovered.has(id);
+  if (Array.isArray(discovered)) return discovered.includes(id);
+  return typeof (discovered as ReadonlySet<string>).has === 'function'
+    ? (discovered as ReadonlySet<string>).has(id)
+    : false;
+}
+
 export function buildUnifiedIsland(
   scene: THREE.Scene,
   options: UnifiedIslandOptions = {},
@@ -172,6 +274,7 @@ export function buildUnifiedIsland(
   const castShadows = options.castShadows ?? true;
   const terrainSegments = options.terrainSegments ?? 210;
   const treeCount = options.treeCount ?? 760;
+  const maxGrassCount = Math.max(0, Math.floor(options.maxGrassCount ?? 3200));
 
   const group = new THREE.Group();
   group.name = 'UnifiedMountainIsland';
@@ -832,6 +935,26 @@ export function buildUnifiedIsland(
   const railPostGeo = trackGeo(new THREE.CylinderGeometry(0.11, 0.13, 1.35, 6));
   const railBarGeo = trackGeo(new THREE.BoxGeometry(4.4, 0.12, 0.12));
   const plinthGeo = trackGeo(new THREE.CylinderGeometry(0.32, 0.44, 1.15, 7));
+  const vistaBeaconGeo = trackGeo(new THREE.OctahedronGeometry(0.24, 0));
+
+  interface VistaBeaconNode {
+    id: string;
+    mesh: THREE.Mesh;
+    mat: THREE.MeshStandardMaterial;
+    baseY: number;
+    phase: number;
+    discoveredBlend: number;
+  }
+  const vistaBeacons: VistaBeaconNode[] = [];
+  const cVistaAmber = new THREE.Color(0xffc766);
+  const cVistaTeal = new THREE.Color(0x5ae8d8);
+  const cVistaEmerald = new THREE.Color(0x62f2a2);
+  const cVistaGold = new THREE.Color(0xffe478);
+  const cVistaEmissiveAmber = new THREE.Color(0xff9f38);
+  const cVistaEmissiveTeal = new THREE.Color(0x2cd8c8);
+  const cVistaEmissiveGold = new THREE.Color(0xffdc5e);
+  const cVistaTmpColor = new THREE.Color();
+  const cVistaTmpEmissive = new THREE.Color();
 
   for (const v of VISTA_LOOKOUTS) {
     const vy = getTerrainHeight(v.x, v.z);
@@ -877,6 +1000,29 @@ export function buildUnifiedIsland(
     scope.position.set(0, 1.62, -1.08);
     vg.add(scope);
 
+    // Floating diamond crystal discovery beacon above the compass plinth
+    const beaconMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x7ce8d8,
+        emissive: 0xffa840,
+        emissiveIntensity: 0.85,
+        roughness: 0.22,
+        metalness: 0.24,
+      }),
+    );
+    const beacon = new THREE.Mesh(vistaBeaconGeo, beaconMat);
+    beacon.position.set(0, 2.15, -1.05);
+    beacon.scale.set(0.92, 1.28, 0.92);
+    vg.add(beacon);
+    vistaBeacons.push({
+      id: v.id,
+      mesh: beacon,
+      mat: beaconMat,
+      baseY: 2.15,
+      phase: (v.x + v.z) * 0.14,
+      discoveredBlend: 0,
+    });
+
     // Cozy corner lantern post
     const lPost = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.1, 0.14, 2.6, 6)), signPostWoodMat);
     lPost.position.set(2.05, 1.62, -1.72);
@@ -899,46 +1045,17 @@ export function buildUnifiedIsland(
   }
 
   // =========================================================================
-  // 3. MAGIC RUNE WAYSTONES (REACTIVE TO LIT LANTERNS)
+  // 3. MAGIC RUNE WAYSTONES (REACTIVE TO LIT LANTERNS & SEQUENTIAL WAVES)
   // =========================================================================
   const waystoneBaseMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x626b64, roughness: 0.9, metalness: 0.05 }));
-  const routeRuneMats: Record<WaystoneRouteId, THREE.MeshStandardMaterial> = {
-    chapter1: trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x738a7a,
-        emissive: 0xffc84a,
-        emissiveIntensity: 0.08,
-        roughness: 0.34,
-        metalness: 0.15,
-      }),
-    ),
-    chapter2: trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x6d8490,
-        emissive: 0xffcf5c,
-        emissiveIntensity: 0.08,
-        roughness: 0.34,
-        metalness: 0.15,
-      }),
-    ),
-    chapter3: trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x608586,
-        emissive: 0xffe06b,
-        emissiveIntensity: 0.08,
-        roughness: 0.34,
-        metalness: 0.15,
-      }),
-    ),
-    chapter4: trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x6e5f5d,
-        emissive: 0xff7e2e,
-        emissiveIntensity: 0.08,
-        roughness: 0.3,
-        metalness: 0.18,
-      }),
-    ),
+  const routeRuneStyle: Record<
+    WaystoneRouteId,
+    { color: number; emissive: number; roughness: number; metalness: number }
+  > = {
+    chapter1: { color: 0x738a7a, emissive: 0xffc84a, roughness: 0.34, metalness: 0.15 },
+    chapter2: { color: 0x6d8490, emissive: 0xffcf5c, roughness: 0.34, metalness: 0.15 },
+    chapter3: { color: 0x608586, emissive: 0xffe06b, roughness: 0.34, metalness: 0.15 },
+    chapter4: { color: 0x6e5f5d, emissive: 0xff7e2e, roughness: 0.3, metalness: 0.18 },
   };
 
   const waystoneCoords: Record<WaystoneRouteId, ReadonlyArray<[number, number]>> = {
@@ -980,16 +1097,36 @@ export function buildUnifiedIsland(
   const wsRuneBandGeo = trackGeo(new THREE.CylinderGeometry(0.285, 0.315, 0.24, 6));
   const wsGemGeo = trackGeo(new THREE.OctahedronGeometry(0.22, 0));
 
-  const waystoneGems: Array<{ mesh: THREE.Mesh; baseY: number; route: WaystoneRouteId; phase: number }> = [];
+  interface WaystoneGemNode {
+    mesh: THREE.Mesh;
+    mat: THREE.MeshStandardMaterial;
+    baseY: number;
+    route: WaystoneRouteId;
+    routeIndex: number;
+    routeCount: number;
+    phase: number;
+  }
+  const waystoneGems: WaystoneGemNode[] = [];
 
   for (const rKey of routeKeys) {
-    const runeMat = routeRuneMats[rKey];
-    for (let i = 0; i < waystoneCoords[rKey].length; i++) {
-      const [wx, wz] = waystoneCoords[rKey][i];
+    const style = routeRuneStyle[rKey];
+    const coords = waystoneCoords[rKey];
+    for (let i = 0; i < coords.length; i++) {
+      const [wx, wz] = coords[i];
       const wy = getTerrainHeight(wx, wz);
       const stoneGroup = new THREE.Group();
       stoneGroup.position.set(wx, wy - 0.08, wz);
       stoneGroup.rotation.y = (i * 1.15) % (Math.PI * 2);
+
+      const stoneRuneMat = trackMat(
+        new THREE.MeshStandardMaterial({
+          color: style.color,
+          emissive: style.emissive,
+          emissiveIntensity: 0.08,
+          roughness: style.roughness,
+          metalness: style.metalness,
+        }),
+      );
 
       const pillar = new THREE.Mesh(wsPillarGeo, waystoneBaseMat);
       pillar.position.y = 0.72;
@@ -997,14 +1134,22 @@ export function buildUnifiedIsland(
       pillar.receiveShadow = true;
       stoneGroup.add(pillar);
 
-      const band = new THREE.Mesh(wsRuneBandGeo, runeMat);
+      const band = new THREE.Mesh(wsRuneBandGeo, stoneRuneMat);
       band.position.y = 1.02;
       stoneGroup.add(band);
 
-      const gem = new THREE.Mesh(wsGemGeo, runeMat);
+      const gem = new THREE.Mesh(wsGemGeo, stoneRuneMat);
       gem.position.y = 1.72;
       stoneGroup.add(gem);
-      waystoneGems.push({ mesh: gem, baseY: 1.72, route: rKey, phase: i * 0.85 });
+      waystoneGems.push({
+        mesh: gem,
+        mat: stoneRuneMat,
+        baseY: 1.72,
+        route: rKey,
+        routeIndex: i,
+        routeCount: coords.length,
+        phase: i * 0.85,
+      });
 
       group.add(stoneGroup);
     }
@@ -1016,9 +1161,28 @@ export function buildUnifiedIsland(
     chapter3: 0,
     chapter4: 0,
   };
+  const routeWaveStart: Record<WaystoneRouteId, number> = {
+    chapter1: -999,
+    chapter2: -999,
+    chapter3: -999,
+    chapter4: -999,
+  };
+  const routeBaseEmissive: Record<WaystoneRouteId, number> = {
+    chapter1: 0.08,
+    chapter2: 0.08,
+    chapter3: 0.08,
+    chapter4: 0.08,
+  };
+  const routeBaseColors: Record<WaystoneRouteId, THREE.Color> = {
+    chapter1: new THREE.Color(0x6d7f76),
+    chapter2: new THREE.Color(0x6d7f76),
+    chapter3: new THREE.Color(0x6d7f76),
+    chapter4: new THREE.Color(0x6d7f76),
+  };
   const cRuneOff = new THREE.Color(0x6d7f76);
   const cRuneGold = new THREE.Color(0xffe184);
   const cRuneVolcano = new THREE.Color(0xff9f54);
+  const cRuneFlash = new THREE.Color(0xfffbe6);
 
   // =========================================================================
   // 4. INSTANCED CONIFERS (760 — grander towering storybook pines across 440m island)
@@ -1520,6 +1684,278 @@ export function buildUnifiedIsland(
   group.add(rainInst);
   let rainCurrentOpacity = 0;
 
+  // =========================================================================
+  // 12. INSTANCED WIND-SWAYING & PLAYER-REACTIVE GRASS COVER
+  // =========================================================================
+  const playerPosUniform = { value: new THREE.Vector3(0, 10, 62 + HUB_SHIFT.z) };
+  let grassSeed = 9137;
+  const grassRand = () => {
+    grassSeed = (grassSeed * 16807) % 2147483647;
+    return (grassSeed - 1) / 2147483646;
+  };
+
+  interface GrassPlacement {
+    x: number;
+    y: number;
+    z: number;
+    nx: number;
+    ny: number;
+    nz: number;
+    scaleXZ: number;
+    scaleY: number;
+    rotY: number;
+    colorHex: number;
+  }
+
+  const grassPlacements: GrassPlacement[] = [];
+  const cGrassMeadow = new THREE.Color(0x458038);
+  const cGrassSunlit = new THREE.Color(0x7cb346);
+  const cGrassLush = new THREE.Color(0x346a34);
+  const cGrassCanyon = new THREE.Color(0x377a52);
+  const cGrassTmp = new THREE.Color();
+
+  const tryPlaceGrass = (gx: number, gz: number, requirePathEdge: boolean): boolean => {
+    if (grassPlacements.length >= maxGrassCount) return false;
+    // Skip Chapter 3 cave interior & Chapter 4 volcanic peak
+    if (Math.hypot(gx - 108, gz - 68) < 24) return false;
+    if (Math.hypot(gx, gz + 4) < 48) return false;
+    if (isInFloraKeepOut(gx, gz)) return false;
+
+    const pm = getPathMask(gx, gz);
+    if (requirePathEdge && (pm < 0.03 || pm > 0.32)) return false;
+
+    const gy = getTerrainHeight(gx, gz);
+    if (gy < SEA_LEVEL + 1.0 || gy > 27) return false;
+
+    const [nx, ny, nz] = getTerrainNormalTuple(gx, gz);
+    if (ny < 0.78) return false;
+
+    const nBiome = valueNoise2D(gx * 0.068 + 11.4, gz * 0.068 - 7.2);
+    const nPatch = valueNoise2D(gx * 0.21 - 4.1, gz * 0.21 + 9.6);
+    cGrassTmp.copy(cGrassMeadow).lerp(cGrassSunlit, nBiome * 0.68 + nPatch * 0.22);
+    if (nBiome < 0.36) {
+      cGrassTmp.lerp(cGrassLush, (0.36 - nBiome) * 1.15);
+    }
+    if (gx < -45 && gz < -15) {
+      cGrassTmp.lerp(cGrassCanyon, 0.38);
+    }
+
+    const edgeScale = pm >= 0.03 && pm <= 0.32 ? 1.08 : 1.0;
+    grassPlacements.push({
+      x: gx,
+      y: gy - 0.03,
+      z: gz,
+      nx,
+      ny,
+      nz,
+      scaleXZ: (0.82 + grassRand() * 0.5) * edgeScale,
+      scaleY: (0.78 + grassRand() * 0.58) * edgeScale,
+      rotY: grassRand() * Math.PI * 2,
+      colorHex: cGrassTmp.getHex(),
+    });
+    return true;
+  };
+
+  if (maxGrassCount > 0) {
+    // Pass 1 (~45%): Dense lush clusters framing path borders (getPathMask in 0.03..0.32)
+    const pathTarget = Math.floor(maxGrassCount * 0.45);
+    const grassRoutes: ReadonlyArray<WaystoneRouteId> = ['chapter1', 'chapter2', 'chapter3', 'chapter4'];
+    for (let pass = 0; pass < 3 && grassPlacements.length < pathTarget; pass++) {
+      for (const rKey of grassRoutes) {
+        for (const [ax, az, bx, bz] of ROUTE_PATHS[rKey]) {
+          if (grassPlacements.length >= pathTarget) break;
+          const segLen = Math.hypot(bx - ax, bz - az);
+          const steps = Math.max(4, Math.floor(segLen / 1.9));
+          const perpX = -(bz - az) / (segLen || 1);
+          const perpZ = (bx - ax) / (segLen || 1);
+          for (let s = 0; s <= steps && grassPlacements.length < pathTarget; s++) {
+            const t = (s + grassRand() * 0.85) / (steps + 1);
+            const cx = ax + (bx - ax) * t;
+            const cz = az + (bz - az) * t;
+            for (const side of [-1, 1]) {
+              if (grassPlacements.length >= pathTarget) break;
+              const offset = 4.5 + grassRand() * 2.55;
+              const bxEdge = cx + perpX * side * offset;
+              const bzEdge = cz + perpZ * side * offset;
+              if (tryPlaceGrass(bxEdge, bzEdge, true)) {
+                // Cluster companion tuft right beside the path border
+                if (grassPlacements.length < pathTarget && grassRand() > 0.35) {
+                  tryPlaceGrass(
+                    bxEdge + (grassRand() - 0.5) * 1.4,
+                    bzEdge + (grassRand() - 0.5) * 1.4,
+                    true,
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Pass 2 (~30%): Lush sunlit meadows across Hub, Chapter 1 & Chapter 2
+    const biomeMeadowTarget = Math.floor(maxGrassCount * 0.76);
+    const meadowCenters: ReadonlyArray<[number, number, number, number]> = [
+      [0, 62 + HUB_SHIFT.z, 11, 56], // Hub sunlit meadow
+      [-86, 42, 6, 54], // Chapter 1 forest glades
+      [-86, -30, 6, 62], // Chapter 2 canyon ridge meadows
+    ];
+    for (let i = 0; i < maxGrassCount * 4 && grassPlacements.length < biomeMeadowTarget; i++) {
+      const [mx, mz, minR, maxR] = meadowCenters[i % meadowCenters.length];
+      const a = grassRand() * Math.PI * 2;
+      const r = minR + Math.sqrt(grassRand()) * (maxR - minR);
+      const gx = mx + Math.cos(a) * r;
+      const gz = mz + Math.sin(a) * r;
+      if (tryPlaceGrass(gx, gz, false) && grassPlacements.length < biomeMeadowTarget && grassRand() > 0.48) {
+        tryPlaceGrass(gx + (grassRand() - 0.5) * 1.7, gz + (grassRand() - 0.5) * 1.7, false);
+      }
+    }
+
+    // Pass 3 (remaining): Open sunlit island meadows
+    for (let i = 0; i < maxGrassCount * 8 && grassPlacements.length < maxGrassCount; i++) {
+      const a = grassRand() * Math.PI * 2;
+      const r = 22 + Math.sqrt(grassRand()) * 134;
+      const gx = Math.cos(a) * r;
+      const gz = Math.sin(a) * r;
+      tryPlaceGrass(gx, gz, false);
+    }
+
+    // Deterministic Fisher-Yates shuffle so quality density presets thin grass evenly everywhere
+    for (let i = grassPlacements.length - 1; i > 0; i--) {
+      const j = Math.floor(grassRand() * (i + 1));
+      const tmp = grassPlacements[i];
+      grassPlacements[i] = grassPlacements[j];
+      grassPlacements[j] = tmp;
+    }
+  }
+
+  const placedGrassCount = grassPlacements.length;
+  const grassGeo = trackGeo(createGrassTuftGeometry());
+  const grassMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.84,
+      metalness: 0.02,
+      side: THREE.DoubleSide,
+    }),
+  );
+  applyGrassWindAndBendShader(grassMat, shaderTime, playerPosUniform, 0.15);
+
+  const grassInst = new THREE.InstancedMesh(grassGeo, grassMat, Math.max(1, placedGrassCount));
+  grassInst.receiveShadow = true;
+  grassInst.castShadow = false;
+  grassInst.count = placedGrassCount;
+
+  for (let i = 0; i < placedGrassCount; i++) {
+    const g = grassPlacements[i];
+    normalVec.set(g.nx, g.ny, g.nz).lerp(upVec, 0.55).normalize();
+    alignQuat.setFromUnitVectors(upVec, normalVec);
+    yawQuat.setFromAxisAngle(upVec, g.rotY);
+    dummy.position.set(g.x, g.y, g.z);
+    dummy.quaternion.copy(alignQuat).multiply(yawQuat);
+    dummy.scale.set(g.scaleXZ, g.scaleY, g.scaleXZ);
+    dummy.updateMatrix();
+    grassInst.setMatrixAt(i, dummy.matrix);
+    grassInst.setColorAt(i, instColor.setHex(g.colorHex));
+  }
+  grassInst.instanceMatrix.needsUpdate = true;
+  if (grassInst.instanceColor) grassInst.instanceColor.needsUpdate = true;
+  grassInst.computeBoundingSphere();
+  group.add(grassInst);
+
+  // =========================================================================
+  // 13. POOLED WATER SPLASH RIPPLES (36) & TRAIL FOOTSTEP MARKS (44)
+  // =========================================================================
+  const WATER_RIPPLE_POOL = 36;
+  const WATER_RIPPLE_DURATION = 0.95;
+  const rippleGeo = trackGeo(new THREE.RingGeometry(0.42, 0.56, 18));
+  rippleGeo.rotateX(-Math.PI / 2);
+  const rippleMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xdcfaff,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    }),
+  );
+  const rippleInst = new THREE.InstancedMesh(rippleGeo, rippleMat, WATER_RIPPLE_POOL);
+  rippleInst.frustumCulled = false;
+
+  interface WaterRippleSlot {
+    active: boolean;
+    x: number;
+    y: number;
+    z: number;
+    age: number;
+    maxScale: number;
+  }
+  const waterRipples: WaterRippleSlot[] = [];
+  for (let i = 0; i < WATER_RIPPLE_POOL; i++) {
+    waterRipples.push({ active: false, x: 0, y: 0, z: 0, age: 0, maxScale: 2.4 });
+    dummy.position.set(0, -100, 0);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.setScalar(0);
+    dummy.updateMatrix();
+    rippleInst.setMatrixAt(i, dummy.matrix);
+  }
+  rippleInst.instanceMatrix.needsUpdate = true;
+  group.add(rippleInst);
+  let rippleCursor = 0;
+  let ripplesActiveCount = 0;
+
+  const FOOTPRINT_POOL = 44;
+  const FOOTPRINT_DURATION = 3.6;
+  const footprintGeo = trackGeo(new THREE.CircleGeometry(0.22, 8));
+  footprintGeo.rotateX(-Math.PI / 2);
+  const footprintMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.32,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    }),
+  );
+  const footprintInst = new THREE.InstancedMesh(footprintGeo, footprintMat, FOOTPRINT_POOL);
+  footprintInst.frustumCulled = false;
+
+  interface FootprintSlot {
+    active: boolean;
+    x: number;
+    y: number;
+    z: number;
+    age: number;
+    quat: THREE.Quaternion;
+  }
+  const footprints: FootprintSlot[] = [];
+  for (let i = 0; i < FOOTPRINT_POOL; i++) {
+    footprints.push({
+      active: false,
+      x: 0,
+      y: 0,
+      z: 0,
+      age: 0,
+      quat: new THREE.Quaternion(),
+    });
+    dummy.position.set(0, -100, 0);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.setScalar(0);
+    dummy.updateMatrix();
+    footprintInst.setMatrixAt(i, dummy.matrix);
+    footprintInst.setColorAt(i, instColor.setHex(0x7c6244));
+  }
+  footprintInst.instanceMatrix.needsUpdate = true;
+  if (footprintInst.instanceColor) footprintInst.instanceColor.needsUpdate = true;
+  group.add(footprintInst);
+  let footprintCursor = 0;
+  let footprintsActiveCount = 0;
+
+  let lastElapsed = 0;
+
   scene.add(group);
 
   return {
@@ -1529,6 +1965,59 @@ export function buildUnifiedIsland(
     lights: { volcanoLight, caveLight },
     getHeight: getTerrainHeight,
     getNormal: getTerrainNormal,
+    setGraphicsQuality: (quality: GraphicsQuality) => {
+      const density = getGraphicsPreset(quality).grassDensity;
+      grassInst.count = Math.max(
+        0,
+        Math.min(placedGrassCount, Math.round(placedGrassCount * density)),
+      );
+    },
+    spawnWaterRipple: (x: number, y: number, z: number, maxScale = 2.4) => {
+      const idx = rippleCursor;
+      rippleCursor = (rippleCursor + 1) % WATER_RIPPLE_POOL;
+      const slot = waterRipples[idx];
+      if (!slot.active) ripplesActiveCount++;
+      slot.active = true;
+      slot.x = x;
+      slot.y = y + 0.05;
+      slot.z = z;
+      slot.age = 0;
+      slot.maxScale = maxScale;
+      dummy.position.set(slot.x, slot.y, slot.z);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(0.25, 1, 0.25);
+      dummy.updateMatrix();
+      rippleInst.setMatrixAt(idx, dummy.matrix);
+      rippleInst.instanceMatrix.needsUpdate = true;
+    },
+    spawnFootprint: (x: number, y: number, z: number, yaw: number, colorHex = 0x7c6244) => {
+      const idx = footprintCursor;
+      footprintCursor = (footprintCursor + 1) % FOOTPRINT_POOL;
+      const slot = footprints[idx];
+      if (!slot.active) footprintsActiveCount++;
+      slot.active = true;
+      slot.x = x;
+      slot.y = y + 0.06;
+      slot.z = z;
+      slot.age = 0;
+
+      getTerrainNormal(x, z, normalVec);
+      alignQuat.setFromUnitVectors(upVec, normalVec);
+      yawQuat.setFromAxisAngle(upVec, yaw);
+      slot.quat.copy(alignQuat).multiply(yawQuat);
+
+      dummy.position.set(slot.x, slot.y, slot.z);
+      dummy.quaternion.copy(slot.quat);
+      dummy.scale.set(0.95, 1, 1.2);
+      dummy.updateMatrix();
+      footprintInst.setMatrixAt(idx, dummy.matrix);
+      footprintInst.setColorAt(idx, instColor.setHex(colorHex));
+      footprintInst.instanceMatrix.needsUpdate = true;
+      if (footprintInst.instanceColor) footprintInst.instanceColor.needsUpdate = true;
+    },
+    triggerRuneWave: (route: WaystoneRouteId) => {
+      routeWaveStart[route] = lastElapsed;
+    },
     update: (
       dt: number,
       elapsed: number,
@@ -1536,7 +2025,11 @@ export function buildUnifiedIsland(
       finalBeaconLit = false,
       atmo?: IslandAtmosphereSync,
     ) => {
+      lastElapsed = elapsed;
       shaderTime.value = elapsed;
+      if (atmo?.playerPos) {
+        playerPosUniform.value.set(atmo.playerPos.x, atmo.playerPos.y, atmo.playerPos.z);
+      }
 
       // Sync Ocean shader with live sky/sun/fog atmosphere
       if (atmo?.sunDir) oceanUniforms.uSunDir.value.copy(atmo.sunDir);
@@ -1626,23 +2119,118 @@ export function buildUnifiedIsland(
         hl.pivot.rotation.x = Math.cos(elapsed * 1.7 + hl.phase) * 0.07;
       }
 
-      // Reactive Magic Rune Waystones
+      // 4 Scenic Vista Discovery Crystal Beacons
+      for (let i = 0; i < vistaBeacons.length; i++) {
+        const vb = vistaBeacons[i];
+        const discovered = isVistaDiscovered(vb.id, atmo?.discoveredVistaIds);
+        vb.discoveredBlend = THREE.MathUtils.damp(vb.discoveredBlend, discovered ? 1 : 0, 5.0, dt);
+        const b = vb.discoveredBlend;
+        const pulse = 0.5 + 0.5 * Math.sin(elapsed * 2.6 + vb.phase);
+
+        // Unvisited: warm amber-teal pulse; Discovered: radiant golden-emerald shine
+        cVistaTmpColor.copy(cVistaAmber).lerp(cVistaTeal, pulse);
+        vb.mat.color.copy(cVistaTmpColor).lerp(cVistaEmerald, b * 0.72).lerp(cVistaGold, b * pulse * 0.35);
+
+        cVistaTmpEmissive.copy(cVistaEmissiveAmber).lerp(cVistaEmissiveTeal, pulse * 0.75);
+        vb.mat.emissive.copy(cVistaTmpEmissive).lerp(cVistaEmissiveGold, b);
+        vb.mat.emissiveIntensity = (0.65 + pulse * 0.45) * (1 - b) + (1.55 + pulse * 0.48) * b;
+
+        const bob = Math.sin(elapsed * (2.0 + b * 1.4) + vb.phase) * (0.09 + b * 0.05);
+        vb.mesh.position.y = vb.baseY + b * 0.12 + bob;
+        vb.mesh.rotation.y += dt * (0.85 + b * 1.65);
+        const sc = 1 + b * 0.16 + pulse * (0.04 + b * 0.04);
+        vb.mesh.scale.set(0.92 * sc, 1.28 * sc, 0.92 * sc);
+      }
+
+      // Reactive Magic Rune Waystones + Sequential Route Wave Pulse
       for (const rKey of routeKeys) {
         const targetGlow = getRouteRuneGlowTarget(rKey, lanternsLit, finalBeaconLit);
         routeGlowCurrent[rKey] = THREE.MathUtils.damp(routeGlowCurrent[rKey], targetGlow, 4.5, dt);
         const g = routeGlowCurrent[rKey];
         const pulse = g > 0.1 ? 0.92 + Math.sin(elapsed * 3.2 + (rKey === 'chapter4' ? 1.5 : 0)) * 0.14 : 1;
-        const rMat = routeRuneMats[rKey];
-        rMat.emissiveIntensity = 0.08 + g * 1.85 * pulse;
-        rMat.color.copy(cRuneOff).lerp(rKey === 'chapter4' ? cRuneVolcano : cRuneGold, Math.min(1, g));
+        routeBaseEmissive[rKey] = 0.08 + g * 1.85 * pulse;
+        routeBaseColors[rKey]
+          .copy(cRuneOff)
+          .lerp(rKey === 'chapter4' ? cRuneVolcano : cRuneGold, Math.min(1, g));
       }
 
       for (let i = 0; i < waystoneGems.length; i++) {
         const wg = waystoneGems[i];
         const g = routeGlowCurrent[wg.route];
         const bob = (0.04 + g * 0.11) * Math.sin(elapsed * (1.8 + g * 1.8) + wg.phase);
-        wg.mesh.position.y = wg.baseY + bob;
-        wg.mesh.rotation.y = elapsed * (0.5 + g * 1.6) + wg.phase;
+        const waveAge = elapsed - routeWaveStart[wg.route];
+        let wavePulse = 0;
+        if (waveAge >= 0 && waveAge <= 2.8) {
+          const tNorm = wg.routeCount > 1 ? wg.routeIndex / (wg.routeCount - 1) : 0;
+          const peakTime = 0.14 + tNorm * 1.76;
+          const dist = Math.abs(waveAge - peakTime);
+          if (dist < 0.85) {
+            wavePulse = Math.exp(-(dist * dist) / (2 * 0.28 * 0.28));
+          }
+        }
+        wg.mesh.position.y = wg.baseY + bob + wavePulse * 0.56;
+        wg.mesh.rotation.y = elapsed * (0.5 + g * 1.6) + wg.phase + wavePulse * 2.2;
+        wg.mesh.scale.setScalar(1 + wavePulse * 0.72);
+        wg.mat.emissiveIntensity = routeBaseEmissive[wg.route] + wavePulse * 3.1;
+        wg.mat.color.copy(routeBaseColors[wg.route]);
+        if (wavePulse > 0.01) {
+          wg.mat.color.lerp(cRuneFlash, wavePulse * 0.82);
+        }
+      }
+
+      // Pooled Water Splash Ripples
+      if (ripplesActiveCount > 0) {
+        for (let i = 0; i < WATER_RIPPLE_POOL; i++) {
+          const r = waterRipples[i];
+          if (!r.active) continue;
+          r.age += dt;
+          if (r.age >= WATER_RIPPLE_DURATION) {
+            r.active = false;
+            ripplesActiveCount = Math.max(0, ripplesActiveCount - 1);
+            dummy.position.set(r.x, r.y, r.z);
+            dummy.rotation.set(0, 0, 0);
+            dummy.scale.setScalar(0);
+            dummy.updateMatrix();
+            rippleInst.setMatrixAt(i, dummy.matrix);
+          } else {
+            const t = r.age / WATER_RIPPLE_DURATION;
+            const easeOut = 1 - (1 - t) * (1 - t);
+            const sc = 0.25 + (r.maxScale - 0.25) * easeOut;
+            dummy.position.set(r.x, r.y, r.z);
+            dummy.rotation.set(0, 0, 0);
+            dummy.scale.set(sc, 1, sc);
+            dummy.updateMatrix();
+            rippleInst.setMatrixAt(i, dummy.matrix);
+          }
+        }
+        rippleInst.instanceMatrix.needsUpdate = true;
+      }
+
+      // Pooled Trail Footprints / Dust Marks
+      if (footprintsActiveCount > 0) {
+        for (let i = 0; i < FOOTPRINT_POOL; i++) {
+          const fp = footprints[i];
+          if (!fp.active) continue;
+          fp.age += dt;
+          if (fp.age >= FOOTPRINT_DURATION) {
+            fp.active = false;
+            footprintsActiveCount = Math.max(0, footprintsActiveCount - 1);
+            dummy.position.set(fp.x, fp.y, fp.z);
+            dummy.quaternion.copy(fp.quat);
+            dummy.scale.setScalar(0);
+            dummy.updateMatrix();
+            footprintInst.setMatrixAt(i, dummy.matrix);
+          } else {
+            const shrinkT = smoothstep(0.35, 1.0, fp.age / FOOTPRINT_DURATION);
+            const sc = Math.max(0.001, 1 - shrinkT);
+            dummy.position.set(fp.x, fp.y, fp.z);
+            dummy.quaternion.copy(fp.quat);
+            dummy.scale.set(0.95 * sc, 1, 1.2 * sc);
+            dummy.updateMatrix();
+            footprintInst.setMatrixAt(i, dummy.matrix);
+          }
+        }
+        footprintInst.instanceMatrix.needsUpdate = true;
       }
 
       // Biome ambient particles
@@ -1684,6 +2272,9 @@ export function buildUnifiedIsland(
     },
     dispose: () => {
       scene.remove(group);
+      grassInst.dispose();
+      rippleInst.dispose();
+      footprintInst.dispose();
       geometries.forEach((g) => g.dispose());
       materials.forEach((m) => m.dispose());
       textures.forEach((t) => t.dispose());

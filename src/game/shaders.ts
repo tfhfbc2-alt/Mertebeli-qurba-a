@@ -323,6 +323,91 @@ export function applyFoliageWindAndRimShader(
   material.needsUpdate = true;
 }
 
+/**
+ * Extends instanced meadow grass tufts with rolling world-space wind sway,
+ * smooth radial player-bend displacement, and a warm sunlit Fresnel tip glow.
+ */
+export function applyGrassWindAndBendShader(
+  material: THREE.MeshStandardMaterial,
+  timeUniform: { value: number },
+  playerPosUniform: { value: THREE.Vector3 },
+  windStrength = 0.14,
+): void {
+  const tipGlowColor = new THREE.Color(0xeaf9a2);
+  const cacheKey = `grass_wind_bend_${windStrength.toFixed(3)}`;
+  material.customProgramCacheKey = () => cacheKey;
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uGrassTime = timeUniform;
+    shader.uniforms.uGrassWindStrength = { value: windStrength };
+    shader.uniforms.uPlayerPos = playerPosUniform;
+    shader.uniforms.uGrassTipColor = { value: tipGlowColor };
+
+    shader.vertexShader =
+      `uniform float uGrassTime;\nuniform float uGrassWindStrength;\nuniform vec3 uPlayerPos;\nvarying float vGrassTip;\n` +
+      shader.vertexShader;
+
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      `
+      #include <begin_vertex>
+      vec3 grassOrigin = vec3(0.0);
+      #ifdef USE_INSTANCING
+        grassOrigin = instanceMatrix[3].xyz;
+      #endif
+      float tipWeight = clamp(position.y * 1.45, 0.0, 1.0);
+      vGrassTip = tipWeight;
+      float tipCurve = tipWeight * tipWeight;
+
+      // Smooth rolling meadow breeze wave in world space
+      float windPhase = uGrassTime * 2.1 + grassOrigin.x * 0.16 + grassOrigin.z * 0.13;
+      float gust = sin(windPhase) * 0.68 + cos(windPhase * 0.48 + grassOrigin.x * 0.05) * 0.32;
+      vec3 worldDisp = vec3(
+        gust * uGrassWindStrength * tipWeight,
+        0.0,
+        cos(windPhase * 0.84 + 0.6) * uGrassWindStrength * 0.62 * tipWeight
+      );
+
+      // Interactive player bend: push grass tips smoothly away and slightly downward
+      vec2 toTuft = grassOrigin.xz - uPlayerPos.xz;
+      float dist = length(toTuft);
+      float vertDist = abs(grassOrigin.y - uPlayerPos.y);
+      if (dist < 2.35 && vertDist < 3.0) {
+        float bendAmt = (1.0 - smoothstep(0.35, 2.35, dist)) * (1.0 - smoothstep(1.8, 3.0, vertDist));
+        vec2 awayDir = dist > 0.001 ? (toTuft / dist) : vec2(1.0, 0.0);
+        worldDisp.x += awayDir.x * bendAmt * 0.54 * tipCurve;
+        worldDisp.z += awayDir.y * bendAmt * 0.54 * tipCurve;
+        worldDisp.y -= bendAmt * 0.24 * tipCurve;
+      }
+
+      #ifdef USE_INSTANCING
+        vec3 instCol0 = instanceMatrix[0].xyz;
+        vec3 instCol1 = instanceMatrix[1].xyz;
+        vec3 instCol2 = instanceMatrix[2].xyz;
+        transformed.x += dot(instCol0, worldDisp) / max(dot(instCol0, instCol0), 0.0001);
+        transformed.y += dot(instCol1, worldDisp) / max(dot(instCol1, instCol1), 0.0001);
+        transformed.z += dot(instCol2, worldDisp) / max(dot(instCol2, instCol2), 0.0001);
+      #else
+        transformed += worldDisp;
+      #endif
+      `,
+    );
+
+    shader.fragmentShader =
+      `uniform vec3 uGrassTipColor;\nvarying float vGrassTip;\n` + shader.fragmentShader;
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <dithering_fragment>',
+      `
+      vec3 grassView = normalize(vViewPosition);
+      float grassFresnel = pow(1.0 - clamp(abs(dot(normalize(normal), grassView)), 0.0, 1.0), 2.5);
+      gl_FragColor.rgb += uGrassTipColor * grassFresnel * (0.35 + vGrassTip * 0.65) * 0.24;
+      #include <dithering_fragment>
+      `,
+    );
+  };
+  material.needsUpdate = true;
+}
+
 // ============================================================================
 // CUSTOM GLSL STYLIZED OCEAN WATER SHADER
 // (Gerstner Waves + Procedural Noise Ripples + Fresnel Sky/Sun Reflection)

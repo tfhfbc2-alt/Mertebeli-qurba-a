@@ -11,30 +11,46 @@ import { buildUnifiedIsland, type UnifiedIslandController } from './island';
 import { createMaterialLibrary, type MaterialLibrary } from './materials';
 import { createAtmosphericSkyMaterial, type AtmosphericSkyUniforms } from './shaders';
 import {
+  GOLEM_UNLOCK_DURATION,
+  LANTERN_CINEMATIC_DURATION,
   MAX_HEARTS,
   TOTAL_BUGS,
+  TOTAL_VISTAS,
+  VISTA_CINEMATIC_DURATION,
   ZONE_NAMES_AZ,
   allThreeLanternsLit,
   applyDamage,
+  computeSpringArmDistance,
   computeWarmth,
   detectZone,
+  evaluateGolemSealStage,
+  findNearbyVista,
   fitsUnderCeiling,
+  getGraphicsPreset,
   getSurfaceDustColorHex,
   getTortoiseDialogue,
+  getVistaProgressSummary,
   isLavaStoneSafe,
   selectTongueTarget,
+  stepSpringArm,
+  type WaystoneRouteId,
 } from './rules';
 import {
   clearSavedRun,
+  loadGraphicsQuality,
   loadSavedRun,
   summarizeSavedRun,
+  writeGraphicsQuality,
   writeSavedRun,
 } from './saveState';
-import { LANDMARKS, SEA_LEVEL, VISTA_LOOKOUTS, getPathMask, getTerrainHeight } from './terrain';
+import { LANDMARKS, SEA_LEVEL, getPathMask, getTerrainHeight } from './terrain';
 import type {
   BugCollectible,
   CheckpointData,
+  CinematicState,
   GamePhase,
+  GolemSealStage,
+  GraphicsQuality,
   HudSnapshot,
   PlatformBox,
   SavedRunState,
@@ -64,6 +80,100 @@ interface PooledParticle {
   maxLife: number;
   scale: number;
   color: THREE.Color;
+}
+
+function rayIntersectAabb(
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  maxDist: number,
+  box: PlatformBox,
+): number | null {
+  let tmin = 0;
+  let tmax = maxDist;
+
+  if (Math.abs(dx) < 1e-6) {
+    if (ox < box.minX || ox > box.maxX) return null;
+  } else {
+    const inv = 1 / dx;
+    let t1 = (box.minX - ox) * inv;
+    let t2 = (box.maxX - ox) * inv;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    tmin = Math.max(tmin, t1);
+    tmax = Math.min(tmax, t2);
+    if (tmin > tmax) return null;
+  }
+
+  if (Math.abs(dy) < 1e-6) {
+    if (oy < box.minY || oy > box.maxY) return null;
+  } else {
+    const inv = 1 / dy;
+    let t1 = (box.minY - oy) * inv;
+    let t2 = (box.maxY - oy) * inv;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    tmin = Math.max(tmin, t1);
+    tmax = Math.min(tmax, t2);
+    if (tmin > tmax) return null;
+  }
+
+  if (Math.abs(dz) < 1e-6) {
+    if (oz < box.minZ || oz > box.maxZ) return null;
+  } else {
+    const inv = 1 / dz;
+    let t1 = (box.minZ - oz) * inv;
+    let t2 = (box.maxZ - oz) * inv;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    tmin = Math.max(tmin, t1);
+    tmax = Math.min(tmax, t2);
+    if (tmin > tmax) return null;
+  }
+
+  return tmin > 0.25 && tmin <= maxDist ? tmin : null;
+}
+
+function rayIntersectVerticalCylinder(
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  maxDist: number,
+  cx: number,
+  cz: number,
+  radius: number,
+  minY: number,
+  maxY: number,
+): number | null {
+  const rx = ox - cx;
+  const rz = oz - cz;
+  const a = dx * dx + dz * dz;
+  if (a < 1e-6) return null;
+  const b = 2 * (rx * dx + rz * dz);
+  const c = rx * rx + rz * rz - radius * radius;
+  const disc = b * b - 4 * a * c;
+  if (disc < 0) return null;
+  const sqrtD = Math.sqrt(disc);
+  const t = (-b - sqrtD) / (2 * a);
+  if (t <= 0.25 || t > maxDist) return null;
+  const hitY = oy + dy * t;
+  if (hitY < minY || hitY > maxY) return null;
+  return t;
 }
 
 function detectSoftwareWebGL(): boolean {
@@ -148,6 +258,17 @@ export class FrogGameEngine {
   private freeExplore = false;
   private bestBugs = readBestBugs();
   private savedRun: SavedRunState | null = loadSavedRun();
+  private graphicsQuality: GraphicsQuality = 'high';
+  private readonly discoveredVistaIds = new Set<string>();
+  private ch4SealOpened = false;
+  private golemUnlockStarted = false;
+  private golemUnlockTimer = 0;
+  private golemSealStage: GolemSealStage = 'sealed';
+  private cinematic: CinematicState | null = null;
+  private readonly _cinematicStartPos = new THREE.Vector3();
+  private readonly _cinematicEndPos = new THREE.Vector3();
+  private readonly _cinematicStartLook = new THREE.Vector3();
+  private readonly _cinematicEndLook = new THREE.Vector3();
   private elapsedPlaySec = 0;
   private totalTime = 0;
   private hitstopTimer = 0;
@@ -156,11 +277,14 @@ export class FrogGameEngine {
   private timedHintTimer = 0;
   private wasSteamActive = false;
   private footstepDustTimer = 0;
+  private footprintTimer = 0;
+  private waterRippleTimer = 0;
   private speedStreakTimer = 0;
 
   private camYaw = 0;
   private camPitch = 0.21;
   private camDist = 5.5;
+  private camSpringDist = 5.5;
   private currentFov = 58;
   private readonly camCurrentPos = new THREE.Vector3(
     LANDMARKS.hub.spawn.x + 4.1,
@@ -184,6 +308,7 @@ export class FrogGameEngine {
 
   private isDraggingOrbit = false;
   private orbitPointerId: number | null = null;
+  private orbitPointerType = 'mouse';
   private wasPointerLocked = false;
   private dragMovedPx = 0;
   private lastPointerX = 0;
@@ -202,6 +327,7 @@ export class FrogGameEngine {
   private readonly _move = new THREE.Vector3();
   private readonly _desiredCam = new THREE.Vector3();
   private readonly _targetLook = new THREE.Vector3();
+  private readonly _rayDir = new THREE.Vector3();
   private readonly _fogColorCool = new THREE.Color(0xb3dcf0);
   private readonly _fogColorWarm = new THREE.Color(0xd1ead6);
   private readonly _fogColorCave = new THREE.Color(0x131a29);
@@ -214,6 +340,7 @@ export class FrogGameEngine {
     this.container = container;
     this.onHudChange = onHudChange;
     this.isSoftwareGl = detectSoftwareWebGL();
+    this.graphicsQuality = loadGraphicsQuality(this.isTouchDevice() ? 'medium' : 'high');
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
@@ -222,8 +349,11 @@ export class FrogGameEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5));
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    const initPreset = getGraphicsPreset(this.graphicsQuality);
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, initPreset.maxDpr),
+    );
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl && initPreset.shadowsEnabled;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
@@ -282,21 +412,22 @@ export class FrogGameEngine {
         0.52, // soft glow radius
         0.92, // high threshold so only lanterns, crystals, bugs & lava bloom
       );
+      bloom.enabled = initPreset.bloomEnabled;
       composer.addPass(bloom);
       composer.addPass(new OutputPass());
       this.composer = composer;
       this.bloomPass = bloom;
     }
 
-    // Warm key + cool hemisphere fill + rim directional light with 2048px soft shadows
+    // Warm key + cool hemisphere fill + rim directional light with soft shadows
     this.hemiLight = new THREE.HemisphereLight(0xcbebff, 0x567852, 1.15);
     this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight(0xfff0cc, 1.9);
     this.sunLight.position.set(28, 48, 22);
-    this.sunLight.castShadow = !this.isSoftwareGl;
-    this.sunLight.shadow.mapSize.width = 2048;
-    this.sunLight.shadow.mapSize.height = 2048;
+    this.sunLight.castShadow = !this.isSoftwareGl && initPreset.shadowsEnabled;
+    this.sunLight.shadow.mapSize.width = initPreset.shadowMapSize;
+    this.sunLight.shadow.mapSize.height = initPreset.shadowMapSize;
     this.sunLight.shadow.radius = 3.2;
     this.sunLight.shadow.camera.near = 4;
     this.sunLight.shadow.camera.far = 165;
@@ -321,7 +452,9 @@ export class FrogGameEngine {
       castShadows: !this.isSoftwareGl,
       terrainSegments: this.isSoftwareGl ? 140 : 210,
       maxAnisotropy: Math.min(this.renderer.capabilities.getMaxAnisotropy(), 8),
+      maxGrassCount: this.isSoftwareGl ? 1200 : 3200,
     });
+    this.island.setGraphicsQuality(this.graphicsQuality);
     this.hub = buildHubZone(this.scene, this.mats);
     this.ch1 = buildChapter1Zone(this.scene, this.mats);
     this.ch2 = buildChapter2Zone(this.scene, this.mats);
@@ -412,6 +545,9 @@ export class FrogGameEngine {
           this.savedRun.lanternsLit[2],
         ];
         this.finalBeaconLit = this.savedRun.finalBeaconLit;
+        for (const vid of this.savedRun.discoveredVistaIds ?? []) {
+          this.discoveredVistaIds.add(vid);
+        }
       }
       this.player.yaw = 0.45;
       this.syncBodyState();
@@ -490,6 +626,10 @@ export class FrogGameEngine {
       return;
     }
     if (this.phase === 'playing') {
+      if (code === 'KeyV') {
+        this.triggerNearbyVista();
+        return;
+      }
       if (!this.keysDown.has(code)) {
         if (code === 'Space') this.jumpJustPressed = true;
         if (code === 'ShiftLeft' || code === 'ShiftRight') this.squashJustPressed = true;
@@ -505,16 +645,18 @@ export class FrogGameEngine {
 
   private readonly onPointerDown = (e: PointerEvent): void => {
     if (this.phase !== 'playing') return;
+    if (e.target !== this.renderer.domElement) return;
     this.audio.unlock();
     if (e.pointerType !== 'touch' && document.pointerLockElement === this.renderer.domElement) {
       if (e.button === 0) this.tongueJustPressed = true;
       return;
     }
-    if (e.pointerType !== 'touch' && e.button === 0 && e.target === this.renderer.domElement) {
+    if (e.pointerType !== 'touch' && e.button === 0) {
       this.tryRequestPointerLock();
     }
     if (this.orbitPointerId === null) {
       this.orbitPointerId = e.pointerId;
+      this.orbitPointerType = e.pointerType || 'mouse';
       this.isDraggingOrbit = true;
       this.dragMovedPx = 0;
       this.lastPointerX = e.clientX;
@@ -540,14 +682,18 @@ export class FrogGameEngine {
     ) {
       return;
     }
-    const dx = e.clientX - this.lastPointerX;
-    const dy = e.clientY - this.lastPointerY;
+    const dx = THREE.MathUtils.clamp(e.clientX - this.lastPointerX, -140, 140);
+    const dy = THREE.MathUtils.clamp(e.clientY - this.lastPointerY, -140, 140);
     this.dragMovedPx += Math.hypot(dx, dy);
     this.lastPointerX = e.clientX;
     this.lastPointerY = e.clientY;
-    if (this.dragMovedPx > 5 || this.pointerDownButton === 2) {
-      this.camYaw -= dx * 0.0062;
-      this.camPitch = THREE.MathUtils.clamp(this.camPitch + dy * 0.0045, 0.08, 0.78);
+    const isTouch = this.orbitPointerType === 'touch' || e.pointerType === 'touch';
+    const threshold = isTouch ? 1.5 : 5;
+    if (this.dragMovedPx > threshold || this.pointerDownButton === 2) {
+      const yawScale = isTouch ? 0.0076 : 0.0062;
+      const pitchScale = isTouch ? 0.0052 : 0.0045;
+      this.camYaw -= dx * yawScale;
+      this.camPitch = THREE.MathUtils.clamp(this.camPitch + dy * pitchScale, 0.08, 0.78);
     }
   };
 
@@ -556,6 +702,7 @@ export class FrogGameEngine {
     const wasQuickLeftClick = this.pointerDownButton === 0 && this.dragMovedPx < 7;
     this.isDraggingOrbit = false;
     this.orbitPointerId = null;
+    this.orbitPointerType = 'mouse';
     this.pointerDownButton = -1;
     if (
       e.type !== 'pointercancel' &&
@@ -645,11 +792,12 @@ export class FrogGameEngine {
       lanternsLit: [this.lanternsLit[0], this.lanternsLit[1], this.lanternsLit[2]],
       finalBeaconLit: this.finalBeaconLit,
       collectedBugIds,
+      discoveredVistaIds: Array.from(this.discoveredVistaIds),
       puzzles: {
         ch1BridgeDropped: this.lanternsLit[0],
         ch2BridgeDropped: this.ch2.bridgeDropped || this.lanternsLit[1],
         ch3DoorOpen: this.ch3.doorOpened || this.lanternsLit[2],
-        ch4SealOpen: allThreeLanternsLit(this.lanternsLit),
+        ch4SealOpen: this.ch4SealOpened || allThreeLanternsLit(this.lanternsLit),
       },
       hearts: Math.max(1, this.hearts),
       elapsedPlaySec: this.elapsedPlaySec,
@@ -670,11 +818,19 @@ export class FrogGameEngine {
     this.lanternsLit = [false, false, false];
     this.finalBeaconLit = false;
     this.freeExplore = false;
+    this.discoveredVistaIds.clear();
+    this.ch4SealOpened = false;
+    this.golemUnlockStarted = false;
+    this.golemUnlockTimer = 0;
+    this.golemSealStage = 'sealed';
+    this.cinematic = null;
     this.elapsedPlaySec = 0;
     this.timedHintText = null;
     this.timedHintTimer = 0;
     this.wasSteamActive = false;
     this.footstepDustTimer = 0;
+    this.footprintTimer = 0;
+    this.waterRippleTimer = 0;
 
     this.ch1.reset();
     this.ch2.reset();
@@ -708,7 +864,39 @@ export class FrogGameEngine {
     this.camYaw = 0;
     this.camPitch = 0.21;
     this.camDist = 5.5;
+    this.camSpringDist = 5.5;
     this.player.yaw = Math.PI;
+    this.camCurrentPos.set(
+      this.player.position.x,
+      this.player.position.y + 3.2,
+      this.player.position.z + 6.4,
+    );
+    this.camLookAt.set(
+      this.player.position.x,
+      this.player.position.y + 1.4,
+      this.player.position.z,
+    );
+    this.camera.position.copy(this.camCurrentPos);
+    this.camera.lookAt(this.camLookAt);
+    const zoneNow = detectZone(this.player.position.x, this.player.position.z);
+    this.audio.setZone(zoneNow);
+    this.player.updateVisuals(0.016, this.totalTime, this.player.position.y, null, zoneNow === 'chapter3');
+    this.updateAtmosphere(1.0, zoneNow);
+    this.island.update(0.016, this.totalTime, this.lanternsLit, this.finalBeaconLit, {
+      playerPos: this.player.position,
+      zone: zoneNow,
+      sunDir: this.sunDirection,
+      skyColor: this.skyUniforms.uMidSkyColor.value,
+      horizonColor: this.skyUniforms.uHorizonColor.value,
+      fogColor: this.fog.color,
+      fogDensity: this.fog.density,
+      discoveredVistaIds: this.discoveredVistaIds,
+    });
+    if (this.composer) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
     this.syncBodyState();
     this.showHint('Qoca Tısbağaya yaxınlaş və ya Qərbdəki Meşə Cığırına yollan!', 5);
     this.emitHud(true);
@@ -755,6 +943,21 @@ export class FrogGameEngine {
       this.ch4.forceIgniteFinalBeacon();
       this.finalBeaconLit = true;
     }
+    if (
+      allThreeLanternsLit(this.lanternsLit) &&
+      (save.finalBeaconLit || save.checkpointId === 'cp_ch4')
+    ) {
+      this.ch4SealOpened = true;
+      this.golemUnlockStarted = true;
+      this.golemUnlockTimer = GOLEM_UNLOCK_DURATION;
+      this.golemSealStage = 'open';
+      this.ch4.forceOpenSeal();
+    }
+
+    // Restore discovered scenic vistas
+    for (const vid of save.discoveredVistaIds ?? []) {
+      this.discoveredVistaIds.add(vid);
+    }
 
     // Restore collected bugs
     const bugSet = new Set(save.collectedBugIds);
@@ -789,6 +992,7 @@ export class FrogGameEngine {
     this.camYaw = 0;
     this.camPitch = 0.22;
     this.camDist = 5.5;
+    this.camSpringDist = 5.5;
     this.camCurrentPos.set(
       this.player.position.x,
       this.player.position.y + 3.2,
@@ -807,6 +1011,7 @@ export class FrogGameEngine {
     this.orbitPointerId = null;
     this.audio.setPaused(false);
     const resumedZone = detectZone(this.player.position.x, this.player.position.z);
+    this.audio.setZone(resumedZone);
     this.player.updateVisuals(0.016, this.totalTime, spawnGroundY, null, resumedZone === 'chapter3');
     this.updateAtmosphere(1.0, resumedZone);
     this.island.update(0.016, this.totalTime, this.lanternsLit, this.finalBeaconLit, {
@@ -817,6 +1022,7 @@ export class FrogGameEngine {
       horizonColor: this.skyUniforms.uHorizonColor.value,
       fogColor: this.fog.color,
       fogDensity: this.fog.density,
+      discoveredVistaIds: this.discoveredVistaIds,
     });
     if (this.composer) {
       this.composer.render();
@@ -852,7 +1058,7 @@ export class FrogGameEngine {
     this.keysDown.clear();
     this.saveProgress();
     this.syncBodyState();
-    this.showHint('Sərbəst kəşfiyyat açıldı — qalan parıldayan böcəkləri tap!', 5);
+    this.showHint('Sərbəst kəşfiyyat açıldı — qalan parıldayan böcəkləri və mənzərələri tap!', 5);
     this.emitHud(true);
     this.tryRequestPointerLock();
   }
@@ -866,6 +1072,7 @@ export class FrogGameEngine {
     this.camYaw = 0;
     this.camPitch = 0.21;
     this.camDist = 5.5;
+    this.camSpringDist = 5.5;
     this.phase = 'playing';
     this.keysDown.clear();
     this.audio.setPaused(false);
@@ -880,12 +1087,15 @@ export class FrogGameEngine {
     }
     this.tryExitPointerLock();
     this.resetWorldEntities();
-    // Re-sync title showcase lanterns if saved progress exists
+    // Re-sync title showcase lanterns & vistas if saved progress exists
     const save = this.savedRun ?? loadSavedRun();
     this.savedRun = save;
     if (save) {
       this.lanternsLit = [save.lanternsLit[0], save.lanternsLit[1], save.lanternsLit[2]];
       this.finalBeaconLit = save.finalBeaconLit;
+      for (const vid of save.discoveredVistaIds ?? []) {
+        this.discoveredVistaIds.add(vid);
+      }
     }
     this.phase = 'title';
     this.player.yaw = 0.45;
@@ -896,6 +1106,132 @@ export class FrogGameEngine {
   public toggleMute(): void {
     this.audio.unlock();
     this.audio.toggleMute();
+    this.emitHud(true);
+  }
+
+  public setGraphicsQuality(quality: GraphicsQuality): void {
+    this.graphicsQuality = quality;
+    writeGraphicsQuality(quality);
+    const preset = getGraphicsPreset(quality);
+
+    if (!this.isSoftwareGl) {
+      const pr = Math.min(window.devicePixelRatio || 1, preset.maxDpr);
+      this.renderer.setPixelRatio(pr);
+      this.composer?.setPixelRatio(pr);
+
+      this.renderer.shadowMap.enabled = preset.shadowsEnabled;
+      this.sunLight.castShadow = preset.shadowsEnabled;
+      if (
+        this.sunLight.shadow.mapSize.width !== preset.shadowMapSize ||
+        this.sunLight.shadow.mapSize.height !== preset.shadowMapSize
+      ) {
+        this.sunLight.shadow.map?.dispose();
+        this.sunLight.shadow.map = null;
+        this.sunLight.shadow.mapSize.set(preset.shadowMapSize, preset.shadowMapSize);
+      }
+      this.renderer.shadowMap.needsUpdate = true;
+
+      if (this.bloomPass) {
+        this.bloomPass.enabled = preset.bloomEnabled;
+      }
+      this.handleResize();
+    }
+
+    this.island.setGraphicsQuality(quality);
+    this.emitHud(true);
+  }
+
+  public triggerNearbyVista(): void {
+    if (this.phase !== 'playing' || this.cinematic) return;
+    const vista = findNearbyVista(this.player.position.x, this.player.position.z, 5.6);
+    if (!vista) return;
+
+    this.audio.unlock();
+    this.audio.playVistaDiscover();
+
+    const isNew = !this.discoveredVistaIds.has(vista.id);
+    if (isNew) {
+      this.discoveredVistaIds.add(vista.id);
+      this.saveProgress();
+    }
+
+    const vy = getTerrainHeight(vista.x, vista.z);
+    this.spawnParticles({ x: vista.x, y: vy + 2.2, z: vista.z }, 18, 0xffe484, 4.4, 3.8);
+
+    const summary = getVistaProgressSummary(Array.from(this.discoveredVistaIds));
+    const captionAz = isNew
+      ? summary.allDiscovered
+        ? `${vista.labelAz} · 4/4 Bütün Mənzərələr Kəşf Edildi!`
+        : `${vista.labelAz} · Mənzərə Kəşf Edildi! (${summary.count}/${TOTAL_VISTAS})`
+      : `${vista.labelAz} · Panoramik Baxış`;
+
+    // Panoramic 3-second sweep overlooking the lookout's forward direction
+    const fwdX = -Math.sin(vista.yaw);
+    const fwdZ = -Math.cos(vista.yaw);
+    const rightX = Math.cos(vista.yaw);
+    const rightZ = -Math.sin(vista.yaw);
+
+    this._cinematicStartPos.set(
+      vista.x - fwdX * 3.8 - rightX * 3.2,
+      vy + 4.4,
+      vista.z - fwdZ * 3.8 - rightZ * 3.2,
+    );
+    this._cinematicEndPos.set(
+      vista.x - fwdX * 2.6 + rightX * 3.6,
+      vy + 6.0,
+      vista.z - fwdZ * 2.6 + rightZ * 3.6,
+    );
+    this._cinematicStartLook.set(
+      vista.x + fwdX * 26 - rightX * 7,
+      vy + 4.6,
+      vista.z + fwdZ * 26 - rightZ * 7,
+    );
+    this._cinematicEndLook.set(
+      vista.x + fwdX * 30 + rightX * 7,
+      vy + 5.6,
+      vista.z + fwdZ * 30 + rightZ * 7,
+    );
+
+    this.cinematic = {
+      kind: 'vista',
+      elapsed: 0,
+      duration: VISTA_CINEMATIC_DURATION,
+      captionAz,
+      targetId: vista.id,
+    };
+
+    if (isNew) {
+      this.showHint(
+        summary.allDiscovered
+          ? 'Bütün 4/4 Mənzərə Kəşf Edildi — adanın ən gözəl bucaqlarını gördün!'
+          : `${vista.labelAz} kəşf edildi! (${summary.count}/${TOTAL_VISTAS} Mənzərə)`,
+        4.6,
+      );
+    }
+    this.emitHud(true);
+  }
+
+  private startGolemUnlockCinematic(): void {
+    const seal = this.ch4.sealGatePos;
+    this.golemUnlockStarted = true;
+    this.golemUnlockTimer = 0;
+    this.golemSealStage = 'unlocking';
+    this.audio.playGolemUnlock();
+    this.island.triggerRuneWave('chapter4');
+    this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.35);
+    this.spawnParticles({ x: seal.x, y: seal.y + 3.7, z: seal.z + 2.6 }, 26, 0xffe066, 5.2, 4.4);
+
+    this._cinematicStartPos.set(seal.x - 2.6, seal.y + 4.5, seal.z + 12.2);
+    this._cinematicEndPos.set(seal.x + 2.8, seal.y + 5.4, seal.z + 10.6);
+    this._cinematicStartLook.set(seal.x, seal.y + 3.2, seal.z + 1.8);
+    this._cinematicEndLook.set(seal.x + 1.2, seal.y + 2.6, seal.z + 0.2);
+
+    this.cinematic = {
+      kind: 'golem_unlock',
+      elapsed: 0,
+      duration: GOLEM_UNLOCK_DURATION,
+      captionAz: 'Qıfıllı Lava Qolemi kilidi açır və hörmətlə kənara çəkilir!',
+    };
     this.emitHud(true);
   }
 
@@ -1096,16 +1432,47 @@ export class FrogGameEngine {
     if (!litNow) return;
 
     this.lanternsLit[index] = true;
+    const routeKeys: ReadonlyArray<WaystoneRouteId> = ['chapter1', 'chapter2', 'chapter3'];
+    this.island.triggerRuneWave(routeKeys[index]);
+    if (allThreeLanternsLit(this.lanternsLit)) {
+      this.island.triggerRuneWave('chapter4');
+    }
+
     this.audio.playLanternLit(false);
     this.hitstopTimer = 0.055;
     this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.42);
     this.spawnParticles({ x: pos.x, y: pos.y + 3, z: pos.z }, 24, 0xffd166, 5.5, 5);
 
+    // 1.8s lantern ignition mini-cinematic framing the glowing lantern and rune waystone pulse
+    const toPlayerX = this.player.position.x - pos.x;
+    const toPlayerZ = this.player.position.z - pos.z;
+    const len = Math.hypot(toPlayerX, toPlayerZ) || 1;
+    const nx = toPlayerX / len;
+    const nz = toPlayerZ / len;
+    const rx = -nz;
+    const rz = nx;
+    this._cinematicStartPos.set(pos.x + nx * 6.4 - rx * 2.2, pos.y + 3.4, pos.z + nz * 6.4 - rz * 2.2);
+    this._cinematicEndPos.set(pos.x + nx * 7.8 + rx * 2.6, pos.y + 5.2, pos.z + nz * 7.8 + rz * 2.6);
+    this._cinematicStartLook.set(pos.x, pos.y + 2.3, pos.z);
+    this._cinematicEndLook.set(pos.x, pos.y + 3.2, pos.z);
+    this.cinematic = {
+      kind: 'lantern',
+      elapsed: 0,
+      duration: LANTERN_CINEMATIC_DURATION,
+      captionAz: `${index + 1}-ci Qədim Daş Fənər Yandı!`,
+    };
+
     if (allThreeLanternsLit(this.lanternsLit)) {
-      this.showHint('3 qədim fənər yandı! Şimaldakı Qırmızı Daş Körpü və sehrli yol daşları Vulkan Zirvəsinə açıldı!', 6);
+      this.showHint(
+        '3 qədim fənər yandı! Şimaldakı Möhür Qapısına get — Qıfıllı Lava Qolemi yolu açacaq!',
+        6,
+      );
     } else {
       const shortcutNames = ['Yıxılan ağac körpüsü', 'Sarmaşıq enişi', 'Mağara çıxışı'];
-      this.showHint(`${index + 1}-ci Qədim Fənər yandı! Sehrli yol daşları işıqlandı və ${shortcutNames[index]} açıldı.`, 5.2);
+      this.showHint(
+        `${index + 1}-ci Qədim Fənər yandı! Sehrli yol daşları dalğa kimi işıqlandı və ${shortcutNames[index]} açıldı.`,
+        5.2,
+      );
     }
     this.saveProgress();
     this.emitHud(true);
@@ -1392,6 +1759,10 @@ export class FrogGameEngine {
         p.triggerSquashImpulse(-Math.min(impact * 0.32, 4.8));
         this.audio.playLand(isHard);
         this.spawnParticles(p.position, isHard ? 16 : 6, dustColor, isHard ? 4.8 : 2.9, isHard ? 2.1 : 1.3);
+        const landWaterY = this.getWaterRippleSurfaceY(p.position.x, p.position.y, p.position.z);
+        if (landWaterY !== null) {
+          this.island.spawnWaterRipple(p.position.x, landWaterY, p.position.z, isHard ? 3.2 : 2.3);
+        }
         if (isHard) {
           this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.18);
         }
@@ -1400,21 +1771,40 @@ export class FrogGameEngine {
       p.onGround = true;
       p.isSlamming = false;
 
-      // Biome-aware running footstep dust puffs
+      // Biome-aware running footstep dust puffs, trail footprints & shallow water ripples
       const runSpeed = Math.hypot(p.velocity.x, p.velocity.z);
-      if (runSpeed > 2.4 && !p.isSquashed) {
-        this.footstepDustTimer -= dt;
-        if (this.footstepDustTimer <= 0) {
-          this.footstepDustTimer = Math.max(0.16, 0.34 - runSpeed * 0.018);
-          const zoneNow = detectZone(p.position.x, p.position.z);
-          const dustColor = getSurfaceDustColorHex(zoneNow, getPathMask(p.position.x, p.position.z) > 0.35);
-          this.spawnParticles(
-            { x: p.position.x, y: p.position.y + 0.12, z: p.position.z },
-            2,
-            dustColor,
-            1.6,
-            1.1,
-          );
+      if (runSpeed > 1.8 && !p.isSquashed) {
+        const zoneNow = detectZone(p.position.x, p.position.z);
+        const pathMask = getPathMask(p.position.x, p.position.z);
+        const dustColor = getSurfaceDustColorHex(zoneNow, pathMask > 0.35);
+
+        const waterY = this.getWaterRippleSurfaceY(p.position.x, p.position.y, p.position.z);
+        if (waterY !== null) {
+          this.waterRippleTimer -= dt;
+          if (this.waterRippleTimer <= 0) {
+            this.waterRippleTimer = Math.max(0.18, 0.36 - runSpeed * 0.018);
+            this.island.spawnWaterRipple(p.position.x, waterY, p.position.z, 1.95);
+          }
+        } else if (pathMask > 0.2 || zoneNow === 'chapter4') {
+          this.footprintTimer -= dt;
+          if (this.footprintTimer <= 0) {
+            this.footprintTimer = Math.max(0.19, 0.36 - runSpeed * 0.016);
+            this.island.spawnFootprint(p.position.x, p.position.y, p.position.z, p.yaw, dustColor);
+          }
+        }
+
+        if (runSpeed > 2.4) {
+          this.footstepDustTimer -= dt;
+          if (this.footstepDustTimer <= 0) {
+            this.footstepDustTimer = Math.max(0.16, 0.34 - runSpeed * 0.018);
+            this.spawnParticles(
+              { x: p.position.x, y: p.position.y + 0.12, z: p.position.z },
+              2,
+              dustColor,
+              1.6,
+              1.1,
+            );
+          }
         }
       }
     } else {
@@ -1422,10 +1812,28 @@ export class FrogGameEngine {
     }
 
     if (p.position.y < SEA_LEVEL - 0.8) {
+      this.island.spawnWaterRipple(p.position.x, SEA_LEVEL + 0.08, p.position.z, 3.0);
       this.applyPlayerDamage();
       return SEA_LEVEL;
     }
     return supportY > -500 ? supportY : p.position.y - 3;
+  }
+
+  private getWaterRippleSurfaceY(x: number, y: number, z: number): number | null {
+    // Shallow coastal shoreline around island perimeter
+    if (y <= SEA_LEVEL + 0.92 && y >= SEA_LEVEL - 0.5) {
+      return SEA_LEVEL + 0.08;
+    }
+    // Chapter 2 waterfall plunge pool & shallow rocky edge
+    if (Math.hypot(x + 70, z + 92) < 12.2 && y <= 1.25) {
+      return Math.max(SEA_LEVEL + 0.08, y + 0.05);
+    }
+    // Chapter 4 cold water pool on volcanic plateau
+    const pool = LANDMARKS.chapter4.coldWaterPool;
+    if (Math.hypot(x - pool.x, z - pool.z) < 3.6 && Math.abs(y - pool.y) < 1.1) {
+      return pool.y + 0.06;
+    }
+    return null;
   }
 
   private hasLowCeilingAbove(x: number, z: number, y: number): boolean {
@@ -1473,6 +1881,118 @@ export class FrogGameEngine {
     }
   }
 
+  private resolveSpringArmHitDist(pivot: THREE.Vector3, desired: THREE.Vector3): number | null {
+    this._rayDir.subVectors(desired, pivot);
+    const maxDist = this._rayDir.length();
+    if (maxDist < 0.05) return null;
+    this._rayDir.divideScalar(maxDist);
+
+    const ox = pivot.x;
+    const oy = pivot.y;
+    const oz = pivot.z;
+    const dx = this._rayDir.x;
+    const dy = this._rayDir.y;
+    const dz = this._rayDir.z;
+
+    let closestHit: number | null = null;
+    const consider = (t: number | null) => {
+      if (t !== null && (closestHit === null || t < closestHit)) {
+        closestHit = t;
+      }
+    };
+
+    // 1. Terrain height ray-march (catches cliffs, hills, canyon walls, volcano slopes & cave rim)
+    const steps = 14;
+    let prevT = maxDist * 0.12;
+    let prevClearance = oy + dy * prevT - (getTerrainHeight(ox + dx * prevT, oz + dz * prevT) + 0.72);
+    for (let i = 1; i <= steps; i++) {
+      const t = maxDist * (0.12 + (0.88 * i) / steps);
+      const sx = ox + dx * t;
+      const sy = oy + dy * t;
+      const sz = oz + dz * t;
+      const clearance = sy - (getTerrainHeight(sx, sz) + 0.72);
+      if (clearance < 0) {
+        const denom = prevClearance - clearance;
+        const frac = denom > 1e-4 ? Math.max(0, Math.min(1, prevClearance / denom)) : 0.5;
+        consider(prevT + (t - prevT) * frac);
+        break;
+      }
+      prevT = t;
+      prevClearance = clearance;
+    }
+
+    // 2. Active solid & ceiling platform boxes (Hollow Log Tunnel, Cave Shrine walls, Seal Gate, Ancient Tree AABBs)
+    const searchLimit = closestHit ?? maxDist;
+    for (let i = 0; i < this.allPlatforms.length; i++) {
+      const plat = this.allPlatforms[i];
+      if (!plat.active) continue;
+      if (plat.kind !== 'solid' && plat.kind !== 'ceiling') continue;
+      if (plat.maxY - plat.minY < 0.65) continue;
+      consider(rayIntersectAabb(ox, oy, oz, dx, dy, dz, searchLimit, plat));
+    }
+
+    // 3. Major cylindrical landmarks (Hub Ancient Tree trunk & Chapter 4 Seal Gateway towers)
+    const tree = LANDMARKS.hub.ancientTree;
+    consider(
+      rayIntersectVerticalCylinder(ox, oy, oz, dx, dy, dz, closestHit ?? maxDist, tree.x, tree.z, 3.3, tree.y - 1, tree.y + 16),
+    );
+    const bridge = LANDMARKS.chapter4.redBridgeStart;
+    consider(
+      rayIntersectVerticalCylinder(
+        ox,
+        oy,
+        oz,
+        dx,
+        dy,
+        dz,
+        closestHit ?? maxDist,
+        bridge.x - 5.2,
+        bridge.z,
+        1.25,
+        bridge.y - 1,
+        bridge.y + 7.6,
+      ),
+    );
+    consider(
+      rayIntersectVerticalCylinder(
+        ox,
+        oy,
+        oz,
+        dx,
+        dy,
+        dz,
+        closestHit ?? maxDist,
+        bridge.x + 5.2,
+        bridge.z,
+        1.25,
+        bridge.y - 1,
+        bridge.y + 7.6,
+      ),
+    );
+
+    // 4. Chapter 3 interior cave dome wall/ceiling containment when inside the cavern
+    const cave = LANDMARKS.chapter3.caveCenter;
+    const pivotCaveDist = Math.hypot(ox - cave.x, oz - cave.z);
+    if (pivotCaveDist < 17.0) {
+      const capSteps = 10;
+      const limit = closestHit ?? maxDist;
+      for (let i = 1; i <= capSteps; i++) {
+        const t = limit * (i / capSteps);
+        const sx = ox + dx * t;
+        const sy = oy + dy * t;
+        const sz = oz + dz * t;
+        const inOpenWestMouth = sx < cave.x - 6 && Math.abs(sz - 70.5) < 6.4;
+        const r = Math.hypot(sx - cave.x, sz - cave.z);
+        if ((!inOpenWestMouth && r > 15.6) || sy > cave.y + 8.8) {
+          consider(t);
+          break;
+        }
+      }
+    }
+
+    return closestHit;
+  }
+
   private updateCamera(dt: number): void {
     if (this.phase === 'title') {
       const sway = Math.sin(this.totalTime * 0.32) * 1.1;
@@ -1495,6 +2015,34 @@ export class FrogGameEngine {
     const px = this.player.position.x;
     const py = this.player.position.y;
     const pz = this.player.position.z;
+
+    if (this.cinematic && this.phase === 'playing') {
+      const rawT = Math.max(0, Math.min(1, this.cinematic.elapsed / Math.max(0.1, this.cinematic.duration)));
+      const smoothT = rawT * rawT * (3 - 2 * rawT);
+      this._desiredCam.lerpVectors(this._cinematicStartPos, this._cinematicEndPos, smoothT);
+      this._targetLook.lerpVectors(this._cinematicStartLook, this._cinematicEndLook, smoothT);
+
+      const minCinY = Math.max(SEA_LEVEL + 1.4, getTerrainHeight(this._desiredCam.x, this._desiredCam.z) + 1.2);
+      if (this._desiredCam.y < minCinY) this._desiredCam.y = minCinY;
+
+      const alpha = 1 - Math.exp(-6.5 * dt);
+      this.camCurrentPos.lerp(this._desiredCam, alpha);
+      this.camLookAt.lerp(this._targetLook, alpha);
+
+      const targetFov = this.cinematic.kind === 'vista' ? 62.5 : 55;
+      this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, 4.5, dt);
+      if (Math.abs(this.camera.fov - this.currentFov) > 0.05) {
+        this.camera.fov = this.currentFov;
+        this.camera.updateProjectionMatrix();
+      }
+
+      this.camera.position.copy(this.camCurrentPos);
+      this.camera.lookAt(this.camLookAt);
+      this.sunLight.position.set(px + 28, py + 46, pz + 22);
+      this.sunLight.target.position.set(px, py, pz);
+      return;
+    }
+
     const targetDist = this.player.isGliding || this.player.tongue.isGrappling ? 6.9 : 5.5;
     this.camDist = THREE.MathUtils.damp(this.camDist, targetDist, 5.2, dt);
 
@@ -1502,11 +2050,26 @@ export class FrogGameEngine {
     const vertOffset = Math.sin(this.camPitch) * this.camDist + 1.32;
     const cx = px + Math.sin(this.camYaw) * horizDist;
     const cz = pz + Math.cos(this.camYaw) * horizDist;
-    const minCamY = Math.max(SEA_LEVEL + 1.35, getTerrainHeight(cx, cz) + 1.35);
-    this._desiredCam.set(cx, Math.max(py + vertOffset, minCamY), cz);
+    const rawMinCamY = Math.max(SEA_LEVEL + 1.35, getTerrainHeight(cx, cz) + 1.35);
     this._targetLook.set(px, py + 1.38, pz);
+    this._desiredCam.set(cx, Math.max(py + vertOffset, rawMinCamY), cz);
 
-    const alpha = 1 - Math.exp(-9.5 * dt);
+    // Spring-Arm collision check: pulls camera smoothly inward when terrain, cave walls, tree trunk, or rocks occlude
+    const idealRayDist = this._desiredCam.distanceTo(this._targetLook);
+    const obstacleHitDist = this.resolveSpringArmHitDist(this._targetLook, this._desiredCam);
+    const resolvedDist = computeSpringArmDistance(idealRayDist, 1.85, obstacleHitDist, 0.48);
+    this.camSpringDist = stepSpringArm(this.camSpringDist, resolvedDist, dt);
+
+    if (idealRayDist > 0.05) {
+      this._rayDir.subVectors(this._desiredCam, this._targetLook).divideScalar(idealRayDist);
+      this._desiredCam.copy(this._targetLook).addScaledVector(this._rayDir, this.camSpringDist);
+      const safeY = Math.max(SEA_LEVEL + 1.15, getTerrainHeight(this._desiredCam.x, this._desiredCam.z) + 0.9);
+      if (this._desiredCam.y < safeY) {
+        this._desiredCam.y = safeY;
+      }
+    }
+
+    const alpha = 1 - Math.exp(-11.0 * dt);
     this.camCurrentPos.lerp(this._desiredCam, alpha);
     this.camLookAt.lerp(this._targetLook, alpha);
 
@@ -1613,23 +2176,20 @@ export class FrogGameEngine {
   private buildHudSnapshot(): HudSnapshot {
     const zone = detectZone(this.player.position.x, this.player.position.z);
     const bugsCollected = this.allBugs.filter((b) => b.collected).length;
+    const nearbyVista = findNearbyVista(this.player.position.x, this.player.position.z, 5.4);
+    const vistaSummary = getVistaProgressSummary(Array.from(this.discoveredVistaIds));
     let hintText = this.timedHintTimer > 0 ? this.timedHintText : null;
     if (!hintText && zone === 'hub' && this.player.position.distanceTo(this.hub.tortoisePos) < 6.4) {
       hintText = getTortoiseDialogue(this.lanternsLit, this.finalBeaconLit, bugsCollected);
     }
     if (!hintText && !allThreeLanternsLit(this.lanternsLit)) {
       const seal = LANDMARKS.chapter4.redBridgeStart;
-      if (Math.hypot(this.player.position.x - seal.x, this.player.position.z - (seal.z + 2.5)) < 11) {
-        hintText = 'Kilidli Lava Qolemi qapını qoruyur — kilidi açmaq üçün 3 qədim fənəri yandır!';
+      if (Math.hypot(this.player.position.x - seal.x, this.player.position.z - (seal.z + 2.5)) < 11.5) {
+        hintText = 'Qıfıllı Lava Qolemi qapını qoruyur — kilidi açmaq üçün 3 qədim fənəri yandır!';
       }
     }
-    if (!hintText) {
-      for (const v of VISTA_LOOKOUTS) {
-        if (Math.hypot(this.player.position.x - v.x, this.player.position.z - v.z) < 4.6) {
-          hintText = `Mənzərə Nöqtəsi · ${v.labelAz}`;
-          break;
-        }
-      }
+    if (!hintText && nearbyVista) {
+      hintText = `Mənzərə Nöqtəsi · ${nearbyVista.labelAz}`;
     }
 
     return {
@@ -1641,6 +2201,15 @@ export class FrogGameEngine {
       bugsCollected,
       totalBugs: TOTAL_BUGS,
       bestBugs: this.bestBugs,
+      vistasDiscovered: vistaSummary.count,
+      totalVistas: TOTAL_VISTAS,
+      nearbyVistaId: nearbyVista ? nearbyVista.id : null,
+      nearbyVistaLabelAz: nearbyVista ? nearbyVista.labelAz : null,
+      nearbyVistaDiscovered: nearbyVista ? this.discoveredVistaIds.has(nearbyVista.id) : false,
+      graphicsQuality: this.graphicsQuality,
+      cinematicActive: this.cinematic !== null,
+      cinematicCaptionAz: this.cinematic ? this.cinematic.captionAz : null,
+      golemSealStage: this.golemSealStage,
       savedRun: summarizeSavedRun(this.savedRun),
       zone,
       zoneNameAz: ZONE_NAMES_AZ[zone],
@@ -1668,8 +2237,16 @@ export class FrogGameEngine {
       snap.finalBeaconLit,
       snap.bugsCollected,
       snap.bestBugs,
+      snap.vistasDiscovered,
+      snap.nearbyVistaId,
+      snap.nearbyVistaDiscovered,
+      snap.graphicsQuality,
+      snap.cinematicActive,
+      snap.cinematicCaptionAz,
+      snap.golemSealStage,
       snap.savedRun?.lanternsLitCount ?? null,
       snap.savedRun?.bugsCollected ?? null,
+      snap.savedRun?.vistasDiscovered ?? null,
       snap.savedRun?.zone ?? null,
       snap.zone,
       snap.hintText,
@@ -1697,6 +2274,7 @@ export class FrogGameEngine {
     this.totalTime += dt;
     const activeZone: ZoneId =
       this.phase === 'title' ? 'hub' : detectZone(this.player.position.x, this.player.position.z);
+    this.audio.setZone(activeZone);
     this.island.update(dt, this.totalTime, this.lanternsLit, this.finalBeaconLit, {
       playerPos: this.player.position,
       zone: activeZone,
@@ -1705,6 +2283,7 @@ export class FrogGameEngine {
       horizonColor: this.skyUniforms.uHorizonColor.value,
       fogColor: this.fog.color,
       fogDensity: this.fog.density,
+      discoveredVistaIds: this.discoveredVistaIds,
     });
 
     if (this.phase === 'playing') {
@@ -1713,25 +2292,45 @@ export class FrogGameEngine {
         this.timedHintTimer = Math.max(0, this.timedHintTimer - dt);
       }
 
+      if (this.cinematic) {
+        this.cinematic.elapsed += dt;
+        if (this.cinematic.elapsed >= this.cinematic.duration) {
+          this.cinematic = null;
+          this.emitHud(true);
+        }
+      }
+
       if (this.hitstopTimer > 0) {
         this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
       } else {
-        const groundY = this.updatePlayerPhysics(dt);
+        let groundY = getTerrainHeight(this.player.position.x, this.player.position.z);
+        if (!this.cinematic) {
+          groundY = this.updatePlayerPhysics(dt);
+        } else {
+          this.player.velocity.x *= Math.max(0, 1 - dt * 10);
+          this.player.velocity.z *= Math.max(0, 1 - dt * 10);
+        }
+
         this.player.getForwardVector(this._fwd);
         const candidates = this.collectAllTongueCandidates();
-        this.currentTarget = selectTongueTarget(
-          {
-            x: this.player.position.x,
-            y: this.player.position.y + 1.35,
-            z: this.player.position.z,
-          },
-          this._fwd,
-          candidates,
-        );
+        this.currentTarget = this.cinematic
+          ? null
+          : selectTongueTarget(
+              {
+                x: this.player.position.x,
+                y: this.player.position.y + 1.35,
+                z: this.player.position.z,
+              },
+              this._fwd,
+              candidates,
+            );
 
         // Stylized crisp air-stream speed streaks during glides, grapples & trampoline launches
         const airSpeed = Math.hypot(this.player.velocity.x, this.player.velocity.y, this.player.velocity.z);
-        if (this.player.isGliding || this.player.tongue.isGrappling || (!this.player.onGround && airSpeed > 11.5)) {
+        if (
+          !this.cinematic &&
+          (this.player.isGliding || this.player.tongue.isGrappling || (!this.player.onGround && airSpeed > 11.5))
+        ) {
           this.speedStreakTimer -= dt;
           if (this.speedStreakTimer <= 0) {
             this.speedStreakTimer = 0.055;
@@ -1751,14 +2350,49 @@ export class FrogGameEngine {
 
         if (this.tongueJustPressed) {
           this.tongueJustPressed = false;
-          this.performTongueAction();
+          if (!this.cinematic) {
+            this.performTongueAction();
+          }
         }
+
+        // Padlock Lava Golem Seal Gate state progression
+        const allLit = allThreeLanternsLit(this.lanternsLit);
+        const seal = this.ch4.sealGatePos;
+        const gateDist = Math.hypot(this.player.position.x - seal.x, this.player.position.z - (seal.z + 2.5));
+        const nearGate = gateDist < 12.5;
+
+        if (allLit && !this.ch4SealOpened) {
+          if (!this.golemUnlockStarted && gateDist < 17.5 && !this.cinematic) {
+            this.startGolemUnlockCinematic();
+          }
+          if (this.golemUnlockStarted) {
+            this.golemUnlockTimer = Math.min(GOLEM_UNLOCK_DURATION, this.golemUnlockTimer + dt);
+            if (this.golemUnlockTimer >= GOLEM_UNLOCK_DURATION) {
+              this.ch4SealOpened = true;
+              this.saveProgress();
+              this.showHint('Möhür Qapısı açıldı — Qırmızı Daş Körpüdən Vulkan Zirvəsinə qalx!', 5.2);
+            }
+          }
+        }
+
+        const golemUnlockProgress = this.ch4SealOpened
+          ? 1
+          : this.golemUnlockStarted
+            ? Math.min(1, this.golemUnlockTimer / GOLEM_UNLOCK_DURATION)
+            : 0;
+        this.golemSealStage = allLit
+          ? this.ch4SealOpened
+            ? 'open'
+            : this.golemUnlockStarted
+              ? evaluateGolemSealStage(true, nearGate, this.golemUnlockTimer, GOLEM_UNLOCK_DURATION)
+              : 'sealed'
+          : evaluateGolemSealStage(false, nearGate, 0, GOLEM_UNLOCK_DURATION);
 
         this.hub.update(dt, this.totalTime, this.lanternsLit, this.finalBeaconLit);
         this.ch1.update(dt, this.totalTime, this.player.position);
         this.ch2.update(dt, this.totalTime);
         this.ch3.update(dt, this.totalTime, this.enemies.isCrystalCrabBlocking());
-        this.ch4.update(dt, this.totalTime, allThreeLanternsLit(this.lanternsLit));
+        this.ch4.update(dt, this.totalTime, this.ch4SealOpened, golemUnlockProgress, this.lanternsLit);
 
         const steamPlat = this.ch4.platforms.find((pl) => pl.id === 'c4_steam_updraft');
         const steamActiveNow = Boolean(steamPlat?.active);
@@ -1795,7 +2429,18 @@ export class FrogGameEngine {
             this.showHint('Lava Qolemi köz daşı atdı — dillə soyuq su hovuzuna yönəlt!', 4.2);
           },
           this.finalBeaconLit,
-          allThreeLanternsLit(this.lanternsLit),
+          this.ch4SealOpened,
+          this.golemSealStage,
+          golemUnlockProgress,
+          () => {
+            this.audio.playGolemWarning();
+            this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.16);
+            const gPos = this.enemies.getGolemPosition();
+            if (gPos) {
+              this.spawnParticles({ x: gPos.x, y: gPos.y + 0.6, z: gPos.z + 0.5 }, 10, 0xff922b, 3.2, 2.2);
+            }
+            this.showHint('Qıfıllı Lava Qolemi xəbərdarlıq edir — kilidi açmaq üçün 3 qədim fənəri yandır!', 4.2);
+          },
         );
 
         let nearestBug: Vec3Like | null = null;

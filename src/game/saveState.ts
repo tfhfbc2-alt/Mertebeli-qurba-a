@@ -1,7 +1,17 @@
-import { MAX_HEARTS, ZONE_NAMES_AZ, countLitLanterns } from './rules';
-import type { SavedPuzzleFlags, SavedRunState, SavedRunSummary, ZoneId } from './types';
+import { MAX_HEARTS, ZONE_NAMES_AZ, countLitLanterns, parseGraphicsQuality } from './rules';
+import { VISTA_LOOKOUTS } from './terrain';
+import type {
+  GraphicsQuality,
+  SavedPuzzleFlags,
+  SavedRunState,
+  SavedRunSummary,
+  ZoneId,
+} from './types';
 
 export const SAVE_STORAGE_KEY = 'frogs_autosave_v1';
+export const GRAPHICS_QUALITY_STORAGE_KEY = 'frogs_graphics_quality_v1';
+
+const VALID_VISTA_IDS = new Set<string>(VISTA_LOOKOUTS.map((v) => v.id));
 
 const CHECKPOINT_TO_ZONE: Record<string, ZoneId> = {
   cp_hub: 'hub',
@@ -23,6 +33,7 @@ export function hasMeaningfulProgress(save: SavedRunState): boolean {
     save.lanternsLit[2] ||
     save.finalBeaconLit ||
     save.collectedBugIds.length > 0 ||
+    (save.discoveredVistaIds?.length ?? 0) > 0 ||
     save.puzzles.ch1BridgeDropped ||
     save.puzzles.ch2BridgeDropped ||
     save.puzzles.ch3DoorOpen ||
@@ -56,6 +67,14 @@ export function parseSavedRun(raw: string | null | undefined): SavedRunState | n
       }
     }
 
+    const rawVistas = Array.isArray(data.discoveredVistaIds) ? data.discoveredVistaIds : [];
+    const vistaSet = new Set<string>();
+    for (const item of rawVistas) {
+      if (typeof item === 'string' && VALID_VISTA_IDS.has(item)) {
+        vistaSet.add(item);
+      }
+    }
+
     const rawPuzzles = (data.puzzles && typeof data.puzzles === 'object'
       ? data.puzzles
       : {}) as Record<string, unknown>;
@@ -84,6 +103,7 @@ export function parseSavedRun(raw: string | null | undefined): SavedRunState | n
       lanternsLit,
       finalBeaconLit: Boolean(data.finalBeaconLit),
       collectedBugIds: Array.from(bugSet),
+      discoveredVistaIds: Array.from(vistaSet),
       puzzles,
       hearts,
       elapsedPlaySec: rawElapsed,
@@ -107,6 +127,7 @@ export function summarizeSavedRun(save: SavedRunState | null): SavedRunSummary |
   return {
     lanternsLitCount: countLitLanterns(save.lanternsLit),
     bugsCollected: save.collectedBugIds.length,
+    vistasDiscovered: save.discoveredVistaIds?.length ?? 0,
     zone,
     zoneNameAz: ZONE_NAMES_AZ[zone],
     elapsedSec: Math.round(save.elapsedPlaySec),
@@ -134,6 +155,24 @@ export function writeSavedRun(save: SavedRunState): boolean {
 export function clearSavedRun(): void {
   try {
     window.localStorage.removeItem(SAVE_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadGraphicsQuality(fallback: GraphicsQuality = 'high'): GraphicsQuality {
+  try {
+    const raw = window.localStorage.getItem(GRAPHICS_QUALITY_STORAGE_KEY);
+    if (!raw) return fallback;
+    return parseGraphicsQuality(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+export function writeGraphicsQuality(quality: GraphicsQuality): void {
+  try {
+    window.localStorage.setItem(GRAPHICS_QUALITY_STORAGE_KEY, quality);
   } catch {
     // ignore storage errors
   }

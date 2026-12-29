@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { GameHud } from './components/GameHud';
 import { FrogGameEngine } from './game/engine';
-import { MAX_HEARTS, TOTAL_BUGS, ZONE_NAMES_AZ } from './game/rules';
+import { MAX_HEARTS, TOTAL_BUGS, TOTAL_VISTAS, ZONE_NAMES_AZ } from './game/rules';
 import type { HudSnapshot } from './game/types';
 
 const INITIAL_HUD: HudSnapshot = {
@@ -13,6 +13,15 @@ const INITIAL_HUD: HudSnapshot = {
   bugsCollected: 0,
   totalBugs: TOTAL_BUGS,
   bestBugs: 0,
+  vistasDiscovered: 0,
+  totalVistas: TOTAL_VISTAS,
+  nearbyVistaId: null,
+  nearbyVistaLabelAz: null,
+  nearbyVistaDiscovered: false,
+  graphicsQuality: 'high',
+  cinematicActive: false,
+  cinematicCaptionAz: null,
+  golemSealStage: 'sealed',
   savedRun: null,
   zone: 'hub',
   zoneNameAz: ZONE_NAMES_AZ.hub,
@@ -59,6 +68,8 @@ export default function App() {
         onReturnTitle={() => engineRef.current?.returnToTitle()}
         onFreeExplore={() => engineRef.current?.enterFreeExplore()}
         onToggleMute={() => engineRef.current?.toggleMute()}
+        onSelectGraphicsQuality={(quality) => engineRef.current?.setGraphicsQuality(quality)}
+        onTriggerVista={() => engineRef.current?.triggerNearbyVista()}
         onMobileStick={(x, z) => engineRef.current?.setMobileStick(x, z)}
         onMobileJump={(held) => engineRef.current?.setMobileJump(held)}
         onMobileSquash={(held) => engineRef.current?.setMobileSquash(held)}

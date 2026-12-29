@@ -105,6 +105,30 @@ export interface DamageResult {
   topFrogHugging: boolean;
 }
 
+export type GraphicsQuality = 'low' | 'medium' | 'high';
+
+export interface GraphicsPresetConfig {
+  quality: GraphicsQuality;
+  labelAz: string;
+  shadowsEnabled: boolean;
+  shadowMapSize: number;
+  bloomEnabled: boolean;
+  grassDensity: number;
+  maxDpr: number;
+}
+
+export type GolemSealStage = 'sealed' | 'warning' | 'unlocking' | 'open';
+
+export type CinematicKind = 'vista' | 'lantern' | 'golem_unlock';
+
+export interface CinematicState {
+  kind: CinematicKind;
+  elapsed: number;
+  duration: number;
+  captionAz: string;
+  targetId?: string;
+}
+
 export interface SavedPuzzleFlags {
   ch1BridgeDropped: boolean;
   ch2BridgeDropped: boolean;
@@ -118,6 +142,7 @@ export interface SavedRunState {
   lanternsLit: [boolean, boolean, boolean];
   finalBeaconLit: boolean;
   collectedBugIds: string[];
+  discoveredVistaIds?: string[];
   puzzles: SavedPuzzleFlags;
   hearts: number;
   elapsedPlaySec: number;
@@ -128,6 +153,7 @@ export interface SavedRunState {
 export interface SavedRunSummary {
   lanternsLitCount: number;
   bugsCollected: number;
+  vistasDiscovered: number;
   zone: ZoneId;
   zoneNameAz: string;
   elapsedSec: number;
@@ -142,6 +168,15 @@ export interface HudSnapshot {
   bugsCollected: number;
   totalBugs: number;
   bestBugs: number;
+  vistasDiscovered: number;
+  totalVistas: number;
+  nearbyVistaId: string | null;
+  nearbyVistaLabelAz: string | null;
+  nearbyVistaDiscovered: boolean;
+  graphicsQuality: GraphicsQuality;
+  cinematicActive: boolean;
+  cinematicCaptionAz: string | null;
+  golemSealStage: GolemSealStage;
   savedRun: SavedRunSummary | null;
   zone: ZoneId;
   zoneNameAz: string;

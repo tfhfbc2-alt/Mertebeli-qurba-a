@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { HudSnapshot } from '../game/types';
+import type { GraphicsQuality, HudSnapshot } from '../game/types';
 import { CompassStrip } from './CompassStrip';
-import { BugIcon, FrogTowerEmblem, HeartIcon, LanternIcon } from './HudIcons';
+import { BugIcon, FrogTowerEmblem, HeartIcon, LanternIcon, VistaIcon } from './HudIcons';
 
 export interface GameHudProps {
   hud: HudSnapshot;
@@ -13,11 +13,19 @@ export interface GameHudProps {
   onReturnTitle: () => void;
   onFreeExplore: () => void;
   onToggleMute: () => void;
+  onSelectGraphicsQuality: (quality: GraphicsQuality) => void;
+  onTriggerVista: () => void;
   onMobileStick: (x: number, z: number) => void;
   onMobileJump: (held: boolean) => void;
   onMobileSquash: (held: boolean) => void;
   onMobileTongue: () => void;
 }
+
+const GRAPHICS_QUALITY_OPTIONS: ReadonlyArray<{ value: GraphicsQuality; labelAz: string }> = [
+  { value: 'low', labelAz: 'Aşağı' },
+  { value: 'medium', labelAz: 'Orta' },
+  { value: 'high', labelAz: 'Yüksək' },
+];
 
 function formatDuration(sec: number): string {
   const m = Math.floor(sec / 60);
@@ -69,6 +77,8 @@ export const GameHud: React.FC<GameHudProps> = ({
   onReturnTitle,
   onFreeExplore,
   onToggleMute,
+  onSelectGraphicsQuality,
+  onTriggerVista,
   onMobileStick,
   onMobileJump,
   onMobileSquash,
@@ -81,6 +91,8 @@ export const GameHud: React.FC<GameHudProps> = ({
   const stickRef = useRef<HTMLDivElement | null>(null);
   const [knobOffset, setKnobOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const stickPointerId = useRef<number | null>(null);
+  const squashPointerId = useRef<number | null>(null);
+  const jumpPointerId = useRef<number | null>(null);
 
   useEffect(() => {
     const onResize = () => setPortraitWarning(isPortraitPhone());
@@ -124,22 +136,91 @@ export const GameHud: React.FC<GameHudProps> = ({
   };
 
   const handleStickDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
+    e.stopPropagation();
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore pointer capture failure
+    }
     stickPointerId.current = e.pointerId;
     updateStickFromClient(e.clientX, e.clientY);
   };
 
   const handleStickMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
     if (stickPointerId.current === e.pointerId) {
       updateStickFromClient(e.clientX, e.clientY);
     }
   };
 
   const handleStickUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
     if (stickPointerId.current === e.pointerId) {
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
       stickPointerId.current = null;
       setKnobOffset({ x: 0, y: 0 });
       onMobileStick(0, 0);
+    }
+  };
+
+  const handleSquashDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    squashPointerId.current = e.pointerId;
+    onMobileSquash(true);
+  };
+
+  const handleSquashRelease = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (squashPointerId.current === null || squashPointerId.current === e.pointerId) {
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      squashPointerId.current = null;
+      onMobileSquash(false);
+    }
+  };
+
+  const handleJumpDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    jumpPointerId.current = e.pointerId;
+    onMobileJump(true);
+  };
+
+  const handleJumpRelease = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (jumpPointerId.current === null || jumpPointerId.current === e.pointerId) {
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      jumpPointerId.current = null;
+      onMobileJump(false);
     }
   };
 
@@ -258,6 +339,16 @@ export const GameHud: React.FC<GameHudProps> = ({
               <span className="font-num">
                 {hud.savedRun.bugsCollected}/{hud.totalBugs} Böcək
               </span>
+              {hud.savedRun.vistasDiscovered > 0 && (
+                <>
+                  <span aria-hidden="true" className="text-[#8eb29f]">
+                    ·
+                  </span>
+                  <span className="font-num">
+                    {hud.savedRun.vistasDiscovered}/{hud.totalVistas} Mənzərə
+                  </span>
+                </>
+              )}
             </div>
           )}
 
@@ -331,7 +422,7 @@ export const GameHud: React.FC<GameHudProps> = ({
 
         {/* Bottom flat control hint */}
         <div className="relative z-10 desktop-controls-hint w-fit text-xs md:text-sm text-[#e1ece5] hud-text-stroke">
-          WASD / Oxlar Hərəkət · Space Tullan / Süzül · Shift Sıxıl · E / Sol Klik Dil · Siçan Sürüklə Kamera
+          WASD / Oxlar Hərəkət · Space Tullan / Süzül · Shift Sıxıl · E / Sol Klik Dil · V Mənzərə · Siçan Sürüklə Kamera
         </div>
 
         {portraitOverlay}
@@ -347,6 +438,25 @@ export const GameHud: React.FC<GameHudProps> = ({
           className="fixed inset-0 pointer-events-none"
           style={{ boxShadow: 'inset 0 0 90px rgba(204, 48, 36, 0.45)' }}
         />
+      )}
+
+      {/* Mini-cinematic letterbox bars and golden-rimmed caption */}
+      {hud.phase === 'playing' && hud.cinematicActive && !portraitWarning && (
+        <div data-testid="cinematic-overlay" className="fixed inset-0 pointer-events-none">
+          <div className="fixed top-0 inset-x-0 h-9 md:h-12 bg-[#08120f]/82 transition-all" />
+          <div className="fixed bottom-0 inset-x-0 h-9 md:h-12 bg-[#08120f]/82 transition-all" />
+          {hud.cinematicCaptionAz && (
+            <div className="fixed bottom-12 md:bottom-16 left-1/2 -translate-x-1/2 px-3 w-full max-w-[min(92vw,560px)] flex justify-center">
+              <div
+                data-testid="cinematic-caption"
+                role="status"
+                className="px-4 py-1.5 md:px-5 md:py-2 rounded-full bg-[#10211c]/94 border border-[#e6ba5c] text-xs md:text-sm font-semibold text-[#fff3cc] text-center shadow-[0_6px_24px_rgba(6,16,13,0.75)]"
+              >
+                {hud.cinematicCaptionAz}
+              </div>
+            </div>
+          )}
+        </div>
       )}
 
       {/* Top HUD corners */}
@@ -368,27 +478,42 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
 
         {/* Top-right: Counters + Mute + Pause */}
-        <div className="flex items-center gap-1.5 md:gap-2.5 shrink-0">
-          <div className="flex items-center gap-2 md:gap-3 px-2.5 md:px-3 py-1 md:py-1.5 rounded-xl bg-[#12221e]/90 border border-[#355449]">
-            <div className="flex items-center gap-1 md:gap-1.5" aria-label={`Fənərlər: ${litCount} / 3`}>
+        <div className="flex items-center gap-1 lg:gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 lg:gap-3 px-2 lg:px-3 py-1 lg:py-1.5 rounded-xl bg-[#12221e]/90 border border-[#355449]">
+            <div className="flex items-center gap-1 lg:gap-1.5" aria-label={`Fənərlər: ${litCount} / 3`}>
               <LanternIcon litCount={litCount} />
               <div className="flex flex-col leading-none">
-                <span className="text-[9px] text-[#9eb8aa] font-semibold">FƏNƏR</span>
-                <span className="font-num text-xs md:text-sm font-bold text-[#ffe28a]">{litCount}/3</span>
+                <span className="hidden lg:inline text-[9px] text-[#9eb8aa] font-semibold">FƏNƏR</span>
+                <span className="font-num text-[11px] lg:text-sm font-bold text-[#ffe28a]">{litCount}/3</span>
               </div>
             </div>
 
-            <div className="w-px h-5 bg-[#2f4b41]" aria-hidden="true" />
+            <div className="w-px h-4 lg:h-5 bg-[#2f4b41]" aria-hidden="true" />
 
             <div
-              className="flex items-center gap-1 md:gap-1.5"
+              className="flex items-center gap-1 lg:gap-1.5"
               aria-label={`Böcəklər: ${hud.bugsCollected} / ${hud.totalBugs}`}
             >
               <BugIcon />
               <div className="flex flex-col leading-none">
-                <span className="text-[9px] text-[#9eb8aa] font-semibold">BÖCƏK</span>
-                <span className="font-num text-xs md:text-sm font-bold text-[#f7f2dc]">
+                <span className="hidden lg:inline text-[9px] text-[#9eb8aa] font-semibold">BÖCƏK</span>
+                <span className="font-num text-[11px] lg:text-sm font-bold text-[#f7f2dc]">
                   {hud.bugsCollected}/{hud.totalBugs}
+                </span>
+              </div>
+            </div>
+
+            <div className="w-px h-4 lg:h-5 bg-[#2f4b41]" aria-hidden="true" />
+
+            <div
+              className="flex items-center gap-1 lg:gap-1.5"
+              aria-label={`Mənzərələr: ${hud.vistasDiscovered} / ${hud.totalVistas}`}
+            >
+              <VistaIcon />
+              <div className="flex flex-col leading-none">
+                <span className="hidden lg:inline text-[9px] text-[#9eb8aa] font-semibold">MƏNZƏRƏ</span>
+                <span className="font-num text-[11px] lg:text-sm font-bold text-[#8be6d8]">
+                  {hud.vistasDiscovered}/{hud.totalVistas}
                 </span>
               </div>
             </div>
@@ -409,13 +534,14 @@ export const GameHud: React.FC<GameHudProps> = ({
           <button
             type="button"
             tabIndex={-1}
+            onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.currentTarget.blur();
               onToggleMute();
             }}
             aria-label={hud.muted ? 'Səsi aç (M)' : 'Səsi bağla (M)'}
             title={hud.muted ? 'Səsi aç (M)' : 'Səsi bağla (M)'}
-            className="pointer-events-auto w-9 h-9 md:w-10 md:h-10 rounded-xl bg-[#12221e]/90 border border-[#355449] hover:bg-[#1d342e] text-[#f3ecd8] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            className="pointer-events-auto touch-none w-9 h-9 md:w-10 md:h-10 rounded-xl bg-[#12221e]/90 border border-[#355449] hover:bg-[#1d342e] text-[#f3ecd8] flex items-center justify-center transition-colors cursor-pointer shrink-0"
           >
             {hud.muted ? (
               <svg viewBox="0 0 24 24" className="w-4 h-4 md:w-5 md:h-5" fill="none" stroke="currentColor" strokeWidth="2">
@@ -434,13 +560,14 @@ export const GameHud: React.FC<GameHudProps> = ({
           <button
             type="button"
             tabIndex={-1}
+            onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.currentTarget.blur();
               onPause();
             }}
             aria-label="Fasilə (P)"
             title="Fasilə (P)"
-            className="pointer-events-auto w-9 h-9 md:w-10 md:h-10 rounded-xl bg-[#12221e]/90 border border-[#355449] hover:bg-[#1d342e] text-[#f3ecd8] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            className="pointer-events-auto touch-none w-9 h-9 md:w-10 md:h-10 rounded-xl bg-[#12221e]/90 border border-[#355449] hover:bg-[#1d342e] text-[#f3ecd8] flex items-center justify-center transition-colors cursor-pointer shrink-0"
           >
             <svg viewBox="0 0 24 24" className="w-4 h-4 md:w-5 md:h-5" fill="currentColor">
               <rect x="6" y="5" width="4" height="14" rx="1" />
@@ -451,13 +578,35 @@ export const GameHud: React.FC<GameHudProps> = ({
       </div>
       )}
 
-      {/* Top-center compass, contextual hint, and tongue lock-on label */}
-      {hud.phase === 'playing' && !portraitWarning && (
+      {/* Top-center compass, vista trigger, contextual hint, and tongue lock-on label */}
+      {hud.phase === 'playing' && !hud.cinematicActive && !portraitWarning && (
         <div
           data-testid="top-toast-stack"
-          className="fixed top-2 lg:top-3.5 left-[44%] lg:left-1/2 -translate-x-1/2 flex flex-col items-center gap-1 max-w-[min(42vw,340px)] lg:max-w-lg"
+          className="fixed top-2 lg:top-3.5 left-[39%] lg:left-1/2 -translate-x-1/2 flex flex-col items-center gap-1 max-w-[min(36vw,260px)] lg:max-w-lg"
         >
           <CompassStrip compassYaw={hud.compassYaw} objectiveBearing={hud.objectiveBearing} />
+
+          {hud.nearbyVistaLabelAz && (
+            <button
+              type="button"
+              data-testid="vista-trigger-btn"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                onTriggerVista();
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                e.currentTarget.blur();
+              }}
+              className="pointer-events-auto touch-none cursor-pointer inline-flex items-center gap-1.5 px-3 py-1 lg:px-4 lg:py-1.5 rounded-xl bg-[#132e29]/95 hover:bg-[#1b4039] active:scale-95 border border-[#e6ba5c] text-[11px] lg:text-sm font-bold text-[#fff3cc] shadow-[0_4px_18px_rgba(8,22,19,0.7)] transition-all max-w-full"
+            >
+              <VistaIcon />
+              <span className="truncate">
+                V · {hud.nearbyVistaDiscovered ? 'Yenidən Bax' : 'Mənzərəyə Bax'} — {hud.nearbyVistaLabelAz}
+              </span>
+            </button>
+          )}
 
           {hud.hintText && (
             <div
@@ -478,16 +627,16 @@ export const GameHud: React.FC<GameHudProps> = ({
       )}
 
       {/* Desktop bottom controls line */}
-      {hud.phase === 'playing' && (
+      {hud.phase === 'playing' && !hud.cinematicActive && (
         <div className="fixed bottom-3.5 left-1/2 -translate-x-1/2 pointer-events-none">
           <div className="desktop-controls-hint items-center text-xs text-[#e7f1ea] hud-text-stroke whitespace-nowrap">
-            WASD Hərəkət · Siçan Baxış · Sol Klik / E Dil · Space Tullan / Süzül · Shift Sıxıl · Esc Fasilə
+            WASD Hərəkət · Siçan Baxış · Sol Klik / E Dil · Space Tullan / Süzül · Shift Sıxıl · V Mənzərə · Esc Fasilə
           </div>
         </div>
       )}
 
       {/* Touch / Mobile controls bar */}
-      {hud.phase === 'playing' && !portraitWarning && (
+      {hud.phase === 'playing' && !hud.cinematicActive && !portraitWarning && (
         <div className="touch-controls-bar fixed inset-x-0 bottom-0 px-3 pb-2.5 items-end justify-between pointer-events-none">
           <div
             ref={stickRef}
@@ -508,14 +657,13 @@ export const GameHud: React.FC<GameHudProps> = ({
           <div className="pointer-events-auto flex items-end gap-2">
             <button
               type="button"
-              onPointerDown={(e) => {
-                e.preventDefault();
-                onMobileSquash(true);
-              }}
-              onPointerUp={() => onMobileSquash(false)}
-              onPointerCancel={() => onMobileSquash(false)}
+              onPointerDown={handleSquashDown}
+              onPointerMove={(e) => e.stopPropagation()}
+              onPointerUp={handleSquashRelease}
+              onPointerCancel={handleSquashRelease}
+              onLostPointerCapture={handleSquashRelease}
               aria-pressed={hud.isSquashed}
-              className={`w-12 h-12 rounded-full border-2 text-[11px] font-bold active:scale-95 transition-all ${
+              className={`touch-none w-12 h-12 rounded-full border-2 text-[11px] font-bold active:scale-95 transition-all ${
                 hud.isSquashed
                   ? 'bg-[#54a664] border-[#dcffbe] text-[#0e1f14] ring-2 ring-[#a8eb86]/75 shadow-[0_0_14px_rgba(130,224,116,0.7)] scale-95'
                   : 'bg-[#2a4a38]/92 border-[#75b085] text-[#eef6ec]'
@@ -527,28 +675,37 @@ export const GameHud: React.FC<GameHudProps> = ({
             <button
               type="button"
               onPointerDown={(e) => {
+                e.stopPropagation();
                 e.preventDefault();
                 onMobileTongue();
               }}
-              className={`w-13 h-13 rounded-full border-2 text-xs font-bold active:scale-95 transition-all ${
+              onPointerMove={(e) => e.stopPropagation()}
+              onPointerUp={(e) => e.stopPropagation()}
+              onPointerCancel={(e) => e.stopPropagation()}
+              className={`touch-none relative w-13 h-13 rounded-full border-2 text-xs font-bold active:scale-95 transition-all ${
                 hud.targetLabelAz
-                  ? 'bg-[#de4782] border-[#ffe399] text-[#ffffff] ring-2 ring-[#ff9ec4]/85 shadow-[0_0_16px_rgba(255,146,192,0.85)] scale-105'
+                  ? 'tongue-lock-pulse bg-[#de4782] border-[#ffe399] text-[#ffffff] ring-2 ring-[#ff9ec4]/85'
                   : 'bg-[#b53f6c]/92 border-[#f79ec0] text-[#fff2f7]'
               }`}
             >
               Dil
+              {hud.targetLabelAz && (
+                <span
+                  aria-hidden="true"
+                  className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-[#ffe399] border-2 border-[#2e1726] shadow-[0_0_8px_rgba(255,227,153,0.95)]"
+                />
+              )}
             </button>
 
             <button
               type="button"
-              onPointerDown={(e) => {
-                e.preventDefault();
-                onMobileJump(true);
-              }}
-              onPointerUp={() => onMobileJump(false)}
-              onPointerCancel={() => onMobileJump(false)}
+              onPointerDown={handleJumpDown}
+              onPointerMove={(e) => e.stopPropagation()}
+              onPointerUp={handleJumpRelease}
+              onPointerCancel={handleJumpRelease}
+              onLostPointerCapture={handleJumpRelease}
               aria-pressed={hud.isGliding}
-              className={`w-14 h-14 rounded-full border-2 text-[10px] leading-tight font-bold active:scale-95 px-1 transition-all ${
+              className={`touch-none w-14 h-14 rounded-full border-2 text-[10px] leading-tight font-bold active:scale-95 px-1 transition-all ${
                 hud.isGliding
                   ? 'bg-[#f8c94e] border-[#fff7c9] text-[#141f1b] ring-2 ring-[#ffe484]/90 shadow-[0_0_18px_rgba(255,220,115,0.9)] scale-105'
                   : 'bg-[#e09128]/94 border-[#ffe099] text-[#141f1b]'
@@ -572,26 +729,62 @@ export const GameHud: React.FC<GameHudProps> = ({
             <h2 className="font-display text-2xl md:text-3xl font-bold text-[#f7f1df]">Fasilə</h2>
             <p className="mt-1 text-xs md:text-sm text-[#a9c2b4]">{hud.zoneNameAz}</p>
 
-            <div className="mt-3 md:mt-4 grid grid-cols-3 gap-2 py-2 md:py-2.5 border-y border-[#273f37]">
+            <div className="mt-3 md:mt-4 grid grid-cols-4 gap-1.5 py-2 md:py-2.5 border-y border-[#273f37]">
               <div>
-                <div className="text-[11px] text-[#94b0a1]">Fənərlər</div>
-                <div className="font-num text-base md:text-lg font-bold text-[#ffe28a]">{litCount}/3</div>
+                <div className="text-[10px] md:text-[11px] text-[#94b0a1]">Fənərlər</div>
+                <div className="font-num text-sm md:text-base font-bold text-[#ffe28a]">{litCount}/3</div>
               </div>
               <div>
-                <div className="text-[11px] text-[#94b0a1]">Böcəklər</div>
-                <div className="font-num text-base md:text-lg font-bold text-[#f5efe0]">
+                <div className="text-[10px] md:text-[11px] text-[#94b0a1]">Böcəklər</div>
+                <div className="font-num text-sm md:text-base font-bold text-[#f5efe0]">
                   {hud.bugsCollected}/{hud.totalBugs}
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-[#94b0a1]">Vaxt</div>
-                <div className="font-num text-base md:text-lg font-bold text-[#f5efe0]">
+                <div className="text-[10px] md:text-[11px] text-[#94b0a1]">Mənzərə</div>
+                <div className="font-num text-sm md:text-base font-bold text-[#8be6d8]">
+                  {hud.vistasDiscovered}/{hud.totalVistas}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] md:text-[11px] text-[#94b0a1]">Vaxt</div>
+                <div className="font-num text-sm md:text-base font-bold text-[#f5efe0]">
                   {formatDuration(hud.elapsedSec)}
                 </div>
               </div>
             </div>
 
-            <div className="mt-3 lg:mt-5 flex flex-col gap-1.5 lg:gap-2">
+            <div className="mt-3 text-left">
+              <div className="text-[11px] font-semibold text-[#9eb8aa] mb-1.5 text-center">
+                Qrafika Keyfiyyəti
+              </div>
+              <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="Qrafika Keyfiyyəti">
+                {GRAPHICS_QUALITY_OPTIONS.map((opt) => {
+                  const active = hud.graphicsQuality === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      data-testid={`graphics-quality-${opt.value}`}
+                      aria-pressed={active}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        onSelectGraphicsQuality(opt.value);
+                      }}
+                      className={`py-1.5 px-2 rounded-lg text-xs border transition-all cursor-pointer ${
+                        active
+                          ? 'bg-[#e69a2e] border-[#ffd88a] text-[#111c18] font-bold shadow-sm'
+                          : 'bg-[#1a302a] hover:bg-[#234038] border-[#35564a] text-[#cde0d5] font-medium'
+                      }`}
+                    >
+                      {opt.labelAz}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="mt-3 lg:mt-4 flex flex-col gap-1.5 lg:gap-2">
               <button
                 type="button"
                 onClick={onResume}
@@ -709,7 +902,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               Final Mayakı oyandı, duman çəkildi və üç qurbağanın qığılcımı bütün meşəni isitdi.
             </p>
 
-            <div className="mt-3.5 md:mt-5 grid grid-cols-3 gap-2 py-2.5 md:py-3.5 border-y border-[#315246]">
+            <div className="mt-3.5 md:mt-5 grid grid-cols-2 gap-2.5 py-2.5 md:py-3.5 border-y border-[#315246]">
               <div>
                 <div className="text-[11px] text-[#9eb9aa]">Fənərlər</div>
                 <div className="font-num text-base md:text-lg font-bold text-[#ffe28a]">3/3 + Mayak</div>
@@ -718,6 +911,12 @@ export const GameHud: React.FC<GameHudProps> = ({
                 <div className="text-[11px] text-[#9eb9aa]">Böcəklər</div>
                 <div className="font-num text-base md:text-lg font-bold text-[#f7f2dc]">
                   {hud.bugsCollected}/{hud.totalBugs}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-[#9eb9aa]">Mənzərələr</div>
+                <div className="font-num text-base md:text-lg font-bold text-[#8be6d8]">
+                  {hud.vistasDiscovered}/{hud.totalVistas}
                 </div>
               </div>
               <div>

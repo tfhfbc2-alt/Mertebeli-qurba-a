@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { MaterialLibrary } from './materials';
 import { CH1_SHIFT, CH2_SHIFT, CH3_SHIFT, LANDMARKS, getTerrainHeight } from './terrain';
-import type { TongueCandidate, Vec3Like, ZoneId } from './types';
+import type { GolemSealStage, TongueCandidate, Vec3Like, ZoneId } from './types';
 
 export type EnemyType =
   | 'mushroom_imp'
@@ -30,7 +30,10 @@ interface EnemyEntity {
   blockingBeam: boolean;
   attackTimer: number;
   telegraphing: boolean;
+  warningCooldown: number;
   bodyMat: THREE.MeshStandardMaterial;
+  brassMat?: THREE.MeshStandardMaterial;
+  eyeHotMat?: THREE.MeshStandardMaterial;
 }
 
 const ROTTED_PILLAR_X = -53.4 + CH2_SHIFT.x;
@@ -195,7 +198,10 @@ export class EnemySystem {
       blockingBeam: false,
       attackTimer: 2.8,
       telegraphing: false,
+      warningCooldown: 0,
       bodyMat: built.bodyMat,
+      brassMat: built.brassMat,
+      eyeHotMat: built.eyeHotMat,
     };
     this.enemies.push(entity);
     return entity;
@@ -204,7 +210,14 @@ export class EnemySystem {
   private buildEnemyMesh(
     type: EnemyType,
     mats: MaterialLibrary,
-  ): { group: THREE.Group; radius: number; height: number; bodyMat: THREE.MeshStandardMaterial } {
+  ): {
+    group: THREE.Group;
+    radius: number;
+    height: number;
+    bodyMat: THREE.MeshStandardMaterial;
+    brassMat?: THREE.MeshStandardMaterial;
+    eyeHotMat?: THREE.MeshStandardMaterial;
+  } {
     const group = new THREE.Group();
     const eyeWhite = new THREE.MeshStandardMaterial({ color: 0xfff8ea, roughness: 0.15 });
     const pupilMat = new THREE.MeshStandardMaterial({ color: 0x181214, roughness: 0.1, metalness: 0.15 });
@@ -676,12 +689,14 @@ export class EnemySystem {
       roughness: 0.22,
     });
     const eyeHotMat = new THREE.MeshStandardMaterial({
+      name: 'golemEyeHotMat',
       color: 0xffe07a,
       emissive: 0xffa624,
       emissiveIntensity: 1.9,
       roughness: 0.14,
     });
     const brassMat = new THREE.MeshStandardMaterial({
+      name: 'golemBrassMat',
       color: 0xc99636,
       emissive: 0x3a2406,
       emissiveIntensity: 0.12,
@@ -691,6 +706,7 @@ export class EnemySystem {
     const keyholeMat = new THREE.MeshStandardMaterial({ color: 0x110d0d, roughness: 0.92 });
 
     const golemRig = new THREE.Group();
+    golemRig.name = 'golemRig';
     golemRig.scale.setScalar(0.84);
     group.add(golemRig);
 
@@ -749,11 +765,13 @@ export class EnemySystem {
     padlockGroup.rotation.x = -0.14;
 
     const lockBody = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.74, 0.32), brassMat);
+    lockBody.name = 'lockBody';
     lockBody.castShadow = true;
     padlockGroup.add(lockBody);
 
     // Shield-shaped beveled brass bottom point & decorative raised rim
     const lockBevel = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.26, 0.32, 4), brassMat);
+    lockBevel.name = 'lockBevel';
     lockBevel.rotation.y = Math.PI / 4;
     lockBevel.scale.set(1.16, 0.52, 1);
     lockBevel.position.y = -0.38;
@@ -836,7 +854,7 @@ export class EnemySystem {
       golemRig.add(foot);
     }
 
-    return { group, radius: 1.5, height: 2.9, bodyMat: coreMat };
+    return { group, radius: 1.5, height: 2.9, bodyMat: coreMat, brassMat, eyeHotMat };
   }
 
   getTongueCandidates(): TongueCandidate[] {
@@ -930,6 +948,16 @@ export class EnemySystem {
     return { hit: false, pos: e.position.clone() };
   }
 
+  getGolemPosition(): Vec3Like | null {
+    const golem = this.enemies.find((e) => e.type === 'ember_spirit');
+    if (!golem) return null;
+    return {
+      x: golem.mesh.position.x,
+      y: golem.mesh.position.y,
+      z: golem.mesh.position.z,
+    };
+  }
+
   update(
     dt: number,
     elapsed: number,
@@ -942,6 +970,9 @@ export class EnemySystem {
     onBossThrowBoulder: (origin: Vec3Like) => void,
     finalBeaconLit: boolean,
     allLanternsLit = false,
+    golemSealStage?: GolemSealStage,
+    golemUnlockProgress?: number,
+    onGolemWarning?: () => void,
   ): void {
     for (const e of this.enemies) {
       if (!e.alive) continue;
@@ -1031,34 +1062,197 @@ export class EnemySystem {
         e.position.y = getTerrainHeight(e.position.x, e.position.z);
         e.mesh.position.copy(e.position);
       } else if (e.type === 'ember_spirit') {
-        // Dual-stage Padlock Lava Golem guardian:
-        // Stage 1 (Sealed): hovers at Chapter 4 Red-Stone Seal Gate with locked forehead padlock
-        // Stage 2 (Unlocked): padlock shackle opens & Golem guards upper volcanic path / cold pool summit
-        const targetX = allLanternsLit ? Math.sin(elapsed * 0.55) * 3.8 : Math.sin(elapsed * 0.8) * 0.45;
-        const targetY = allLanternsLit
-          ? LANDMARKS.chapter4.coldWaterPool.y + 3.8
-          : LANDMARKS.chapter4.redBridgeStart.y + 2.35;
-        const targetZ = allLanternsLit ? -9.5 : LANDMARKS.chapter4.redBridgeStart.z + 2.65;
+        // 4-stage Padlock Lava Golem guardian:
+        // 'sealed'    — hovers sternly at the Chapter 4 Seal Gate with locked padlock
+        // 'warning'   — waves fists & pulses amber-red when player approaches without all 3 lanterns
+        // 'unlocking' — padlock glows gold, shackle pops open, Golem bows & steps aside to right flank
+        // 'open'      — padlock remains open with warm golden shimmer while Golem guards upper volcano summit
+        e.warningCooldown = Math.max(0, e.warningCooldown - dt);
 
-        e.position.x = THREE.MathUtils.lerp(e.position.x, targetX, Math.min(1, dt * 1.4));
-        e.position.y = THREE.MathUtils.lerp(e.position.y, targetY, Math.min(1, dt * 1.4));
-        e.position.z = THREE.MathUtils.lerp(e.position.z, targetZ, Math.min(1, dt * 1.4));
-
-        e.mesh.position.set(e.position.x, e.position.y + Math.sin(elapsed * 2.2) * 0.24, e.position.z);
-        e.mesh.lookAt(playerPos.x, e.position.y, playerPos.z);
-
-        // Animate floating fists & golden forehead padlock shackle
+        const stage: GolemSealStage = golemSealStage ?? (allLanternsLit ? 'open' : 'sealed');
+        const gateStart = LANDMARKS.chapter4.redBridgeStart;
+        const golemRig = e.mesh.getObjectByName('golemRig');
         const fistL = e.mesh.getObjectByName('fistL');
         const fistR = e.mesh.getObjectByName('fistR');
-        if (fistL && fistR) {
-          fistL.position.y = -0.78 + Math.sin(elapsed * 3.1) * 0.16;
-          fistR.position.y = -0.78 + Math.cos(elapsed * 3.1) * 0.16;
-        }
         const shackle = e.mesh.getObjectByName('shackle');
+        const brassMat = e.brassMat;
+        const eyeHotMat = e.eyeHotMat;
+
+        let targetX = gateStart.x + Math.sin(elapsed * 0.8) * 0.45;
+        let targetY = gateStart.y + 2.35;
+        let targetZ = gateStart.z + 2.65;
+        let moveRate = 2.0;
+        let hoverBob = Math.sin(elapsed * 2.2) * 0.24;
+
+        let desiredShackleY = 0.36;
+        let desiredShackleRotY = 0;
+        let desiredRigRotX = 0;
+        let desiredRigRotY = 0;
+        let desiredRigRotZ = 0;
+
+        let fistLX = -1.18;
+        let fistLY = -0.78 + Math.sin(elapsed * 3.1) * 0.16;
+        let fistLZ = 0.22;
+        let fistRX = 1.18;
+        let fistRY = -0.78 + Math.cos(elapsed * 3.1) * 0.16;
+        let fistRZ = 0.22;
+
+        if (stage === 'sealed') {
+          targetX = gateStart.x + Math.sin(elapsed * 0.8) * 0.45;
+          targetY = gateStart.y + 2.35;
+          targetZ = gateStart.z + 2.65;
+          desiredShackleY = 0.36;
+          desiredShackleRotY = 0;
+          if (brassMat) {
+            brassMat.emissive.setHex(0x3a2406);
+            brassMat.emissiveIntensity = 0.12;
+          }
+          if (eyeHotMat) {
+            eyeHotMat.emissive.setHex(0xffa624);
+            eyeHotMat.emissiveIntensity = 1.9;
+          }
+        } else if (stage === 'warning') {
+          targetX = gateStart.x + Math.sin(elapsed * 1.4) * 0.25;
+          targetY = gateStart.y + 2.75;
+          targetZ = gateStart.z + 3.25;
+          moveRate = 3.4;
+          hoverBob = Math.sin(elapsed * 4.2) * 0.18;
+
+          const waveL = Math.sin(elapsed * 6.5);
+          const waveR = Math.sin(elapsed * 6.5 + Math.PI * 0.85);
+          fistLX = -1.32;
+          fistLY = -0.06 + waveL * 0.32;
+          fistLZ = 0.62 + Math.max(0, waveL) * 0.18;
+          fistRX = 1.32;
+          fistRY = -0.06 + waveR * 0.32;
+          fistRZ = 0.62 + Math.max(0, waveR) * 0.18;
+
+          desiredRigRotX = 0.06;
+          desiredRigRotY = Math.sin(elapsed * 7.2) * 0.22;
+          desiredRigRotZ = Math.sin(elapsed * 3.6) * 0.06;
+          desiredShackleY = 0.36;
+          desiredShackleRotY = 0;
+
+          const warnPulse = 0.5 + 0.5 * Math.sin(elapsed * 7.5);
+          if (brassMat) {
+            brassMat.emissive.setHex(0xe8551a);
+            brassMat.emissiveIntensity = 1.2 + warnPulse * 0.45;
+          }
+          if (eyeHotMat) {
+            eyeHotMat.emissive.setHex(0xff5a1f);
+            eyeHotMat.emissiveIntensity = 1.85 + warnPulse * 0.75;
+          }
+          if (e.warningCooldown <= 0) {
+            e.warningCooldown = 6.5;
+            onGolemWarning?.();
+          }
+        } else if (stage === 'unlocking') {
+          const u = THREE.MathUtils.clamp(golemUnlockProgress ?? 0, 0, 1);
+          moveRate = 6.5;
+          hoverBob = Math.sin(elapsed * 2.8) * 0.14;
+
+          if (u <= 0.48) {
+            const p1 = THREE.MathUtils.clamp(u / 0.48, 0, 1);
+            const p1Ease = p1 * p1 * (3 - 2 * p1);
+            const shackleT = THREE.MathUtils.clamp((p1 - 0.14) / 0.86, 0, 1);
+            const shackleEase = shackleT * shackleT * (3 - 2 * shackleT);
+
+            targetX = gateStart.x;
+            targetY = gateStart.y + 2.35 + p1Ease * 0.35;
+            targetZ = gateStart.z + 2.65;
+
+            desiredShackleY = THREE.MathUtils.lerp(0.36, 0.64, shackleEase);
+            desiredShackleRotY = THREE.MathUtils.lerp(0, 0.72, shackleEase);
+            desiredRigRotX = -0.06 * p1Ease;
+
+            fistLX = -1.18 - p1Ease * 0.58;
+            fistLY = -0.78 + p1Ease * 0.52;
+            fistLZ = 0.22 + p1Ease * 0.28;
+            fistRX = 1.18 + p1Ease * 0.58;
+            fistRY = -0.78 + p1Ease * 0.52;
+            fistRZ = 0.22 + p1Ease * 0.28;
+
+            if (brassMat) {
+              brassMat.emissive.setHex(0xffd24c);
+              brassMat.emissiveIntensity = THREE.MathUtils.lerp(0.25, 2.8, p1Ease);
+            }
+            if (eyeHotMat) {
+              eyeHotMat.emissive.setHex(0xffd24c);
+              eyeHotMat.emissiveIntensity = THREE.MathUtils.lerp(1.9, 2.5, p1Ease);
+            }
+          } else {
+            const p2 = THREE.MathUtils.clamp((u - 0.48) / 0.52, 0, 1);
+            const p2Ease = p2 * p2 * (3 - 2 * p2);
+            const bowCurve = Math.sin(p2 * Math.PI);
+
+            targetX = THREE.MathUtils.lerp(gateStart.x, 5.6, p2Ease);
+            targetY = THREE.MathUtils.lerp(gateStart.y + 2.7, gateStart.y + 2.6, p2Ease);
+            targetZ = THREE.MathUtils.lerp(gateStart.z + 2.65, gateStart.z + 2.5, p2Ease);
+
+            desiredRigRotX = 0.28 * bowCurve;
+            desiredShackleY = THREE.MathUtils.lerp(0.64, 0.58, p2Ease);
+            desiredShackleRotY = THREE.MathUtils.lerp(0.72, 0.55, p2Ease);
+
+            fistLX = THREE.MathUtils.lerp(-1.76, -1.46, p2Ease);
+            fistLY = -0.26 - bowCurve * 0.24;
+            fistLZ = THREE.MathUtils.lerp(0.5, 0.34, p2Ease);
+            fistRX = THREE.MathUtils.lerp(1.76, 1.46, p2Ease);
+            fistRY = -0.26 - bowCurve * 0.24;
+            fistRZ = THREE.MathUtils.lerp(0.5, 0.34, p2Ease);
+
+            if (brassMat) {
+              brassMat.emissive.setHex(0xffd24c);
+              brassMat.emissiveIntensity = THREE.MathUtils.lerp(2.8, 1.15, p2Ease);
+            }
+            if (eyeHotMat) {
+              eyeHotMat.emissive.setHex(0xffcc52);
+              eyeHotMat.emissiveIntensity = THREE.MathUtils.lerp(2.5, 2.0, p2Ease);
+            }
+          }
+        } else {
+          // stage === 'open'
+          targetX = Math.sin(elapsed * 0.55) * 3.8;
+          targetY = LANDMARKS.chapter4.coldWaterPool.y + 3.8;
+          targetZ = -9.5;
+          moveRate = 1.4;
+          desiredShackleY = 0.58;
+          desiredShackleRotY = 0.55;
+          if (brassMat) {
+            brassMat.emissive.setHex(0xe8b43c);
+            brassMat.emissiveIntensity = finalBeaconLit ? 0.45 : 0.62 + Math.sin(elapsed * 2.8) * 0.18;
+          }
+          if (eyeHotMat) {
+            eyeHotMat.emissive.setHex(0xffa624);
+            eyeHotMat.emissiveIntensity = finalBeaconLit ? 0.7 : 1.9;
+          }
+        }
+
+        const posAlpha = Math.min(1, dt * moveRate);
+        e.position.x = THREE.MathUtils.lerp(e.position.x, targetX, posAlpha);
+        e.position.y = THREE.MathUtils.lerp(e.position.y, targetY, posAlpha);
+        e.position.z = THREE.MathUtils.lerp(e.position.z, targetZ, posAlpha);
+
+        e.mesh.position.set(e.position.x, e.position.y + hoverBob, e.position.z);
+        e.mesh.lookAt(playerPos.x, e.position.y, playerPos.z);
+
+        const animAlpha = Math.min(1, dt * 8);
+        if (golemRig) {
+          golemRig.rotation.x = THREE.MathUtils.lerp(golemRig.rotation.x, desiredRigRotX, animAlpha);
+          golemRig.rotation.y = THREE.MathUtils.lerp(golemRig.rotation.y, desiredRigRotY, animAlpha);
+          golemRig.rotation.z = THREE.MathUtils.lerp(golemRig.rotation.z, desiredRigRotZ, animAlpha);
+        }
+        if (fistL && fistR) {
+          fistL.position.x = THREE.MathUtils.lerp(fistL.position.x, fistLX, animAlpha);
+          fistL.position.y = THREE.MathUtils.lerp(fistL.position.y, fistLY, animAlpha);
+          fistL.position.z = THREE.MathUtils.lerp(fistL.position.z, fistLZ, animAlpha);
+          fistR.position.x = THREE.MathUtils.lerp(fistR.position.x, fistRX, animAlpha);
+          fistR.position.y = THREE.MathUtils.lerp(fistR.position.y, fistRY, animAlpha);
+          fistR.position.z = THREE.MathUtils.lerp(fistR.position.z, fistRZ, animAlpha);
+        }
         if (shackle) {
-          const desiredShackleY = allLanternsLit ? 0.58 : 0.36;
-          shackle.position.y = THREE.MathUtils.lerp(shackle.position.y, desiredShackleY, Math.min(1, dt * 4));
-          shackle.rotation.y = THREE.MathUtils.lerp(shackle.rotation.y, allLanternsLit ? 0.55 : 0, Math.min(1, dt * 4));
+          const shackleAlpha = Math.min(1, dt * (stage === 'unlocking' ? 10 : 4));
+          shackle.position.y = THREE.MathUtils.lerp(shackle.position.y, desiredShackleY, shackleAlpha);
+          shackle.rotation.y = THREE.MathUtils.lerp(shackle.rotation.y, desiredShackleRotY, shackleAlpha);
         }
 
         if (finalBeaconLit) {
@@ -1066,7 +1260,7 @@ export class EnemySystem {
           continue;
         }
 
-        if (allLanternsLit && Math.hypot(playerPos.x, playerPos.z + 2) < 22 && playerPos.y > 34) {
+        if (stage === 'open' && Math.hypot(playerPos.x, playerPos.z + 2) < 22 && playerPos.y > 34) {
           e.attackTimer -= dt;
           e.telegraphing = e.attackTimer < 0.85 && e.attackTimer > 0;
           e.bodyMat.emissiveIntensity = e.telegraphing ? 2.4 : 1.55;
@@ -1075,6 +1269,10 @@ export class EnemySystem {
             e.telegraphing = false;
             onBossThrowBoulder({ x: e.position.x, y: e.position.y - 0.5, z: e.position.z + 2 });
           }
+        } else if (stage === 'warning') {
+          e.bodyMat.emissiveIntensity = 1.65 + (0.5 + 0.5 * Math.sin(elapsed * 7.5)) * 0.45;
+        } else if (stage === 'unlocking') {
+          e.bodyMat.emissiveIntensity = 1.85;
         } else {
           e.bodyMat.emissiveIntensity = 1.45 + Math.sin(elapsed * 2.6) * 0.25;
         }
@@ -1104,6 +1302,9 @@ export class EnemySystem {
       e.alive = true;
       e.koTimer = 0;
       e.stunTimer = 0;
+      e.warningCooldown = 0;
+      e.attackTimer = 2.8;
+      e.telegraphing = false;
       e.rolling = false;
       e.position.copy(e.homePos);
       e.velocity.set(0, 0, 0);
@@ -1112,6 +1313,27 @@ export class EnemySystem {
       e.mesh.rotation.set(0, 0, 0);
       e.mesh.scale.setScalar(1);
       e.blockingBeam = e.type === 'crystal_crab';
+      if (e.type === 'ember_spirit') {
+        const golemRig = e.mesh.getObjectByName('golemRig');
+        if (golemRig) golemRig.rotation.set(0, 0, 0);
+        const shackle = e.mesh.getObjectByName('shackle');
+        if (shackle) {
+          shackle.position.y = 0.36;
+          shackle.rotation.y = 0;
+        }
+        const fistL = e.mesh.getObjectByName('fistL');
+        const fistR = e.mesh.getObjectByName('fistR');
+        if (fistL) fistL.position.set(-1.18, -0.78, 0.22);
+        if (fistR) fistR.position.set(1.18, -0.78, 0.22);
+        if (e.brassMat) {
+          e.brassMat.emissive.setHex(0x3a2406);
+          e.brassMat.emissiveIntensity = 0.12;
+        }
+        if (e.eyeHotMat) {
+          e.eyeHotMat.emissive.setHex(0xffa624);
+          e.eyeHotMat.emissiveIntensity = 1.9;
+        }
+      }
     }
   }
 }
