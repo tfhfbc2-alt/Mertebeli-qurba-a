@@ -48,6 +48,7 @@ export class GameAudio {
   private musicTimer: number | null = null;
   private currentZone: ZoneId = 'hub';
   private stepIndex = 0;
+  private birdChirpCountdown = 7;
   private _muted = false;
   private _paused = false;
   private started = false;
@@ -215,6 +216,8 @@ export class GameAudio {
       osc.start(t);
       osc.stop(t + 0.68);
     }
+
+    this.maybeScheduleForestBirdChirp(bus, t);
   }
 
   private scheduleChapter1Step(bus: GainNode, t: number, step: number): void {
@@ -259,6 +262,46 @@ export class GameAudio {
       osc.connect(gain).connect(bus);
       osc.start(t);
       osc.stop(t + 0.27);
+    }
+
+    this.maybeScheduleForestBirdChirp(bus, t);
+  }
+
+  private maybeScheduleForestBirdChirp(bus: GainNode, t: number): void {
+    this.birdChirpCountdown -= 1;
+    if (this.birdChirpCountdown > 0) return;
+    // Gently chirp every 7–10 steps (~3–4.2 seconds)
+    this.birdChirpCountdown = 7 + Math.floor(Math.random() * 4);
+    this.scheduleForestBirdChirp(bus, t + 0.04 + Math.random() * 0.14);
+  }
+
+  private scheduleForestBirdChirp(bus: GainNode, t: number): void {
+    if (!this.ctx) return;
+    const baseFreq = 2250 + Math.random() * 820;
+    const syllables = Math.random() < 0.55 ? 2 : 1;
+
+    for (let i = 0; i < syllables; i++) {
+      const start = t + i * 0.095;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+
+      const pitchScale = i === 0 ? 1 : 1.08 + Math.random() * 0.08;
+      const f0 = baseFreq * pitchScale;
+      const fPeak = f0 * (1.18 + Math.random() * 0.12);
+      const fEnd = f0 * (i === 0 ? 1.05 : 0.96);
+
+      osc.frequency.setValueAtTime(f0, start);
+      osc.frequency.exponentialRampToValueAtTime(fPeak, start + 0.042);
+      osc.frequency.exponentialRampToValueAtTime(fEnd, start + 0.088);
+
+      gain.gain.setValueAtTime(0.0005, start);
+      gain.gain.linearRampToValueAtTime(0.032, start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0005, start + 0.092);
+
+      osc.connect(gain).connect(bus);
+      osc.start(start);
+      osc.stop(start + 0.098);
     }
   }
 
@@ -759,6 +802,45 @@ export class GameAudio {
     });
   }
 
+  playAchievementUnlock(): void {
+    if (!this.ctx || !this.masterGain || this._muted) return;
+    const t = this.ctx.currentTime;
+    // Bright celebratory 4-note golden bell arpeggio (G5 -> B5 -> D6 -> G6)
+    const notes = [783.99, 987.77, 1174.66, 1567.98];
+    notes.forEach((freq, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const isLast = idx === notes.length - 1;
+      const start = t + idx * 0.075;
+      const decay = isLast ? 0.75 : 0.46;
+
+      const bell = this.ctx.createOscillator();
+      const overtone = this.ctx.createOscillator();
+      const overtoneGain = this.ctx.createGain();
+      const gain = this.ctx.createGain();
+
+      bell.type = 'sine';
+      bell.frequency.setValueAtTime(freq, start);
+      overtone.type = 'triangle';
+      overtone.frequency.setValueAtTime(freq * 2, start);
+
+      overtoneGain.gain.setValueAtTime(0.065, start);
+      overtoneGain.gain.exponentialRampToValueAtTime(0.0008, start + 0.22);
+
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.linearRampToValueAtTime(isLast ? 0.2 : 0.165, start + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + decay);
+
+      bell.connect(gain);
+      overtone.connect(overtoneGain).connect(gain);
+      gain.connect(this.masterGain);
+
+      bell.start(start);
+      overtone.start(start);
+      bell.stop(start + decay + 0.04);
+      overtone.stop(start + 0.25);
+    });
+  }
+
   dispose(): void {
     if (this.musicTimer !== null) {
       window.clearInterval(this.musicTimer);
@@ -783,6 +865,7 @@ export class GameAudio {
     this.windGain = null;
     this.musicMasterGain = null;
     this.masterGain = null;
+    this.birdChirpCountdown = 7;
     this.started = false;
     if (this.ctx) {
       void this.ctx.close();

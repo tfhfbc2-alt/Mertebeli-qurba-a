@@ -19,6 +19,9 @@ const INITIAL_HUD: HudSnapshot = {
   nearbyVistaLabelAz: null,
   nearbyVistaDiscovered: false,
   graphicsQuality: 'high',
+  cameraSensitivity: 'normal',
+  unlockedAchievements: [],
+  achievementToastAz: null,
   cinematicActive: false,
   cinematicCaptionAz: null,
   golemSealStage: 'sealed',
@@ -69,6 +72,7 @@ export default function App() {
         onFreeExplore={() => engineRef.current?.enterFreeExplore()}
         onToggleMute={() => engineRef.current?.toggleMute()}
         onSelectGraphicsQuality={(quality) => engineRef.current?.setGraphicsQuality(quality)}
+        onSelectCameraSensitivity={(sens) => engineRef.current?.setCameraSensitivity(sens)}
         onTriggerVista={() => engineRef.current?.triggerNearbyVista()}
         onMobileStick={(x, z) => engineRef.current?.setMobileStick(x, z)}
         onMobileJump={(held) => engineRef.current?.setMobileJump(held)}

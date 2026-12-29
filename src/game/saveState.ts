@@ -1,6 +1,15 @@
-import { MAX_HEARTS, ZONE_NAMES_AZ, countLitLanterns, parseGraphicsQuality } from './rules';
+import {
+  ACHIEVEMENTS,
+  MAX_HEARTS,
+  ZONE_NAMES_AZ,
+  countLitLanterns,
+  parseCameraSensitivity,
+  parseGraphicsQuality,
+} from './rules';
 import { VISTA_LOOKOUTS } from './terrain';
 import type {
+  AchievementId,
+  CameraSensitivity,
   GraphicsQuality,
   SavedPuzzleFlags,
   SavedRunState,
@@ -10,8 +19,10 @@ import type {
 
 export const SAVE_STORAGE_KEY = 'frogs_autosave_v1';
 export const GRAPHICS_QUALITY_STORAGE_KEY = 'frogs_graphics_quality_v1';
+export const CAMERA_SENSITIVITY_STORAGE_KEY = 'frogs_cam_sensitivity_v1';
 
 const VALID_VISTA_IDS = new Set<string>(VISTA_LOOKOUTS.map((v) => v.id));
+const VALID_ACHIEVEMENT_IDS = new Set<string>(ACHIEVEMENTS.map((a) => a.id));
 
 const CHECKPOINT_TO_ZONE: Record<string, ZoneId> = {
   cp_hub: 'hub',
@@ -34,6 +45,7 @@ export function hasMeaningfulProgress(save: SavedRunState): boolean {
     save.finalBeaconLit ||
     save.collectedBugIds.length > 0 ||
     (save.discoveredVistaIds?.length ?? 0) > 0 ||
+    (save.unlockedAchievements?.length ?? 0) > 0 ||
     save.puzzles.ch1BridgeDropped ||
     save.puzzles.ch2BridgeDropped ||
     save.puzzles.ch3DoorOpen ||
@@ -75,6 +87,14 @@ export function parseSavedRun(raw: string | null | undefined): SavedRunState | n
       }
     }
 
+    const rawAch = Array.isArray(data.unlockedAchievements) ? data.unlockedAchievements : [];
+    const achSet = new Set<AchievementId>();
+    for (const item of rawAch) {
+      if (typeof item === 'string' && VALID_ACHIEVEMENT_IDS.has(item)) {
+        achSet.add(item as AchievementId);
+      }
+    }
+
     const rawPuzzles = (data.puzzles && typeof data.puzzles === 'object'
       ? data.puzzles
       : {}) as Record<string, unknown>;
@@ -104,6 +124,7 @@ export function parseSavedRun(raw: string | null | undefined): SavedRunState | n
       finalBeaconLit: Boolean(data.finalBeaconLit),
       collectedBugIds: Array.from(bugSet),
       discoveredVistaIds: Array.from(vistaSet),
+      unlockedAchievements: Array.from(achSet),
       puzzles,
       hearts,
       elapsedPlaySec: rawElapsed,
@@ -173,6 +194,24 @@ export function loadGraphicsQuality(fallback: GraphicsQuality = 'high'): Graphic
 export function writeGraphicsQuality(quality: GraphicsQuality): void {
   try {
     window.localStorage.setItem(GRAPHICS_QUALITY_STORAGE_KEY, quality);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadCameraSensitivity(fallback: CameraSensitivity = 'normal'): CameraSensitivity {
+  try {
+    const raw = window.localStorage.getItem(CAMERA_SENSITIVITY_STORAGE_KEY);
+    if (!raw) return fallback;
+    return parseCameraSensitivity(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+export function writeCameraSensitivity(sens: CameraSensitivity): void {
+  try {
+    window.localStorage.setItem(CAMERA_SENSITIVITY_STORAGE_KEY, sens);
   } catch {
     // ignore storage errors
   }

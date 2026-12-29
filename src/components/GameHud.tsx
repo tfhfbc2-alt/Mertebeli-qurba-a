@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { GraphicsQuality, HudSnapshot } from '../game/types';
+import { ACHIEVEMENTS } from '../game/rules';
+import type { CameraSensitivity, GraphicsQuality, HudSnapshot } from '../game/types';
 import { CompassStrip } from './CompassStrip';
-import { BugIcon, FrogTowerEmblem, HeartIcon, LanternIcon, VistaIcon } from './HudIcons';
+import { BugIcon, FrogTowerEmblem, HeartIcon, LanternIcon, MedalIcon, VistaIcon } from './HudIcons';
 
 export interface GameHudProps {
   hud: HudSnapshot;
@@ -14,6 +15,7 @@ export interface GameHudProps {
   onFreeExplore: () => void;
   onToggleMute: () => void;
   onSelectGraphicsQuality: (quality: GraphicsQuality) => void;
+  onSelectCameraSensitivity: (sens: CameraSensitivity) => void;
   onTriggerVista: () => void;
   onMobileStick: (x: number, z: number) => void;
   onMobileJump: (held: boolean) => void;
@@ -25,6 +27,12 @@ const GRAPHICS_QUALITY_OPTIONS: ReadonlyArray<{ value: GraphicsQuality; labelAz:
   { value: 'low', labelAz: 'Aşağı' },
   { value: 'medium', labelAz: 'Orta' },
   { value: 'high', labelAz: 'Yüksək' },
+];
+
+const CAMERA_SENSITIVITY_OPTIONS: ReadonlyArray<{ value: CameraSensitivity; labelAz: string }> = [
+  { value: 'slow', labelAz: 'Yavaş' },
+  { value: 'normal', labelAz: 'Normal' },
+  { value: 'fast', labelAz: 'Sürətli' },
 ];
 
 function formatDuration(sec: number): string {
@@ -78,6 +86,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onFreeExplore,
   onToggleMute,
   onSelectGraphicsQuality,
+  onSelectCameraSensitivity,
   onTriggerVista,
   onMobileStick,
   onMobileJump,
@@ -85,6 +94,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onMobileTongue,
 }) => {
   const litCount = hud.lanternsLit.filter(Boolean).length;
+  const unlockedAchievementSet = new Set(hud.unlockedAchievements);
   const isFileProtocol = typeof window !== 'undefined' && window.location.protocol === 'file:';
 
   const [portraitWarning, setPortraitWarning] = useState<boolean>(isPortraitPhone);
@@ -623,6 +633,31 @@ export const GameHud: React.FC<GameHudProps> = ({
               {hud.targetLabelAz}
             </div>
           )}
+
+          {hud.achievementToastAz && (
+            <div
+              data-testid="achievement-toast"
+              role="status"
+              className="inline-flex items-center gap-1.5 px-3 py-1 lg:px-4 lg:py-1.5 rounded-full bg-[#1a2216]/95 border border-[#f2c45a] text-[11px] lg:text-xs font-bold text-[#fff1bd] shadow-[0_6px_22px_rgba(8,18,14,0.8),0_0_14px_rgba(242,196,90,0.32)] text-center leading-tight max-w-full"
+            >
+              <MedalIcon unlocked={true} className="w-4 h-4 lg:w-5 lg:h-5 shrink-0" />
+              <span className="truncate">Nailiyyət açıldı · {hud.achievementToastAz}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Achievement toast during mini-cinematic (positioned cleanly beneath top letterbox bar) */}
+      {hud.phase === 'playing' && hud.cinematicActive && !portraitWarning && hud.achievementToastAz && (
+        <div className="fixed top-11 md:top-14 left-1/2 -translate-x-1/2 px-3 w-full max-w-[min(92vw,420px)] flex justify-center pointer-events-none">
+          <div
+            data-testid="achievement-toast"
+            role="status"
+            className="inline-flex items-center gap-1.5 px-3 py-1 lg:px-4 lg:py-1.5 rounded-full bg-[#1a2216]/95 border border-[#f2c45a] text-[11px] lg:text-xs font-bold text-[#fff1bd] shadow-[0_6px_22px_rgba(8,18,14,0.8),0_0_14px_rgba(242,196,90,0.32)] text-center leading-tight max-w-full"
+          >
+            <MedalIcon unlocked={true} className="w-4 h-4 lg:w-5 lg:h-5 shrink-0" />
+            <span className="truncate">Nailiyyət açıldı · {hud.achievementToastAz}</span>
+          </div>
         </div>
       )}
 
@@ -784,6 +819,67 @@ export const GameHud: React.FC<GameHudProps> = ({
               </div>
             </div>
 
+            <div className="mt-2.5 text-left">
+              <div className="text-[11px] font-semibold text-[#9eb8aa] mb-1.5 text-center">
+                Kamera Həssaslığı
+              </div>
+              <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="Kamera Həssaslığı">
+                {CAMERA_SENSITIVITY_OPTIONS.map((opt) => {
+                  const active = hud.cameraSensitivity === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      data-testid={`cam-sens-${opt.value}`}
+                      aria-pressed={active}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        onSelectCameraSensitivity(opt.value);
+                      }}
+                      className={`py-1.5 px-2 rounded-lg text-xs border transition-all cursor-pointer ${
+                        active
+                          ? 'bg-[#e69a2e] border-[#ffd88a] text-[#111c18] font-bold shadow-sm'
+                          : 'bg-[#1a302a] hover:bg-[#234038] border-[#35564a] text-[#cde0d5] font-medium'
+                      }`}
+                    >
+                      {opt.labelAz}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="mt-2.5 text-left" data-testid="pause-achievements">
+              <div className="text-[11px] font-semibold text-[#9eb8aa] mb-1.5 text-center">
+                Nailiyyətlər (
+                <span className="font-num text-[#ffe28a]">
+                  {hud.unlockedAchievements.length}/{ACHIEVEMENTS.length}
+                </span>
+                )
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {ACHIEVEMENTS.map((ach) => {
+                  const unlocked = unlockedAchievementSet.has(ach.id);
+                  return (
+                    <div
+                      key={ach.id}
+                      data-testid={`achievement-badge-${ach.id}`}
+                      data-unlocked={unlocked ? 'true' : 'false'}
+                      title={ach.descAz}
+                      className={`flex items-center gap-1.5 px-2 py-1.5 rounded-lg border text-[11px] leading-tight transition-colors ${
+                        unlocked
+                          ? 'bg-[#2a2716]/90 border-[#e0b24d] text-[#ffeaa3] font-semibold shadow-[0_0_10px_rgba(224,178,77,0.18)]'
+                          : 'bg-[#162823]/80 border-[#2b453c] text-[#83a194] font-medium'
+                      }`}
+                    >
+                      <MedalIcon unlocked={unlocked} className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{ach.titleAz}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="mt-3 lg:mt-4 flex flex-col gap-1.5 lg:gap-2">
               <button
                 type="button"
@@ -927,7 +1023,38 @@ export const GameHud: React.FC<GameHudProps> = ({
               </div>
             </div>
 
-            <div className="mt-4 md:mt-6 flex flex-col gap-2">
+            <div className="mt-3 text-left" data-testid="victory-achievements">
+              <div className="text-[11px] font-semibold text-[#9eb9aa] mb-1.5 text-center">
+                Nailiyyətlər (
+                <span className="font-num text-[#ffe28a]">
+                  {hud.unlockedAchievements.length}/{ACHIEVEMENTS.length}
+                </span>
+                )
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {ACHIEVEMENTS.map((ach) => {
+                  const unlocked = unlockedAchievementSet.has(ach.id);
+                  return (
+                    <div
+                      key={ach.id}
+                      data-testid={`victory-achievement-badge-${ach.id}`}
+                      data-unlocked={unlocked ? 'true' : 'false'}
+                      title={ach.descAz}
+                      className={`flex items-center gap-1.5 px-2 py-1.5 rounded-lg border text-[11px] leading-tight transition-colors ${
+                        unlocked
+                          ? 'bg-[#2a2716]/90 border-[#e0b24d] text-[#ffeaa3] font-semibold shadow-[0_0_10px_rgba(224,178,77,0.18)]'
+                          : 'bg-[#162823]/80 border-[#2b453c] text-[#83a194] font-medium'
+                      }`}
+                    >
+                      <MedalIcon unlocked={unlocked} className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{ach.titleAz}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="mt-3.5 md:mt-5 flex flex-col gap-2">
               <button
                 type="button"
                 onClick={onFreeExplore}

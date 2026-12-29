@@ -58,37 +58,83 @@ function makeCanvasTexture(
   return tex;
 }
 
+function drawWrappedArc(
+  ctx: CanvasRenderingContext2D,
+  size: number,
+  x: number,
+  y: number,
+  r: number,
+): void {
+  for (let ox = -size; ox <= size; ox += size) {
+    if (x + ox + r < 0 || x + ox - r > size) continue;
+    for (let oy = -size; oy <= size; oy += size) {
+      if (y + oy + r < 0 || y + oy - r > size) continue;
+      ctx.beginPath();
+      ctx.arc(x + ox, y + oy, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+function drawWrappedEllipse(
+  ctx: CanvasRenderingContext2D,
+  size: number,
+  x: number,
+  y: number,
+  rx: number,
+  ry: number,
+): void {
+  for (let ox = -size; ox <= size; ox += size) {
+    if (x + ox + rx < 0 || x + ox - rx > size) continue;
+    for (let oy = -size; oy <= size; oy += size) {
+      if (y + oy + ry < 0 || y + oy - ry > size) continue;
+      ctx.beginPath();
+      ctx.ellipse(x + ox, y + oy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
 function createMossTexture(anisotropy: number): THREE.CanvasTexture {
   const tex = makeCanvasTexture(
     256,
     (ctx, size) => {
-      ctx.fillStyle = '#486b42';
+      // Deeper, lusher mossy forest emerald base
+      ctx.fillStyle = '#3d6836';
       ctx.fillRect(0, 0, size, size);
       let seed = 1337;
       const rand = () => {
         seed = (seed * 16807) % 2147483647;
         return (seed - 1) / 2147483646;
       };
-      for (let i = 0; i < 280; i++) {
+      // Layered cool forest shadow beds, lush emerald clumps & warm sunlit golden-moss patches
+      for (let i = 0; i < 320; i++) {
         const x = rand() * size;
         const y = rand() * size;
-        const r = 5 + rand() * 18;
+        const r = 5 + rand() * 19;
         const t = rand();
         ctx.fillStyle =
-          t < 0.35
-            ? 'rgba(86, 128, 66, 0.36)'
-            : t < 0.7
-              ? 'rgba(54, 88, 52, 0.36)'
-              : 'rgba(122, 154, 78, 0.24)';
-        ctx.beginPath();
-        ctx.arc(x, y, r, 0, Math.PI * 2);
-        ctx.fill();
+          t < 0.28
+            ? 'rgba(26, 54, 34, 0.42)'
+            : t < 0.62
+              ? 'rgba(62, 114, 52, 0.38)'
+              : t < 0.86
+                ? 'rgba(150, 174, 68, 0.30)'
+                : 'rgba(186, 198, 82, 0.22)';
+        drawWrappedArc(ctx, size, x, y, r);
       }
-      for (let i = 0; i < 420; i++) {
+      // Crisp painterly blade tufts: sunlit chartreuse tips & cool forest shadow flecks
+      for (let i = 0; i < 520; i++) {
         const x = rand() * size;
         const y = rand() * size;
-        ctx.fillStyle = rand() > 0.5 ? 'rgba(142, 180, 96, 0.28)' : 'rgba(30, 52, 32, 0.3)';
-        ctx.fillRect(x, y, 2, 5);
+        const t = rand();
+        ctx.fillStyle =
+          t > 0.56
+            ? 'rgba(176, 204, 92, 0.34)'
+            : t > 0.24
+              ? 'rgba(22, 44, 30, 0.34)'
+              : 'rgba(128, 168, 72, 0.30)';
+        ctx.fillRect(x, y, 2, 4 + rand() * 3);
       }
     },
     6,
@@ -103,6 +149,7 @@ function createStoneTexture(
   highlight: string,
   mortar: string,
   anisotropy: number,
+  creviceTint?: string,
 ): THREE.CanvasTexture {
   const tex = makeCanvasTexture(
     256,
@@ -114,24 +161,66 @@ function createStoneTexture(
         seed = (seed * 16807) % 2147483647;
         return (seed - 1) / 2147483646;
       };
-      ctx.strokeStyle = mortar;
-      ctx.lineWidth = 3;
+      // Soft broad mineral weathering patches across ashlar courses
+      for (let i = 0; i < 95; i++) {
+        const x = rand() * size;
+        const y = rand() * size;
+        const r = 8 + rand() * 20;
+        ctx.fillStyle = rand() > 0.48 ? highlight : mortar;
+        ctx.globalAlpha = 0.45;
+        drawWrappedArc(ctx, size, x, y, r);
+      }
+      ctx.globalAlpha = 1;
+
+      // Chiseled monolith mortar lines with subtle sunlit upper bevel & optional crevice moss/ember tint
       for (let y = 0; y < size; y += 64) {
+        if (creviceTint) {
+          ctx.strokeStyle = creviceTint;
+          ctx.lineWidth = 7;
+          ctx.beginPath();
+          ctx.moveTo(0, y + 1);
+          ctx.lineTo(size, y + 1);
+          ctx.stroke();
+        }
+        ctx.strokeStyle = highlight;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(0, y + 3);
+        ctx.lineTo(size, y + 3);
+        ctx.stroke();
+
+        ctx.strokeStyle = mortar;
+        ctx.lineWidth = 3.2;
         ctx.beginPath();
         ctx.moveTo(0, y);
         ctx.lineTo(size, y);
         ctx.stroke();
+
         const offset = ((y / 64) % 2) * 32;
         for (let x = offset; x < size; x += 64) {
+          if (creviceTint) {
+            ctx.strokeStyle = creviceTint;
+            ctx.lineWidth = 6;
+            ctx.beginPath();
+            ctx.moveTo(x, y);
+            ctx.lineTo(x, y + 64);
+            ctx.stroke();
+          }
+          ctx.strokeStyle = mortar;
+          ctx.lineWidth = 3;
           ctx.beginPath();
           ctx.moveTo(x, y);
           ctx.lineTo(x, y + 64);
           ctx.stroke();
         }
       }
-      for (let i = 0; i < 260; i++) {
-        ctx.fillStyle = rand() > 0.5 ? highlight : mortar;
-        ctx.fillRect(rand() * size, rand() * size, 3 + rand() * 8, 3 + rand() * 6);
+
+      // Organic weathered flecks & tucked crevice moss/ember accents
+      for (let i = 0; i < 290; i++) {
+        const t = rand();
+        ctx.fillStyle =
+          creviceTint && t < 0.24 ? creviceTint : t > 0.56 ? highlight : mortar;
+        ctx.fillRect(rand() * size, rand() * size, 3 + rand() * 8, 2.5 + rand() * 6);
       }
     },
     2,
@@ -145,24 +234,46 @@ function createBarkTexture(anisotropy: number): THREE.CanvasTexture {
   const tex = makeCanvasTexture(
     256,
     (ctx, size) => {
-      ctx.fillStyle = '#5c412d';
+      // Richer warm chestnut-oak bark base
+      ctx.fillStyle = '#583823';
       ctx.fillRect(0, 0, size, size);
       let seed = 9001;
       const rand = () => {
         seed = (seed * 16807) % 2147483647;
         return (seed - 1) / 2147483646;
       };
-      for (let i = 0; i < 110; i++) {
+      // Deep vertical oak-bark furrows, warm chestnut ridges & sunlit cinnamon edges
+      for (let i = 0; i < 140; i++) {
         const x = rand() * size;
-        const w = 2.5 + rand() * 7;
-        ctx.fillStyle = rand() > 0.45 ? 'rgba(62, 41, 25, 0.58)' : 'rgba(122, 90, 58, 0.36)';
+        const w = 2.2 + rand() * 7.5;
+        const t = rand();
+        ctx.fillStyle =
+          t < 0.44
+            ? 'rgba(38, 21, 12, 0.66)'
+            : t < 0.82
+              ? 'rgba(124, 82, 46, 0.44)'
+              : 'rgba(156, 108, 62, 0.24)';
         ctx.fillRect(x, 0, w, size);
+        if (x + w > size) {
+          ctx.fillRect(x - size, 0, w, size);
+        }
       }
-      for (let i = 0; i < 70; i++) {
-        ctx.fillStyle = 'rgba(72, 108, 56, 0.28)';
-        ctx.beginPath();
-        ctx.ellipse(rand() * size, rand() * size, 8 + rand() * 14, 4 + rand() * 6, 0, 0, Math.PI * 2);
-        ctx.fill();
+      // Subtle horizontal bark-plate cracks for Ancient Oak character
+      for (let i = 0; i < 65; i++) {
+        const x = rand() * size;
+        const y = rand() * size;
+        ctx.fillStyle = 'rgba(32, 18, 10, 0.36)';
+        ctx.fillRect(x, y, 6 + rand() * 14, 1.5 + rand() * 2);
+      }
+      // Mossy green lichen patches nestled near bark crevices
+      for (let i = 0; i < 95; i++) {
+        const x = rand() * size;
+        const y = rand() * size;
+        const rx = 6 + rand() * 14;
+        const ry = 3.5 + rand() * 7;
+        ctx.fillStyle =
+          rand() > 0.32 ? 'rgba(72, 116, 52, 0.40)' : 'rgba(126, 160, 68, 0.28)';
+        drawWrappedEllipse(ctx, size, x, y, rx, ry);
       }
     },
     2,
@@ -211,10 +322,22 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
   // Procedural color textures
   const mossTex = trackTex(createMossTexture(maxAniso));
   const stoneTex = trackTex(
-    createStoneTexture('#7d877f', 'rgba(168,180,170,0.22)', 'rgba(42,50,46,0.32)', maxAniso),
+    createStoneTexture(
+      '#828375',
+      'rgba(206, 199, 176, 0.26)',
+      'rgba(38, 46, 42, 0.42)',
+      maxAniso,
+      'rgba(72, 112, 54, 0.34)',
+    ),
   );
   const volcanoTex = trackTex(
-    createStoneTexture('#4a3d3b', 'rgba(110,78,66,0.24)', 'rgba(24,18,18,0.46)', maxAniso),
+    createStoneTexture(
+      '#33292b',
+      'rgba(84, 62, 58, 0.26)',
+      'rgba(16, 11, 13, 0.58)',
+      maxAniso,
+      'rgba(138, 46, 20, 0.24)',
+    ),
   );
   const barkTex = trackTex(createBarkTexture(maxAniso));
   const shadowTex = trackTex(createContactShadowTexture());
@@ -228,10 +351,10 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
       repeatX: 6,
       repeatY: 6,
       anisotropy: maxAniso,
-      normalStrength: 2.2,
-      roughnessMin: 0.72,
-      roughnessMax: 0.96,
-      aoStrength: 0.48,
+      normalStrength: 2.5,
+      roughnessMin: 0.7,
+      roughnessMax: 0.95,
+      aoStrength: 0.52,
       heightFn: (u, v) => tileableFbm(u, v, 8, 4, 11),
     }),
   );
@@ -242,10 +365,10 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
       repeatX: 2,
       repeatY: 3,
       anisotropy: maxAniso,
-      normalStrength: 3.1,
-      roughnessMin: 0.68,
+      normalStrength: 3.3,
+      roughnessMin: 0.66,
       roughnessMax: 0.96,
-      aoStrength: 0.56,
+      aoStrength: 0.6,
       heightFn: (u, v) => {
         // Anisotropic vertical tree-bark furrows + cross-knobs
         const ridges = Math.sin(u * Math.PI * 16 + tileableFbm(u, v, 4, 2, 23) * 3.8) * 0.5 + 0.5;
@@ -261,10 +384,10 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
       repeatX: 2,
       repeatY: 2,
       anisotropy: maxAniso,
-      normalStrength: 2.8,
-      roughnessMin: 0.58,
+      normalStrength: 3.0,
+      roughnessMin: 0.56,
       roughnessMax: 0.94,
-      aoStrength: 0.54,
+      aoStrength: 0.58,
       heightFn: (u, v) => {
         // Chiseled ashlar stone blocks + subtle pitted limestone noise
         const row = Math.floor(v * 4);
@@ -285,10 +408,10 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
       repeatX: 2,
       repeatY: 2,
       anisotropy: maxAniso,
-      normalStrength: 3.4,
-      roughnessMin: 0.52,
+      normalStrength: 3.5,
+      roughnessMin: 0.48,
       roughnessMax: 0.95,
-      aoStrength: 0.6,
+      aoStrength: 0.64,
       heightFn: (u, v) => {
         const n1 = tileableFbm(u, v, 6, 4, 53);
         const ridge = 1 - Math.abs(tileableFbm(u, v, 5, 3, 61) * 2 - 1);
@@ -315,41 +438,56 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
     }),
   );
 
-  const leafCanopy = trackMat(
+  const mossGround = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x3b6e3e,
+      map: mossTex,
       normalMap: mossMaps.normalMap,
-      normalScale: new THREE.Vector2(0.45, 0.45),
+      normalScale: new THREE.Vector2(0.84, 0.84),
       roughnessMap: mossMaps.roughnessMap,
-      roughness: 0.86,
+      aoMap: mossMaps.aoMap,
+      aoMapIntensity: 0.62,
+      color: 0xffffff,
+      roughness: 0.88,
       metalness: 0.03,
     }),
   );
-  applyFresnelRimShader(leafCanopy, 0xd8f59a, 0.22, 3.0);
+  applyFresnelRimShader(mossGround, 0xe8f39e, 0.14, 3.4);
+
+  const leafCanopy = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x44853b,
+      normalMap: mossMaps.normalMap,
+      normalScale: new THREE.Vector2(0.48, 0.48),
+      roughnessMap: mossMaps.roughnessMap,
+      roughness: 0.8,
+      metalness: 0.03,
+    }),
+  );
+  applyFresnelRimShader(leafCanopy, 0xebfa96, 0.28, 2.7);
 
   const leafBright = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x6ba649,
+      color: 0x6ca844,
       normalMap: mossMaps.normalMap,
-      normalScale: new THREE.Vector2(0.38, 0.38),
+      normalScale: new THREE.Vector2(0.42, 0.42),
       roughnessMap: mossMaps.roughnessMap,
-      roughness: 0.74,
+      roughness: 0.7,
       metalness: 0.03,
     }),
   );
-  applyFresnelRimShader(leafBright, 0xe8faaa, 0.26, 2.8);
+  applyFresnelRimShader(leafBright, 0xfff2a6, 0.32, 2.5);
 
   const trampolineCap = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xd94d38,
-      emissive: 0x3b1008,
-      emissiveIntensity: 0.2,
+      color: 0xd4462c,
+      emissive: 0x421108,
+      emissiveIntensity: 0.24,
       roughnessMap: mossMaps.roughnessMap,
-      roughness: 0.46,
+      roughness: 0.42,
       metalness: 0.04,
     }),
   );
-  applyFresnelRimShader(trampolineCap, 0xffd2a6, 0.28, 3.0);
+  applyFresnelRimShader(trampolineCap, 0xffd8a8, 0.32, 2.8);
 
   const crystal = trackMat(
     new THREE.MeshStandardMaterial({
@@ -364,55 +502,45 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
 
   const water = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x24839e,
-      emissive: 0x093040,
-      emissiveIntensity: 0.22,
+      color: 0x1b8b9e,
+      emissive: 0x093446,
+      emissiveIntensity: 0.24,
       normalMap: waterRippleMaps.normalMap,
-      normalScale: new THREE.Vector2(0.65, 0.65),
+      normalScale: new THREE.Vector2(0.68, 0.68),
       roughnessMap: waterRippleMaps.roughnessMap,
-      roughness: 0.16,
+      roughness: 0.15,
       metalness: 0.28,
       transparent: true,
       opacity: 0.86,
     }),
   );
-  applyFresnelRimShader(water, 0xbef5ff, 0.42, 2.8);
+  applyFresnelRimShader(water, 0xbef5ff, 0.44, 2.7);
 
   const coldPool = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x45c4db,
-      emissive: 0x165e73,
-      emissiveIntensity: 0.52,
+      color: 0x3cd4cf,
+      emissive: 0x146170,
+      emissiveIntensity: 0.54,
       normalMap: waterRippleMaps.normalMap,
-      normalScale: new THREE.Vector2(0.55, 0.55),
+      normalScale: new THREE.Vector2(0.58, 0.58),
       roughnessMap: waterRippleMaps.roughnessMap,
       roughness: 0.12,
       metalness: 0.24,
     }),
   );
-  applyFresnelRimShader(coldPool, 0xd4fcff, 0.46, 2.5);
+  applyFresnelRimShader(coldPool, 0xd4fcff, 0.48, 2.5);
 
   return {
-    mossGround: trackMat(
-      new THREE.MeshStandardMaterial({
-        map: mossTex,
-        normalMap: mossMaps.normalMap,
-        normalScale: new THREE.Vector2(0.65, 0.65),
-        roughnessMap: mossMaps.roughnessMap,
-        aoMap: mossMaps.aoMap,
-        aoMapIntensity: 0.55,
-        color: 0xffffff,
-        roughness: 0.92,
-        metalness: 0.03,
-      }),
-    ),
+    mossGround,
     forestPath: trackMat(
       new THREE.MeshStandardMaterial({
-        color: 0x9c835f,
+        color: 0xc9a36f,
         normalMap: mossMaps.normalMap,
-        normalScale: new THREE.Vector2(0.55, 0.55),
+        normalScale: new THREE.Vector2(0.68, 0.68),
         roughnessMap: mossMaps.roughnessMap,
-        roughness: 0.94,
+        aoMap: mossMaps.aoMap,
+        aoMapIntensity: 0.46,
+        roughness: 0.9,
         metalness: 0.02,
       }),
     ),
@@ -420,12 +548,12 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
       new THREE.MeshStandardMaterial({
         map: barkTex,
         normalMap: barkMaps.normalMap,
-        normalScale: new THREE.Vector2(0.95, 0.95),
+        normalScale: new THREE.Vector2(1.08, 1.08),
         roughnessMap: barkMaps.roughnessMap,
         aoMap: barkMaps.aoMap,
-        aoMapIntensity: 0.6,
+        aoMapIntensity: 0.66,
         color: 0xffffff,
-        roughness: 0.9,
+        roughness: 0.88,
         metalness: 0.04,
       }),
     ),
@@ -435,30 +563,32 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
       new THREE.MeshStandardMaterial({
         map: stoneTex,
         normalMap: stoneMaps.normalMap,
-        normalScale: new THREE.Vector2(0.85, 0.85),
+        normalScale: new THREE.Vector2(0.92, 0.92),
         roughnessMap: stoneMaps.roughnessMap,
         aoMap: stoneMaps.aoMap,
-        aoMapIntensity: 0.55,
+        aoMapIntensity: 0.6,
         color: 0xffffff,
-        roughness: 0.86,
+        roughness: 0.84,
         metalness: 0.06,
       }),
     ),
     darkStone: trackMat(
       new THREE.MeshStandardMaterial({
-        color: 0x4b5652,
+        color: 0x434e47,
         normalMap: stoneMaps.normalMap,
-        normalScale: new THREE.Vector2(0.7, 0.7),
+        normalScale: new THREE.Vector2(0.78, 0.78),
         roughnessMap: stoneMaps.roughnessMap,
-        roughness: 0.88,
+        aoMap: stoneMaps.aoMap,
+        aoMapIntensity: 0.52,
+        roughness: 0.86,
         metalness: 0.08,
       }),
     ),
     caveStone: trackMat(
       new THREE.MeshStandardMaterial({
-        color: 0x34414f,
+        color: 0x313f4f,
         normalMap: volcanoMaps.normalMap,
-        normalScale: new THREE.Vector2(0.85, 0.85),
+        normalScale: new THREE.Vector2(0.88, 0.88),
         roughnessMap: volcanoMaps.roughnessMap,
         roughness: 0.84,
         metalness: 0.12,
@@ -468,13 +598,13 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
       new THREE.MeshStandardMaterial({
         map: volcanoTex,
         normalMap: volcanoMaps.normalMap,
-        normalScale: new THREE.Vector2(1.05, 1.05),
+        normalScale: new THREE.Vector2(1.12, 1.12),
         roughnessMap: volcanoMaps.roughnessMap,
         aoMap: volcanoMaps.aoMap,
-        aoMapIntensity: 0.65,
+        aoMapIntensity: 0.7,
         color: 0xffffff,
-        roughness: 0.88,
-        metalness: 0.1,
+        roughness: 0.84,
+        metalness: 0.14,
       }),
     ),
     redBridgeStone: trackMat(
@@ -491,11 +621,11 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
     ),
     wood: trackMat(
       new THREE.MeshStandardMaterial({
-        color: 0x8a5d3c,
+        color: 0x8e5c36,
         normalMap: barkMaps.normalMap,
-        normalScale: new THREE.Vector2(0.62, 0.62),
+        normalScale: new THREE.Vector2(0.68, 0.68),
         roughnessMap: barkMaps.roughnessMap,
-        roughness: 0.82,
+        roughness: 0.8,
         metalness: 0.04,
       }),
     ),
@@ -514,7 +644,7 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
     ),
     trampolineCap,
     trampolineStem: trackMat(
-      new THREE.MeshStandardMaterial({ color: 0xe8ddc1, roughness: 0.82, metalness: 0.02 }),
+      new THREE.MeshStandardMaterial({ color: 0xf0e1be, roughness: 0.8, metalness: 0.02 }),
     ),
     glowMushroomCap: trackMat(
       new THREE.MeshStandardMaterial({
@@ -549,10 +679,10 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
     ),
     vine: trackMat(
       new THREE.MeshStandardMaterial({
-        color: 0x3f8a42,
+        color: 0x3e8c3f,
         normalMap: barkMaps.normalMap,
-        normalScale: new THREE.Vector2(0.45, 0.45),
-        roughness: 0.72,
+        normalScale: new THREE.Vector2(0.48, 0.48),
+        roughness: 0.7,
         metalness: 0.04,
       }),
     ),

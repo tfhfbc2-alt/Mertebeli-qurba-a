@@ -23,9 +23,11 @@ import {
   computeSpringArmDistance,
   computeWarmth,
   detectZone,
+  evaluateAchievements,
   evaluateGolemSealStage,
   findNearbyVista,
   fitsUnderCeiling,
+  getCameraSensitivityMultiplier,
   getGraphicsPreset,
   getSurfaceDustColorHex,
   getTortoiseDialogue,
@@ -37,15 +39,19 @@ import {
 } from './rules';
 import {
   clearSavedRun,
+  loadCameraSensitivity,
   loadGraphicsQuality,
   loadSavedRun,
   summarizeSavedRun,
+  writeCameraSensitivity,
   writeGraphicsQuality,
   writeSavedRun,
 } from './saveState';
 import { LANDMARKS, SEA_LEVEL, getPathMask, getTerrainHeight } from './terrain';
 import type {
+  AchievementId,
   BugCollectible,
+  CameraSensitivity,
   CheckpointData,
   CinematicState,
   GamePhase,
@@ -227,7 +233,8 @@ export class FrogGameEngine {
   private readonly skyDomeMat: THREE.ShaderMaterial;
   private readonly hemiLight: THREE.HemisphereLight;
   private readonly sunLight: THREE.DirectionalLight;
-  private readonly sunDirection = new THREE.Vector3(28, 48, 22).normalize();
+  private readonly rimLight: THREE.DirectionalLight;
+  private readonly sunDirection = new THREE.Vector3(34, 42, 24).normalize();
   private readonly audio: GameAudio;
   private readonly mats: MaterialLibrary;
   private readonly island: UnifiedIslandController;
@@ -259,7 +266,13 @@ export class FrogGameEngine {
   private bestBugs = readBestBugs();
   private savedRun: SavedRunState | null = loadSavedRun();
   private graphicsQuality: GraphicsQuality = 'high';
+  private cameraSensitivity: CameraSensitivity = 'normal';
   private readonly discoveredVistaIds = new Set<string>();
+  private readonly unlockedAchievements = new Set<AchievementId>();
+  private achievementToastAz: string | null = null;
+  private achievementToastTimer = 0;
+  private slowFrameAccum = 0;
+  private autoFpsSteppedDown = false;
   private ch4SealOpened = false;
   private golemUnlockStarted = false;
   private golemUnlockTimer = 0;
@@ -328,19 +341,27 @@ export class FrogGameEngine {
   private readonly _desiredCam = new THREE.Vector3();
   private readonly _targetLook = new THREE.Vector3();
   private readonly _rayDir = new THREE.Vector3();
-  private readonly _fogColorCool = new THREE.Color(0xb3dcf0);
-  private readonly _fogColorWarm = new THREE.Color(0xd1ead6);
-  private readonly _fogColorCave = new THREE.Color(0x131a29);
-  private readonly _fogColorVolcano = new THREE.Color(0x472822);
-  private readonly _fogColorCur = new THREE.Color(0xb3dcf0);
-  private readonly _sunCool = new THREE.Color(0xfff1cc);
-  private readonly _sunWarm = new THREE.Color(0xffdfa0);
+  private readonly _fogColorCool = new THREE.Color(0xa6d8ee);
+  private readonly _fogColorWarm = new THREE.Color(0xdce8c8);
+  private readonly _fogColorCanyon = new THREE.Color(0x9bd7ea);
+  private readonly _fogColorCave = new THREE.Color(0x0f1928);
+  private readonly _fogColorVolcano = new THREE.Color(0x42211d);
+  private readonly _fogColorCur = new THREE.Color(0xa6d8ee);
+  private readonly _sunCool = new THREE.Color(0xffdfa6);
+  private readonly _sunWarm = new THREE.Color(0xffcf7a);
+  private readonly _rimForest = new THREE.Color(0x9fe0f5);
+  private readonly _rimWarm = new THREE.Color(0xffe1a0);
+  private readonly _rimCanyon = new THREE.Color(0x7be6f2);
+  private readonly _rimCave = new THREE.Color(0x46e6d6);
+  private readonly _rimVolcano = new THREE.Color(0xff7d3b);
+  private readonly _rimTarget = new THREE.Color(0x9fe0f5);
 
   constructor(container: HTMLElement, onHudChange: (snapshot: HudSnapshot) => void, autostart = false) {
     this.container = container;
     this.onHudChange = onHudChange;
     this.isSoftwareGl = detectSoftwareWebGL();
     this.graphicsQuality = loadGraphicsQuality(this.isTouchDevice() ? 'medium' : 'high');
+    this.cameraSensitivity = loadCameraSensitivity('normal');
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
@@ -348,7 +369,7 @@ export class FrogGameEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.12;
     const initPreset = getGraphicsPreset(this.graphicsQuality);
     this.renderer.setPixelRatio(
       this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, initPreset.maxDpr),
@@ -363,17 +384,17 @@ export class FrogGameEngine {
 
     this.scene = new THREE.Scene();
     this.scene.background = this._fogColorCur.clone();
-    this.fog = new THREE.FogExp2(0xb3dcf0, 0.00145);
+    this.fog = new THREE.FogExp2(0xa6d8ee, 0.00148);
     this.scene.fog = this.fog;
 
-    // Atmospheric GLSL Sky Dome (Sun disc + Mie scattering halo + drifting procedural clouds)
+    // Atmospheric GLSL Sky Dome (Golden-hour sun corona + layered painterly clouds)
     const skyGeo = new THREE.SphereGeometry(880, 24, 18);
     this.skyUniforms = {
       uTime: { value: 0 },
       uSunDir: { value: this.sunDirection.clone() },
-      uZenithColor: { value: new THREE.Color(0x3f91ce) },
-      uMidSkyColor: { value: new THREE.Color(0x82cae7) },
-      uHorizonColor: { value: new THREE.Color(0xf3ead6) },
+      uZenithColor: { value: new THREE.Color(0x2b7cc4) },
+      uMidSkyColor: { value: new THREE.Color(0x72c2e8) },
+      uHorizonColor: { value: new THREE.Color(0xf7e4bf) },
       uOpacity: { value: 1 },
     };
     this.skyDomeMat = createAtmosphericSkyMaterial(this.skyUniforms);
@@ -419,12 +440,12 @@ export class FrogGameEngine {
       this.bloomPass = bloom;
     }
 
-    // Warm key + cool hemisphere fill + rim directional light with soft shadows
-    this.hemiLight = new THREE.HemisphereLight(0xcbebff, 0x567852, 1.15);
+    // Storybook Golden-Hour Key + Cool Sky/Moss Shadow Fill + Biome Rim Light
+    this.hemiLight = new THREE.HemisphereLight(0x7cc8f5, 0x243d2b, 0.84);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff0cc, 1.9);
-    this.sunLight.position.set(28, 48, 22);
+    this.sunLight = new THREE.DirectionalLight(0xffdfa6, 2.22);
+    this.sunLight.position.set(34, 42, 24);
     this.sunLight.castShadow = !this.isSoftwareGl && initPreset.shadowsEnabled;
     this.sunLight.shadow.mapSize.width = initPreset.shadowMapSize;
     this.sunLight.shadow.mapSize.height = initPreset.shadowMapSize;
@@ -441,9 +462,9 @@ export class FrogGameEngine {
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    const rimLight = new THREE.DirectionalLight(0x9be0ed, 0.48);
-    rimLight.position.set(-22, 16, -24);
-    this.scene.add(rimLight);
+    this.rimLight = new THREE.DirectionalLight(0x9fe0f5, 0.62);
+    this.rimLight.position.set(-24, 18, -26);
+    this.scene.add(this.rimLight);
 
     // Core subsystems
     this.audio = new GameAudio();
@@ -547,6 +568,9 @@ export class FrogGameEngine {
         this.finalBeaconLit = this.savedRun.finalBeaconLit;
         for (const vid of this.savedRun.discoveredVistaIds ?? []) {
           this.discoveredVistaIds.add(vid);
+        }
+        for (const aid of this.savedRun.unlockedAchievements ?? []) {
+          this.unlockedAchievements.add(aid);
         }
       }
       this.player.yaw = 0.45;
@@ -667,10 +691,11 @@ export class FrogGameEngine {
 
   private readonly onLockedMouseMove = (e: MouseEvent): void => {
     if (this.phase !== 'playing' || document.pointerLockElement !== this.renderer.domElement) return;
+    const sens = getCameraSensitivityMultiplier(this.cameraSensitivity);
     const dx = THREE.MathUtils.clamp(e.movementX || 0, -240, 240);
     const dy = THREE.MathUtils.clamp(e.movementY || 0, -240, 240);
-    this.camYaw -= dx * 0.0024;
-    this.camPitch = THREE.MathUtils.clamp(this.camPitch + dy * 0.0024, 0.08, 0.78);
+    this.camYaw -= dx * 0.0024 * sens;
+    this.camPitch = THREE.MathUtils.clamp(this.camPitch + dy * 0.0024 * sens, 0.08, 0.78);
   };
 
   private readonly onPointerMove = (e: PointerEvent): void => {
@@ -690,8 +715,9 @@ export class FrogGameEngine {
     const isTouch = this.orbitPointerType === 'touch' || e.pointerType === 'touch';
     const threshold = isTouch ? 1.5 : 5;
     if (this.dragMovedPx > threshold || this.pointerDownButton === 2) {
-      const yawScale = isTouch ? 0.0076 : 0.0062;
-      const pitchScale = isTouch ? 0.0052 : 0.0045;
+      const sens = getCameraSensitivityMultiplier(this.cameraSensitivity);
+      const yawScale = (isTouch ? 0.0076 : 0.0062) * sens;
+      const pitchScale = (isTouch ? 0.0052 : 0.0045) * sens;
       this.camYaw -= dx * yawScale;
       this.camPitch = THREE.MathUtils.clamp(this.camPitch + dy * pitchScale, 0.08, 0.78);
     }
@@ -793,6 +819,7 @@ export class FrogGameEngine {
       finalBeaconLit: this.finalBeaconLit,
       collectedBugIds,
       discoveredVistaIds: Array.from(this.discoveredVistaIds),
+      unlockedAchievements: Array.from(this.unlockedAchievements),
       puzzles: {
         ch1BridgeDropped: this.lanternsLit[0],
         ch2BridgeDropped: this.ch2.bridgeDropped || this.lanternsLit[1],
@@ -813,12 +840,36 @@ export class FrogGameEngine {
     }
   }
 
+  private checkAchievements(announce = true): void {
+    const bugsCollected = this.allBugs.filter((b) => b.collected).length;
+    const vistasDiscovered = getVistaProgressSummary(Array.from(this.discoveredVistaIds)).count;
+    const res = evaluateAchievements({
+      lanternsLit: this.lanternsLit,
+      finalBeaconLit: this.finalBeaconLit,
+      bugsCollected,
+      vistasDiscovered,
+      alreadyUnlocked: Array.from(this.unlockedAchievements),
+    });
+    for (const id of res.all) {
+      this.unlockedAchievements.add(id);
+    }
+    if (announce && res.newlyUnlocked.length > 0) {
+      this.audio.playAchievementUnlock();
+      this.achievementToastAz = res.newlyUnlocked[0].titleAz;
+      this.achievementToastTimer = 4.6;
+      this.saveProgress();
+    }
+  }
+
   private resetWorldEntities(): void {
     this.hearts = MAX_HEARTS;
     this.lanternsLit = [false, false, false];
     this.finalBeaconLit = false;
     this.freeExplore = false;
     this.discoveredVistaIds.clear();
+    this.unlockedAchievements.clear();
+    this.achievementToastAz = null;
+    this.achievementToastTimer = 0;
     this.ch4SealOpened = false;
     this.golemUnlockStarted = false;
     this.golemUnlockTimer = 0;
@@ -954,9 +1005,12 @@ export class FrogGameEngine {
       this.ch4.forceOpenSeal();
     }
 
-    // Restore discovered scenic vistas
+    // Restore discovered scenic vistas & unlocked achievements
     for (const vid of save.discoveredVistaIds ?? []) {
       this.discoveredVistaIds.add(vid);
+    }
+    for (const aid of save.unlockedAchievements ?? []) {
+      this.unlockedAchievements.add(aid);
     }
 
     // Restore collected bugs
@@ -967,6 +1021,7 @@ export class FrogGameEngine {
         if (b.mesh) b.mesh.visible = false;
       }
     }
+    this.checkAchievements(false);
 
     // Restore active checkpoint & spawn position
     const targetCp = this.checkpoints.find((cp) => cp.id === save.checkpointId) ?? this.hub.checkpoint;
@@ -1087,7 +1142,7 @@ export class FrogGameEngine {
     }
     this.tryExitPointerLock();
     this.resetWorldEntities();
-    // Re-sync title showcase lanterns & vistas if saved progress exists
+    // Re-sync title showcase lanterns, vistas & achievements if saved progress exists
     const save = this.savedRun ?? loadSavedRun();
     this.savedRun = save;
     if (save) {
@@ -1095,6 +1150,9 @@ export class FrogGameEngine {
       this.finalBeaconLit = save.finalBeaconLit;
       for (const vid of save.discoveredVistaIds ?? []) {
         this.discoveredVistaIds.add(vid);
+      }
+      for (const aid of save.unlockedAchievements ?? []) {
+        this.unlockedAchievements.add(aid);
       }
     }
     this.phase = 'title';
@@ -1111,6 +1169,8 @@ export class FrogGameEngine {
 
   public setGraphicsQuality(quality: GraphicsQuality): void {
     this.graphicsQuality = quality;
+    this.autoFpsSteppedDown = false;
+    this.slowFrameAccum = 0;
     writeGraphicsQuality(quality);
     const preset = getGraphicsPreset(quality);
 
@@ -1141,6 +1201,12 @@ export class FrogGameEngine {
     this.emitHud(true);
   }
 
+  public setCameraSensitivity(sens: CameraSensitivity): void {
+    this.cameraSensitivity = sens;
+    writeCameraSensitivity(sens);
+    this.emitHud(true);
+  }
+
   public triggerNearbyVista(): void {
     if (this.phase !== 'playing' || this.cinematic) return;
     const vista = findNearbyVista(this.player.position.x, this.player.position.z, 5.6);
@@ -1152,6 +1218,7 @@ export class FrogGameEngine {
     const isNew = !this.discoveredVistaIds.has(vista.id);
     if (isNew) {
       this.discoveredVistaIds.add(vista.id);
+      this.checkAchievements(true);
       this.saveProgress();
     }
 
@@ -1411,6 +1478,7 @@ export class FrogGameEngine {
     this.spawnParticles(bug.position, 14, 0xffe47a, 4, 3.5);
     const count = this.allBugs.filter((b) => b.collected).length;
     this.bestBugs = writeBestBugs(count);
+    this.checkAchievements(true);
     this.saveProgress();
     this.showHint(`Parıldayan böcək tapıldı! (${count}/${TOTAL_BUGS})`, 2.6);
     this.emitHud(true);
@@ -1474,6 +1542,7 @@ export class FrogGameEngine {
         5.2,
       );
     }
+    this.checkAchievements(true);
     this.saveProgress();
     this.emitHud(true);
   }
@@ -1486,6 +1555,7 @@ export class FrogGameEngine {
     this.spawnParticles({ x: bp.x, y: bp.y + 5.5, z: bp.z }, 36, 0xfff09e, 7.5, 7);
     const count = this.allBugs.filter((b) => b.collected).length;
     this.bestBugs = writeBestBugs(count);
+    this.checkAchievements(true);
     this.saveProgress();
     if (!this.freeExplore) {
       this.phase = 'victory';
@@ -2107,6 +2177,8 @@ export class FrogGameEngine {
       targetFog.copy(this._fogColorCave);
     } else if (zone === 'chapter4' && !this.finalBeaconLit) {
       targetFog.copy(this._fogColorVolcano);
+    } else if (zone === 'chapter2') {
+      targetFog.copy(this._fogColorCanyon).lerp(this._fogColorWarm, warmth * 0.45);
     } else {
       targetFog.copy(this._fogColorCool).lerp(this._fogColorWarm, warmth);
     }
@@ -2118,10 +2190,17 @@ export class FrogGameEngine {
     this.skyUniforms.uOpacity.value = THREE.MathUtils.damp(this.skyUniforms.uOpacity.value, targetSkyOpacity, 3, dt);
     this.skyUniforms.uHorizonColor.value.lerp(targetFog, 1 - Math.exp(-2.5 * dt));
 
-    const targetDensity = zone === 'chapter3' ? 0.015 : this.finalBeaconLit ? 0.00105 : 0.00142 - warmth * 0.00036;
+    const targetDensity =
+      zone === 'chapter3'
+        ? 0.015
+        : zone === 'chapter2'
+          ? 0.00165 - warmth * 0.00028
+          : this.finalBeaconLit
+            ? 0.00105
+            : 0.00142 - warmth * 0.00036;
     this.fog.density = THREE.MathUtils.damp(this.fog.density, targetDensity, 2.5, dt);
 
-    const targetSun = zone === 'chapter3' ? 0.34 : 1.82 + warmth * 0.42;
+    const targetSun = zone === 'chapter3' ? 0.36 : 2.18 + warmth * 0.36;
     this.sunLight.intensity = THREE.MathUtils.damp(this.sunLight.intensity, targetSun, 3, dt);
     this.sunLight.color.lerpColors(this._sunCool, this._sunWarm, warmth);
 
@@ -2137,12 +2216,39 @@ export class FrogGameEngine {
       this.player.position.z + this.sunDirection.z * 68,
     );
 
-    const targetHemi = zone === 'chapter3' ? 0.34 : 1.12 + warmth * 0.22;
+    const targetHemi = zone === 'chapter3' ? 0.36 : 0.82 + warmth * 0.16;
     this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, targetHemi, 3, dt);
+
+    // Biome-aware opposing rim/fill light for animated-film silhouette separation
+    let targetRimIntensity = 0.58 + warmth * 0.22;
+    if (zone === 'chapter3') {
+      this._rimTarget.copy(this._rimCave);
+      targetRimIntensity = 0.54;
+    } else if (zone === 'chapter4' && !this.finalBeaconLit) {
+      this._rimTarget.copy(this._rimVolcano);
+      targetRimIntensity = 0.78;
+    } else if (zone === 'chapter2') {
+      this._rimTarget.copy(this._rimCanyon);
+      targetRimIntensity = 0.62;
+    } else {
+      this._rimTarget.copy(this._rimForest).lerp(this._rimWarm, warmth);
+    }
+    this.rimLight.color.lerp(this._rimTarget, 1 - Math.exp(-3 * dt));
+    this.rimLight.intensity = THREE.MathUtils.damp(this.rimLight.intensity, targetRimIntensity, 3, dt);
+    this.rimLight.target.position.set(
+      this.player.position.x,
+      this.player.position.y,
+      this.player.position.z,
+    );
+    this.rimLight.position.set(
+      this.player.position.x - this.sunDirection.x * 50,
+      this.player.position.y + 26,
+      this.player.position.z - this.sunDirection.z * 50,
+    );
 
     // Subtly boost emissive bloom inside bioluminescent cave & volcanic finale
     if (this.bloomPass) {
-      const targetBloom = zone === 'chapter3' ? 0.48 : zone === 'chapter4' ? 0.44 : 0.32;
+      const targetBloom = zone === 'chapter3' ? 0.46 : zone === 'chapter4' ? 0.42 : 0.28;
       this.bloomPass.strength = THREE.MathUtils.damp(this.bloomPass.strength, targetBloom, 2.5, dt);
     }
   }
@@ -2207,6 +2313,9 @@ export class FrogGameEngine {
       nearbyVistaLabelAz: nearbyVista ? nearbyVista.labelAz : null,
       nearbyVistaDiscovered: nearbyVista ? this.discoveredVistaIds.has(nearbyVista.id) : false,
       graphicsQuality: this.graphicsQuality,
+      cameraSensitivity: this.cameraSensitivity,
+      unlockedAchievements: Array.from(this.unlockedAchievements),
+      achievementToastAz: this.achievementToastTimer > 0 ? this.achievementToastAz : null,
       cinematicActive: this.cinematic !== null,
       cinematicCaptionAz: this.cinematic ? this.cinematic.captionAz : null,
       golemSealStage: this.golemSealStage,
@@ -2241,6 +2350,9 @@ export class FrogGameEngine {
       snap.nearbyVistaId,
       snap.nearbyVistaDiscovered,
       snap.graphicsQuality,
+      snap.cameraSensitivity,
+      snap.unlockedAchievements,
+      snap.achievementToastAz,
       snap.cinematicActive,
       snap.cinematicCaptionAz,
       snap.golemSealStage,
@@ -2290,6 +2402,27 @@ export class FrogGameEngine {
       this.elapsedPlaySec += dt;
       if (this.timedHintTimer > 0) {
         this.timedHintTimer = Math.max(0, this.timedHintTimer - dt);
+      }
+      if (this.achievementToastTimer > 0) {
+        this.achievementToastTimer = Math.max(0, this.achievementToastTimer - dt);
+        if (this.achievementToastTimer === 0) {
+          this.achievementToastAz = null;
+          this.emitHud(true);
+        }
+      }
+
+      // Lightweight Auto-FPS Mobile Guard: gently cap DPR if sustained <24fps on High quality
+      if (!this.isSoftwareGl && !this.autoFpsSteppedDown && this.graphicsQuality === 'high') {
+        if (rawDt > 0.042) {
+          this.slowFrameAccum += dt;
+          if (this.slowFrameAccum > 3.5) {
+            this.autoFpsSteppedDown = true;
+            this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.1));
+            this.handleResize();
+          }
+        } else {
+          this.slowFrameAccum = Math.max(0, this.slowFrameAccum - dt * 0.5);
+        }
       }
 
       if (this.cinematic) {

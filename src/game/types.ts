@@ -107,6 +107,20 @@ export interface DamageResult {
 
 export type GraphicsQuality = 'low' | 'medium' | 'high';
 
+export type CameraSensitivity = 'slow' | 'normal' | 'fast';
+
+export type AchievementId =
+  | 'first_lantern'
+  | 'vista_explorer'
+  | 'bug_collector'
+  | 'volcano_hero';
+
+export interface AchievementSpec {
+  id: AchievementId;
+  titleAz: string;
+  descAz: string;
+}
+
 export interface GraphicsPresetConfig {
   quality: GraphicsQuality;
   labelAz: string;
@@ -143,6 +157,7 @@ export interface SavedRunState {
   finalBeaconLit: boolean;
   collectedBugIds: string[];
   discoveredVistaIds?: string[];
+  unlockedAchievements?: AchievementId[];
   puzzles: SavedPuzzleFlags;
   hearts: number;
   elapsedPlaySec: number;
@@ -174,6 +189,9 @@ export interface HudSnapshot {
   nearbyVistaLabelAz: string | null;
   nearbyVistaDiscovered: boolean;
   graphicsQuality: GraphicsQuality;
+  cameraSensitivity: CameraSensitivity;
+  unlockedAchievements: AchievementId[];
+  achievementToastAz: string | null;
   cinematicActive: boolean;
   cinematicCaptionAz: string | null;
   golemSealStage: GolemSealStage;

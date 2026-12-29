@@ -107,6 +107,53 @@ export const VistaIcon: React.FC = () => (
   </svg>
 );
 
+export const MedalIcon: React.FC<{ unlocked?: boolean; className?: string }> = ({
+  unlocked = false,
+  className = 'w-5 h-5 shrink-0',
+}) => (
+  <svg viewBox="0 0 28 28" className={className} aria-hidden="true">
+    <path
+      d="M8.2 3.2H12.4L14 10.2H10.6L8.2 3.2Z"
+      fill={unlocked ? '#d95b38' : '#3a4a44'}
+      stroke="#0c1513"
+      strokeWidth="1.5"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M19.8 3.2H15.6L14 10.2H17.4L19.8 3.2Z"
+      fill={unlocked ? '#f08b36' : '#4a5b54'}
+      stroke="#0c1513"
+      strokeWidth="1.5"
+      strokeLinejoin="round"
+    />
+    {unlocked && <circle cx="14" cy="17.2" r="9.4" fill="#ffd966" fillOpacity="0.28" />}
+    <circle
+      cx="14"
+      cy="17.2"
+      r="7.8"
+      fill={unlocked ? '#f4b53a' : '#4a5953'}
+      stroke="#0c1513"
+      strokeWidth="1.7"
+    />
+    <circle
+      cx="14"
+      cy="17.2"
+      r="5.8"
+      fill={unlocked ? '#ffd863' : '#283631'}
+      stroke={unlocked ? '#bf7b16' : '#3b4a44'}
+      strokeWidth="1.1"
+    />
+    <polygon
+      points="14,13.2 15.06,15.74 17.8,15.96 15.71,17.76 16.35,20.44 14,19.0 11.65,20.44 12.29,17.76 10.2,15.96 12.94,15.74"
+      fill={unlocked ? '#fff8d1' : '#5f7068'}
+      stroke={unlocked ? '#b87212' : '#182420'}
+      strokeWidth="0.9"
+      strokeLinejoin="round"
+    />
+    {unlocked && <circle cx="11.2" cy="13.8" r="0.9" fill="#fffce8" />}
+  </svg>
+);
+
 export const FrogTowerEmblem: React.FC = () => (
   <svg viewBox="0 0 112 112" className="w-16 h-16 md:w-24 md:h-24 shrink-0" aria-hidden="true">
     <circle cx="56" cy="58" r="46" fill="#182b27" fillOpacity="0.84" stroke="#62946e" strokeWidth="2" />

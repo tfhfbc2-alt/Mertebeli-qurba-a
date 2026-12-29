@@ -1,5 +1,8 @@
 import { VISTA_LOOKOUTS, detectZoneFromCoords, type VistaLookoutSpec } from './terrain';
 import type {
+  AchievementId,
+  AchievementSpec,
+  CameraSensitivity,
   CrystalPuzzleResult,
   DamageResult,
   GolemSealStage,
@@ -320,4 +323,71 @@ export function stepSpringArm(currentDist: number, targetDist: number, dt: numbe
   const speed = targetDist < currentDist ? 18 : 5.5;
   const alpha = 1 - Math.exp(-speed * clampedDt);
   return currentDist + (targetDist - currentDist) * alpha;
+}
+
+export const CAMERA_SENSITIVITY_MULTIPLIERS: Record<CameraSensitivity, number> = {
+  slow: 0.68,
+  normal: 1.0,
+  fast: 1.42,
+};
+
+export function parseCameraSensitivity(raw: unknown): CameraSensitivity {
+  if (raw === 'slow' || raw === 'normal' || raw === 'fast') {
+    return raw;
+  }
+  return 'normal';
+}
+
+export function getCameraSensitivityMultiplier(sens: CameraSensitivity): number {
+  return CAMERA_SENSITIVITY_MULTIPLIERS[sens] ?? 1.0;
+}
+
+export const ACHIEVEMENTS: ReadonlyArray<AchievementSpec> = [
+  {
+    id: 'first_lantern',
+    titleAz: 'İlk Qığılcım',
+    descAz: 'İlk Qədim Daş Fənəri yandır',
+  },
+  {
+    id: 'vista_explorer',
+    titleAz: 'Mənzərə Kaşifi',
+    descAz: '4/4 Mənzərə nöqtəsini kəşf et',
+  },
+  {
+    id: 'bug_collector',
+    titleAz: 'Böcək Kolleksiyaçısı',
+    descAz: 'Bütün 15 parıldayan böcəyi topla',
+  },
+  {
+    id: 'volcano_hero',
+    titleAz: 'Vulkan Qəhrəmanı',
+    descAz: 'Final Mayakını oyat',
+  },
+];
+
+export function evaluateAchievements(params: {
+  lanternsLit: readonly [boolean, boolean, boolean];
+  finalBeaconLit: boolean;
+  bugsCollected: number;
+  vistasDiscovered: number;
+  alreadyUnlocked?: readonly AchievementId[];
+}): { all: AchievementId[]; newlyUnlocked: AchievementSpec[] } {
+  const existing = new Set<AchievementId>(params.alreadyUnlocked ?? []);
+  const next = new Set<AchievementId>(existing);
+
+  if (countLitLanterns(params.lanternsLit) >= 1) next.add('first_lantern');
+  if (params.vistasDiscovered >= TOTAL_VISTAS) next.add('vista_explorer');
+  if (params.bugsCollected >= TOTAL_BUGS) next.add('bug_collector');
+  if (params.finalBeaconLit) next.add('volcano_hero');
+
+  const newlyUnlocked: AchievementSpec[] = [];
+  for (const spec of ACHIEVEMENTS) {
+    if (next.has(spec.id) && !existing.has(spec.id)) {
+      newlyUnlocked.push(spec);
+    }
+  }
+  return {
+    all: ACHIEVEMENTS.filter((s) => next.has(s.id)).map((s) => s.id),
+    newlyUnlocked,
+  };
 }

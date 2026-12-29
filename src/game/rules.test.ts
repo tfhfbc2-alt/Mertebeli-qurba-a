@@ -380,3 +380,83 @@ test('spring-arm camera distance clamps cleanly against obstacles and pulls in f
   const easeOutDelta = easeOut - 2.5;
   assert.ok(pullInDelta > easeOutDelta * 2, `Expected fast pull-in (${pullInDelta}) vs gentle ease-out (${easeOutDelta})`);
 });
+
+test('camera sensitivity parses safely and scales slow < normal < fast', async () => {
+  const { getCameraSensitivityMultiplier, parseCameraSensitivity } = await import('./rules');
+
+  assert.equal(parseCameraSensitivity('slow'), 'slow');
+  assert.equal(parseCameraSensitivity('normal'), 'normal');
+  assert.equal(parseCameraSensitivity('fast'), 'fast');
+  assert.equal(parseCameraSensitivity('invalid'), 'normal');
+  assert.equal(parseCameraSensitivity(null), 'normal');
+
+  const slow = getCameraSensitivityMultiplier('slow');
+  const normal = getCameraSensitivityMultiplier('normal');
+  const fast = getCameraSensitivityMultiplier('fast');
+  assert.ok(slow < normal && normal < fast, `Expected slow (${slow}) < normal (${normal}) < fast (${fast})`);
+});
+
+test('achievements unlock incrementally without duplicates and persist cleanly in saveState', async () => {
+  const { ACHIEVEMENTS, evaluateAchievements } = await import('./rules');
+  const { parseSavedRun } = await import('./saveState');
+
+  assert.equal(ACHIEVEMENTS.length, 4);
+
+  const step1 = evaluateAchievements({
+    lanternsLit: [true, false, false],
+    vistasDiscovered: 1,
+    bugsCollected: 3,
+    finalBeaconLit: false,
+    alreadyUnlocked: [],
+  });
+  assert.deepEqual(
+    step1.newlyUnlocked.map((a) => a.id),
+    ['first_lantern'],
+  );
+  assert.equal(step1.newlyUnlocked[0].titleAz, 'İlk Qığılcım');
+  assert.deepEqual(step1.all, ['first_lantern']);
+
+  // Re-evaluating same state must not emit duplicate newlyUnlocked
+  const step1Repeat = evaluateAchievements({
+    lanternsLit: [true, false, false],
+    vistasDiscovered: 1,
+    bugsCollected: 3,
+    finalBeaconLit: false,
+    alreadyUnlocked: step1.all,
+  });
+  assert.deepEqual(step1Repeat.newlyUnlocked, []);
+
+  // Unlock remaining 3 medals
+  const step2 = evaluateAchievements({
+    lanternsLit: [true, true, true],
+    vistasDiscovered: 4,
+    bugsCollected: TOTAL_BUGS,
+    finalBeaconLit: true,
+    alreadyUnlocked: step1.all,
+  });
+  assert.deepEqual(
+    step2.newlyUnlocked.map((a) => a.id),
+    ['vista_explorer', 'bug_collector', 'volcano_hero'],
+  );
+  assert.equal(step2.all.length, 4);
+
+  // saveState deduplicates and filters unknown achievement IDs
+  const restored = parseSavedRun(
+    JSON.stringify({
+      version: 1,
+      checkpointId: 'cp_ch1',
+      lanternsLit: [true, false, false],
+      finalBeaconLit: false,
+      collectedBugIds: [],
+      unlockedAchievements: ['first_lantern', 'first_lantern', 'bogus_medal'],
+      puzzles: { ch1BridgeDropped: true, ch2BridgeDropped: false, ch3DoorOpen: false, ch4SealOpen: false },
+      hearts: 3,
+      elapsedPlaySec: 60,
+      freeExplore: false,
+      savedAt: 5000,
+    }),
+  );
+  assert.ok(restored);
+  assert.deepEqual(restored.unlockedAchievements, ['first_lantern']);
+});
+

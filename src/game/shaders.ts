@@ -270,7 +270,7 @@ export function applyFresnelRimShader(
 
 /**
  * Extends instanced tree foliage / ferns / flowers with gentle world-space GLSL
- * wind sway AND warm sunlit Fresnel backlit rim glow.
+ * wind sway AND warm sunlit subsurface-scattering / backlit Fresnel leaf glow.
  */
 export function applyFoliageWindAndRimShader(
   material: THREE.MeshStandardMaterial,
@@ -280,25 +280,32 @@ export function applyFoliageWindAndRimShader(
   rimStrength = 0.24,
 ): void {
   const rimColor = new THREE.Color(rimColorHex);
-  const cacheKey = `foliage_wind_${windStrength.toFixed(2)}_${rimColorHex}_${rimStrength.toFixed(2)}`;
+  const sunDir = new THREE.Vector3(28, 48, 22).normalize();
+  const cacheKey = `foliage_wind_sss_${windStrength.toFixed(2)}_${rimColorHex}_${rimStrength.toFixed(2)}`;
   material.customProgramCacheKey = () => cacheKey;
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uWindTime = timeUniform;
     shader.uniforms.uWindStrength = { value: windStrength };
     shader.uniforms.uRimColor = { value: rimColor };
     shader.uniforms.uRimStrength = { value: rimStrength };
+    shader.uniforms.uLeafSunDir = { value: sunDir };
 
     shader.vertexShader =
-      `uniform float uWindTime;\nuniform float uWindStrength;\n` + shader.vertexShader;
+      `uniform float uWindTime;\nuniform float uWindStrength;\nvarying vec3 vLeafWorldNormal;\nvarying float vLeafHeight;\n` +
+      shader.vertexShader;
 
     shader.vertexShader = shader.vertexShader.replace(
       '#include <begin_vertex>',
       `
       #include <begin_vertex>
       vec3 instOrigin = vec3(0.0);
+      vec3 leafObjN = objectNormal;
       #ifdef USE_INSTANCING
         instOrigin = instanceMatrix[3].xyz;
+        leafObjN = mat3(instanceMatrix) * leafObjN;
       #endif
+      vLeafWorldNormal = normalize(mat3(modelMatrix) * leafObjN);
+      vLeafHeight = clamp(position.y * 0.28 + 0.5, 0.0, 1.0);
       float heightFactor = clamp(position.y * 0.22, 0.0, 1.6);
       float breezePhase = uWindTime * 1.65 + instOrigin.x * 0.11 + instOrigin.z * 0.09 + position.y * 0.4;
       float gust = sin(breezePhase) * 0.72 + cos(breezePhase * 0.55 + 1.4) * 0.28;
@@ -308,14 +315,25 @@ export function applyFoliageWindAndRimShader(
     );
 
     shader.fragmentShader =
-      `uniform vec3 uRimColor;\nuniform float uRimStrength;\n` + shader.fragmentShader;
+      `uniform vec3 uRimColor;\nuniform float uRimStrength;\nuniform vec3 uLeafSunDir;\nvarying vec3 vLeafWorldNormal;\nvarying float vLeafHeight;\n` +
+      shader.fragmentShader;
 
     shader.fragmentShader = shader.fragmentShader.replace(
       '#include <dithering_fragment>',
       `
       vec3 leafView = normalize(vViewPosition);
-      float leafFresnel = pow(1.0 - clamp(dot(normalize(normal), leafView), 0.0, 1.0), 2.8);
-      gl_FragColor.rgb += uRimColor * leafFresnel * uRimStrength;
+      vec3 leafViewN = normalize(normal);
+      vec3 leafWorldN = normalize(vLeafWorldNormal);
+      float leafFresnel = pow(1.0 - clamp(abs(dot(leafViewN, leafView)), 0.0, 1.0), 2.55);
+      float sunFacing = clamp(dot(leafWorldN, uLeafSunDir) * 0.5 + 0.5, 0.0, 1.0);
+      float upBias = smoothstep(-0.2, 0.85, leafWorldN.y);
+      // Warm backlit subsurface-scattering kiss on sunlit crowns & grazing edges
+      float sssCrown = pow(sunFacing, 1.75) * (0.34 + 0.42 * leafFresnel) * (0.55 + 0.45 * vLeafHeight);
+      vec3 warmSunlightKiss = mix(uRimColor, vec3(1.0, 0.93, 0.54), 0.36);
+      vec3 leafGlow =
+        uRimColor * leafFresnel * (0.66 + 0.54 * upBias) +
+        warmSunlightKiss * sssCrown * 0.64;
+      gl_FragColor.rgb += leafGlow * uRimStrength;
       #include <dithering_fragment>
       `,
     );
@@ -433,10 +451,10 @@ export function createOceanWaterMaterial(
       uHorizonColor: uniforms.uHorizonColor,
       uFogColor: uniforms.uFogColor,
       uFogDensity: uniforms.uFogDensity,
-      uShallowColor: { value: new THREE.Color(0x3ec4cc) },
-      uMidColor: { value: new THREE.Color(0x167d96) },
-      uDeepColor: { value: new THREE.Color(0x0c4463) },
-      uSunColor: { value: new THREE.Color(0xfff4c8) },
+      uShallowColor: { value: new THREE.Color(0x3cd4cf) },
+      uMidColor: { value: new THREE.Color(0x18899c) },
+      uDeepColor: { value: new THREE.Color(0x0c3c5e) },
+      uSunColor: { value: new THREE.Color(0xfff1be) },
     },
     vertexShader: `
       uniform float uTime;
@@ -504,48 +522,63 @@ export function createOceanWaterMaterial(
       }
 
       void main() {
-        vec2 uvA = vWorldPos.xz * 0.13 + vec2(uTime * 0.24, uTime * 0.15);
-        vec2 uvB = vWorldPos.xz * 0.23 + vec2(-uTime * 0.19, uTime * 0.26);
+        vec2 uvA = vWorldPos.xz * 0.135 + vec2(uTime * 0.26, uTime * 0.16);
+        vec2 uvB = vWorldPos.xz * 0.245 + vec2(-uTime * 0.21, uTime * 0.29);
         float nA = vnoise(uvA);
         float nB = vnoise(uvB);
         float ripple = (nA + nB) * 0.5;
 
         // Perturb wave normal with dual scrolling micro-ripples
-        float eps = 0.25;
-        float rX = vnoise(uvA + vec2(eps, 0.0)) - nA + (vnoise(uvB + vec2(eps, 0.0)) - nB) * 0.7;
-        float rZ = vnoise(uvA + vec2(0.0, eps)) - nA + (vnoise(uvB + vec2(0.0, eps)) - nB) * 0.7;
-        vec3 N = normalize(vWaveNormal + vec3(-rX * 0.42, 0.0, -rZ * 0.42));
+        float eps = 0.24;
+        float rX = vnoise(uvA + vec2(eps, 0.0)) - nA + (vnoise(uvB + vec2(eps, 0.0)) - nB) * 0.72;
+        float rZ = vnoise(uvA + vec2(0.0, eps)) - nA + (vnoise(uvB + vec2(0.0, eps)) - nB) * 0.72;
+        vec3 N = normalize(vWaveNormal + vec3(-rX * 0.44, 0.0, -rZ * 0.44));
 
         vec3 V = normalize(cameraPosition - vWorldPos);
         vec3 L = normalize(uSunDir);
 
-        // Stylized shallow-to-deep turquoise ocean transition around the 440m island
+        // Rich storybook shallow turquoise -> emerald-teal -> deep sapphire transition
         float radial = length(vWorldPos.xz);
-        float shoreMask = 1.0 - smoothstep(148.0, 225.0, radial);
-        float deepMask = smoothstep(205.0, 420.0, radial);
+        float shoreMask = 1.0 - smoothstep(145.0, 228.0, radial);
+        float deepMask = smoothstep(200.0, 420.0, radial);
         vec3 waterBody = mix(uMidColor, uDeepColor, deepMask);
-        waterBody = mix(waterBody, uShallowColor, shoreMask * 0.85);
+        waterBody = mix(waterBody, uShallowColor, shoreMask * 0.88);
 
-        // Subtle sunlit underwater caustic shimmer in shallows
-        float caustic = smoothstep(0.62, 0.88, nA * 0.55 + nB * 0.65);
-        waterBody += vec3(0.18, 0.34, 0.32) * caustic * (shoreMask * 0.65 + 0.14);
+        // Livelier shimmering sunlit caustic ribbons in coastal shallows
+        float causticWeb = 1.0 - abs((nA - nB) * 1.9);
+        float causticNet = smoothstep(0.66, 0.95, causticWeb) * smoothstep(0.36, 0.78, ripple);
+        float causticSpark = smoothstep(0.64, 0.89, nA * 0.55 + nB * 0.65);
+        float caustic = clamp(causticNet * 0.78 + causticSpark * 0.44, 0.0, 1.0);
+        vec3 causticTint = mix(vec3(0.26, 0.56, 0.52), uSunColor * 0.72, 0.34);
+        waterBody += causticTint * caustic * (shoreMask * 0.84 + 0.14);
+
+        // Subtle sunlit turquoise subsurface glow through wave crests
+        float crestScatter = pow(clamp(dot(V, normalize(-L + N * 0.45)), 0.0, 1.0), 3.0) * vWaveCrest;
+        waterBody += vec3(0.08, 0.44, 0.46) * crestScatter * 0.38;
 
         // Fresnel sky & horizon reflection (lightweight stylized water reflection)
         float ndotv = clamp(dot(N, V), 0.0, 1.0);
-        float fresnel = pow(1.0 - ndotv, 3.6);
+        float fresnel = pow(1.0 - ndotv, 3.8);
         vec3 R = reflect(-V, N);
-        vec3 skyRefl = mix(uHorizonColor, uSkyColor, clamp(R.y * 1.45 + 0.1, 0.0, 1.0));
-        vec3 color = mix(waterBody, skyRefl, clamp(fresnel * 0.78 + 0.08, 0.0, 0.86));
+        vec3 skyRefl = mix(uHorizonColor, uSkyColor, clamp(R.y * 1.45 + 0.12, 0.0, 1.0));
+        vec3 color = mix(waterBody, skyRefl, clamp(fresnel * 0.74 + 0.06, 0.0, 0.82));
 
-        // Sun specular reflection glitter path on wave crests
+        // Crisp dancing sun specular sparkle trail across sunlit wave facets
         vec3 H = normalize(L + V);
-        float specTight = pow(max(dot(N, H), 0.0), 110.0) * 1.35;
-        float specBroad = pow(max(dot(N, H), 0.0), 18.0) * 0.24;
-        color += uSunColor * (specTight + specBroad);
+        float ndoth = max(dot(N, H), 0.0);
+        float glitterMask = smoothstep(0.52, 0.86, nA * 0.55 + nB * 0.65);
+        float specSparkle = pow(ndoth, 220.0) * (1.25 + glitterMask * 1.7);
+        float specTight = pow(ndoth, 76.0) * 0.62;
+        float specBroad = pow(ndoth, 18.0) * 0.24;
+        color += uSunColor * (specSparkle + specTight + specBroad);
 
-        // Soft foam glints on high wave crests & near shallow coast
-        float crestFoam = smoothstep(0.74, 0.94, vWaveCrest * 0.65 + ripple * 0.55);
-        color = mix(color, vec3(0.92, 0.98, 1.0), crestFoam * (0.22 + shoreMask * 0.32));
+        // Softer lace-like foam glints near shallow coast & on high wave crests
+        float shoreBand = smoothstep(0.18, 0.88, shoreMask);
+        float shoreLace = smoothstep(0.58, 0.86, ripple * 0.82 + sin(radial * 0.52 - uTime * 2.1) * 0.16 + 0.14);
+        float crestFoam = smoothstep(0.76, 0.95, vWaveCrest * 0.62 + ripple * 0.54);
+        float foamAmt = clamp(crestFoam * (0.18 + shoreMask * 0.24) + shoreLace * shoreBand * 0.34, 0.0, 0.56);
+        vec3 foamTint = mix(vec3(0.92, 0.98, 1.0), uSunColor, 0.18);
+        color = mix(color, foamTint, foamAmt);
 
         // Exponential distance fog matching scene.fog
         float viewDist = length(cameraPosition - vWorldPos);
@@ -563,7 +596,7 @@ export function createOceanWaterMaterial(
 
 // ============================================================================
 // CUSTOM GLSL ATMOSPHERIC SKY DOME SHADER
-// (Sun Disc + Mie Scattering Halo + Horizon Mist + Soft Procedural Cloud Bands)
+// (Golden-Amber Sun Corona + Scattering + Dual Cloud Layers + Golden Horizon Mist)
 // ============================================================================
 
 export interface AtmosphericSkyUniforms {
@@ -586,7 +619,9 @@ export function createAtmosphericSkyMaterial(
       uMidSkyColor: uniforms.uMidSkyColor,
       uHorizonColor: uniforms.uHorizonColor,
       uOpacity: uniforms.uOpacity,
-      uSunColor: { value: new THREE.Color(0xfff5d6) },
+      uSunColor: { value: new THREE.Color(0xfff2c6) },
+      uAmberCorona: { value: new THREE.Color(0xffbe6b) },
+      uHorizonMist: { value: new THREE.Color(0xfce6bd) },
     },
     vertexShader: `
       varying vec3 vDir;
@@ -602,6 +637,8 @@ export function createAtmosphericSkyMaterial(
       uniform vec3 uMidSkyColor;
       uniform vec3 uHorizonColor;
       uniform vec3 uSunColor;
+      uniform vec3 uAmberCorona;
+      uniform vec3 uHorizonMist;
       uniform float uOpacity;
 
       varying vec3 vDir;
@@ -636,29 +673,57 @@ export function createAtmosphericSkyMaterial(
         vec3 dir = normalize(vDir);
         float h = clamp(dir.y, 0.0, 1.0);
 
-        // Smooth 3-band atmospheric sky gradient
-        vec3 sky = mix(uHorizonColor, uMidSkyColor, smoothstep(0.0, 0.24, h));
-        sky = mix(sky, uZenithColor, smoothstep(0.18, 0.72, h));
+        // Rich painterly 3-band storybook sky gradient
+        vec3 richZenith = uZenithColor * vec3(0.90, 0.95, 1.08);
+        vec3 sky = mix(uHorizonColor, uMidSkyColor, smoothstep(0.0, 0.26, h));
+        sky = mix(sky, richZenith, smoothstep(0.18, 0.78, h));
 
-        // Mie scattering halo & crisp warm sun disc
+        // Warmer golden-amber sun corona, atmospheric Mie scattering & luminous sun disc
         vec3 sunDir = normalize(uSunDir);
         float sunDot = max(dot(dir, sunDir), 0.0);
-        float mieGlow = pow(sunDot, 7.0) * 0.34 + pow(sunDot, 42.0) * 0.45;
-        float sunDisc = smoothstep(0.9965, 0.9992, sunDot);
-        sky += uSunColor * (mieGlow + sunDisc * 1.15);
+        float scatterBroad = pow(sunDot, 3.0) * (0.22 + (1.0 - h) * 0.24);
+        float amberCorona = pow(sunDot, 11.0) * 0.42;
+        float innerHalo = pow(sunDot, 56.0) * 0.52;
+        float sunDisc = smoothstep(0.9962, 0.9990, sunDot);
+        sky += uAmberCorona * (scatterBroad + amberCorona);
+        sky += uSunColor * (innerHalo + sunDisc * 1.18);
 
-        // Soft procedural storybook cloud wisps high across the sky dome
-        if (dir.y > 0.04) {
-          vec2 cloudUv = dir.xz / (dir.y + 0.24) * 1.15 + vec2(uTime * 0.014, uTime * 0.008);
-          float c = fbmCloud(cloudUv);
-          float cloudMask = smoothstep(0.46, 0.78, c) * smoothstep(0.04, 0.22, dir.y) * (1.0 - smoothstep(0.7, 0.96, dir.y));
-          vec3 cloudCol = mix(vec3(0.97, 0.98, 1.0), uSunColor, pow(sunDot, 3.0) * 0.48);
-          sky = mix(sky, cloudCol, cloudMask * 0.58);
+        // Two-layer drifting soft procedural storybook clouds
+        if (dir.y > 0.03) {
+          float horizonFade = smoothstep(0.03, 0.20, dir.y);
+          float zenithFade = 1.0 - smoothstep(0.76, 0.98, dir.y);
+
+          // Upper layer: high-altitude wispy sunlit cirrus streaks
+          vec2 cirrusUv = (dir.xz / (dir.y + 0.34)) * vec2(0.85, 1.95) + vec2(uTime * 0.006, -uTime * 0.003);
+          float cHigh = noise2(cirrusUv) * 0.65 + noise2(cirrusUv * 2.15 + vec2(4.2, 1.9)) * 0.35;
+          float cirrusMask = smoothstep(0.52, 0.84, cHigh) * smoothstep(0.10, 0.30, dir.y) * zenithFade;
+          vec3 cirrusCol = mix(vec3(0.96, 0.97, 1.0), uSunColor, 0.35 + pow(sunDot, 2.5) * 0.45);
+          sky = mix(sky, cirrusCol, cirrusMask * 0.34);
+
+          // Lower layer: sunlit golden-rimmed storybook cloud wisps with soft cool undersides
+          vec2 cloudUv = (dir.xz / (dir.y + 0.22)) * 1.18 + vec2(uTime * 0.015, uTime * 0.009);
+          float cLow = fbmCloud(cloudUv);
+          vec2 sunStep = sunDir.xz * 0.14;
+          float cSunSample = noise2(cloudUv + sunStep) * 0.6 + noise2((cloudUv + sunStep) * 2.04 + vec2(3.1, 1.7)) * 0.4;
+          float cloudMask = smoothstep(0.45, 0.76, cLow) * horizonFade * (1.0 - smoothstep(0.68, 0.95, dir.y));
+          float litEdge = clamp((cLow - cSunSample) * 2.4 + 0.52 + pow(sunDot, 2.2) * 0.45, 0.0, 1.0);
+          vec3 cloudShadow = mix(uMidSkyColor * vec3(0.76, 0.80, 0.92), vec3(0.78, 0.82, 0.92), 0.35);
+          vec3 cloudLit = mix(vec3(1.0, 0.98, 0.93), uAmberCorona * 1.12, pow(sunDot, 2.0) * 0.55);
+          vec3 cloudCol = mix(cloudShadow, cloudLit, smoothstep(0.15, 0.88, litEdge));
+          float rimBand = smoothstep(0.42, 0.56, cLow) * (1.0 - smoothstep(0.56, 0.72, cLow));
+          cloudCol += uSunColor * rimBand * (0.28 + pow(sunDot, 3.0) * 0.52);
+          sky = mix(sky, cloudCol, cloudMask * 0.66);
         }
 
-        // Warm horizon atmospheric haze band
-        float horizonGlow = pow(1.0 - h, 6.0);
-        sky = mix(sky, uHorizonColor * 1.04, horizonGlow * 0.48);
+        // Creamy golden-mist horizon band blending seamlessly into distance fog
+        float horizonLum = dot(uHorizonColor, vec3(0.299, 0.587, 0.114));
+        float dayFactor = smoothstep(0.22, 0.65, horizonLum);
+        vec3 warmMist = mix(uHorizonColor, uHorizonMist, 0.44 * dayFactor);
+        warmMist = mix(warmMist, uAmberCorona * 1.04, pow(sunDot, 2.5) * 0.32 * dayFactor);
+        float mistBand = pow(1.0 - h, 4.5);
+        sky = mix(sky, warmMist, mistBand * 0.56);
+        float fogSeam = smoothstep(0.06, 0.0, h);
+        sky = mix(sky, uHorizonColor, fogSeam * 0.65);
 
         gl_FragColor = vec4(sky, uOpacity);
       }
@@ -707,15 +772,48 @@ export function createVolumetricShaftMaterial(
       varying vec3 vNormalView;
       varying vec3 vViewDir;
 
+      float hash2(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+      }
+
+      float dustMoteLayer(vec2 uv, vec2 scale, vec2 velocity, float time) {
+        vec2 p = uv * scale + velocity * time;
+        vec2 cell = floor(p);
+        cell.x = mod(cell.x, scale.x);
+        vec2 f = fract(p);
+        float rnd = hash2(cell);
+        vec2 center = vec2(
+          0.24 + 0.52 * fract(rnd * 13.7),
+          0.24 + 0.52 * fract(rnd * 29.3)
+        );
+        center += vec2(sin(time * 0.85 + rnd * 6.283), cos(time * 0.65 + rnd * 9.425)) * 0.14;
+        float dist = length(f - center);
+        float twinkle = 0.52 + 0.48 * sin(time * (1.7 + rnd * 2.1) + rnd * 12.566);
+        float moteMask = step(0.56, rnd);
+        return smoothstep(0.19, 0.025, dist) * twinkle * moteMask;
+      }
+
       void main() {
         // Soft vertical fade at both ends so the beam never shows hard cone caps
-        float verticalFade = smoothstep(0.0, 0.34, vUv.y) * (1.0 - smoothstep(0.65, 1.0, vUv.y));
+        float verticalFade = smoothstep(0.0, 0.34, vUv.y) * (1.0 - smoothstep(0.62, 1.0, vUv.y));
         // Soft cylindrical edge falloff using view-angle Fresnel
-        float edgeSoft = pow(abs(dot(normalize(vNormalView), normalize(vViewDir))), 1.55);
-        // Gentle drifting sun-mote shimmer bands
-        float shimmer = 0.82 + 0.18 * sin(vUv.x * 18.84 + uTime * 0.7) * cos(vUv.y * 9.0 - uTime * 0.45);
-        float alpha = verticalFade * edgeSoft * shimmer * uOpacity;
-        gl_FragColor = vec4(uColor, alpha);
+        float edgeSoft = pow(abs(dot(normalize(vNormalView), normalize(vViewDir))), 1.48);
+
+        // Dreamy drifting sun-curtain ribbons along the god ray
+        float curtainA = 0.5 + 0.5 * sin(vUv.x * 18.84 + uTime * 0.55 + vUv.y * 2.4);
+        float curtainB = 0.5 + 0.5 * cos(vUv.x * 31.41 - uTime * 0.38 - vUv.y * 4.5);
+        float shimmer = 0.76 + 0.24 * (curtainA * 0.62 + curtainB * 0.38);
+
+        // Two-layer lazily drifting luminous dust motes suspended in the sunbeam
+        float motesA = dustMoteLayer(vUv, vec2(12.0, 18.0), vec2(0.08, -0.14), uTime);
+        float motesB = dustMoteLayer(vUv + vec2(0.37, 0.19), vec2(20.0, 28.0), vec2(-0.06, -0.09), uTime);
+        float motes = clamp(motesA * 0.85 + motesB * 0.65, 0.0, 1.0);
+
+        // Warmer sunlit core tint + glowing dust-mote sparkle boost
+        vec3 warmCore = mix(uColor, vec3(1.0, 0.94, 0.72), 0.28);
+        vec3 finalCol = mix(uColor, warmCore, edgeSoft * 0.65) + warmCore * motes * 0.78;
+        float alpha = verticalFade * edgeSoft * (shimmer + motes * 0.72) * uOpacity;
+        gl_FragColor = vec4(finalCol, clamp(alpha, 0.0, 0.85));
       }
     `,
     transparent: true,
