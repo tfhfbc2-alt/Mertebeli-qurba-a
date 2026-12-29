@@ -55,15 +55,25 @@ function createOverhangingBranchSupport(
   branchMesh.castShadow = true;
   g.add(branchMesh);
 
-  // Leafy canopy crown perched above the cliffside crook
-  const crown = new THREE.Mesh(new THREE.DodecahedronGeometry(1.65, 0), mats.leafCanopy);
-  crown.scale.set(1.25, 0.78, 1.15);
+  // Multi-lobe mossy leafy canopy cluster perched above the cliffside crook
+  const crown = new THREE.Mesh(new THREE.DodecahedronGeometry(1.75, 0), mats.leafCanopy);
+  crown.scale.set(1.3, 0.8, 1.18);
   crown.position.set(p1.x, p1.y + 0.65, p1.z);
   crown.castShadow = true;
+  crown.receiveShadow = true;
   g.add(crown);
 
-  const tuft = new THREE.Mesh(new THREE.DodecahedronGeometry(0.95, 0), mats.leafBright);
-  tuft.position.set(p2.x, p2.y + 0.45, p2.z);
+  const crownSide = new THREE.Mesh(new THREE.DodecahedronGeometry(1.22, 0), mats.leafBright);
+  crownSide.scale.set(1.15, 0.72, 1.05);
+  crownSide.position.set(p1.x + (ringPos.x - anchorX) * 0.14, p1.y + 0.95, p1.z + (ringPos.z - anchorZ) * 0.12);
+  crownSide.rotation.set(0.3, 0.9, 0.2);
+  g.add(crownSide);
+
+  const tuft = new THREE.Mesh(new THREE.DodecahedronGeometry(1.12, 0), mats.leafBright);
+  tuft.scale.set(1.2, 0.68, 1.08);
+  tuft.position.set(p2.x, p2.y + 0.42, p2.z);
+  tuft.rotation.set(0.2, 0.6, -0.15);
+  tuft.castShadow = true;
   g.add(tuft);
 
   // Braided vertical vine rope connecting branch tip cleanly into the grapple wreath top knot
@@ -236,9 +246,29 @@ export function buildChapter2Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
   });
 
   const rottedPillarPos = new THREE.Vector3(-53.4 + CH2_SHIFT.x, deckY + 2.05, -52.9 + CH2_SHIFT.z);
-  const rottedPillar = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.55, 4.2, 6), mats.bark);
+  const rottedPillar = new THREE.Group();
   rottedPillar.position.copy(rottedPillarPos);
-  rottedPillar.castShadow = true;
+  const rottedShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.56, 4.2, 6), mats.bark);
+  rottedShaft.castShadow = true;
+  rottedShaft.receiveShadow = true;
+  rottedPillar.add(rottedShaft);
+  const crackMat = new THREE.MeshStandardMaterial({
+    color: 0xffb347,
+    emissive: 0xd97316,
+    emissiveIntensity: 0.72,
+    roughness: 0.48,
+  });
+  for (const [cy, cr, rz] of [
+    [-0.55, 0.53, 0.16],
+    [0.25, 0.49, -0.18],
+    [1.05, 0.45, 0.12],
+  ] as ReadonlyArray<[number, number, number]>) {
+    const band = new THREE.Mesh(new THREE.TorusGeometry(cr, 0.065, 6, 12), crackMat);
+    band.rotation.set(Math.PI / 2 + rz, 0, rz);
+    band.position.y = cy;
+    rottedPillar.add(band);
+  }
+  rottedPillar.rotation.z = 0.05;
   group.add(rottedPillar);
 
   const bridgePivot = new THREE.Group();

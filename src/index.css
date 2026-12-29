@@ -64,10 +64,31 @@
 @media (max-width: 960px), (max-height: 520px), (pointer: coarse) {
   .touch-controls-bar {
     display: flex;
+    padding-left: max(2.85rem, calc(env(safe-area-inset-left) + 1.5rem));
+    padding-right: max(2.85rem, calc(env(safe-area-inset-right) + 1.5rem));
+    padding-bottom: max(1.65rem, calc(env(safe-area-inset-bottom) + 0.9rem));
   }
 
   .desktop-controls-hint {
     display: none;
+  }
+}
+
+@media (max-height: 360px) {
+  .touch-controls-bar {
+    padding-left: max(1.75rem, calc(env(safe-area-inset-left) + 1rem));
+    padding-right: max(1.75rem, calc(env(safe-area-inset-right) + 1rem));
+    padding-bottom: max(0.85rem, calc(env(safe-area-inset-bottom) + 0.45rem));
+  }
+
+  .mobile-action-cluster {
+    transform: scale(0.88);
+    transform-origin: bottom right;
+  }
+
+  .mobile-joystick {
+    transform: scale(0.9);
+    transform-origin: bottom left;
   }
 }
 

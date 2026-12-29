@@ -471,7 +471,7 @@ export const GameHud: React.FC<GameHudProps> = ({
 
       {/* Top HUD corners */}
       {!portraitWarning && (
-      <div className="fixed top-0 left-0 right-0 flex items-start justify-between p-2 md:p-4 gap-2">
+      <div className="fixed top-0 left-0 right-0 flex items-start justify-between pt-2 md:pt-4 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] gap-2">
         {/* Top-left: Vitality + Zone */}
         <div className="flex flex-col gap-0.5 min-w-0">
           <div
@@ -670,9 +670,9 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
       )}
 
-      {/* Touch / Mobile controls bar */}
+      {/* Touch / Mobile controls bar — ergonomically inset from corners in natural thumb arc */}
       {hud.phase === 'playing' && !hud.cinematicActive && !portraitWarning && (
-        <div className="touch-controls-bar fixed inset-x-0 bottom-0 px-3 pb-2.5 items-end justify-between pointer-events-none">
+        <div className="touch-controls-bar fixed inset-x-0 bottom-0 items-end justify-between pointer-events-none">
           <div
             ref={stickRef}
             data-testid="mobile-joystick"
@@ -680,16 +680,37 @@ export const GameHud: React.FC<GameHudProps> = ({
             onPointerMove={handleStickMove}
             onPointerUp={handleStickUp}
             onPointerCancel={handleStickUp}
-            className="pointer-events-auto relative w-24 h-24 rounded-full bg-[#12221e]/80 border-2 border-[#4c7564] flex items-center justify-center touch-none"
+            className="mobile-joystick pointer-events-auto relative w-[104px] h-[104px] rounded-full bg-[#10201c]/78 border-2 border-[#5b8774]/85 shadow-[0_6px_22px_rgba(4,12,10,0.52)] flex items-center justify-center touch-none"
             aria-label="Hərəkət joystiki"
           >
+            {/* Subtle cardinal thumb-guide ring & ticks */}
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-2.5 rounded-full border border-[#84b89f]/22"
+            />
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute top-1.5 left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-[#a8d4bc]/45"
+            />
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute bottom-1.5 left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-[#a8d4bc]/45"
+            />
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute left-1.5 top-1/2 -translate-y-1/2 w-1 h-1 rounded-full bg-[#a8d4bc]/45"
+            />
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 w-1 h-1 rounded-full bg-[#a8d4bc]/45"
+            />
             <div
-              className="w-10 h-10 rounded-full bg-[#5c9469] border-2 border-[#cde8c7] shadow"
+              className="w-11 h-11 rounded-full bg-[#5c9469]/95 border-2 border-[#d4eed0] shadow-[0_2px_10px_rgba(0,0,0,0.45)]"
               style={{ transform: `translate(${knobOffset.x}px, ${knobOffset.y}px)` }}
             />
           </div>
 
-          <div className="pointer-events-auto flex items-end gap-2">
+          <div className="mobile-action-cluster pointer-events-auto relative w-[184px] h-[118px] shrink-0">
             <button
               type="button"
               onPointerDown={handleSquashDown}
@@ -698,10 +719,10 @@ export const GameHud: React.FC<GameHudProps> = ({
               onPointerCancel={handleSquashRelease}
               onLostPointerCapture={handleSquashRelease}
               aria-pressed={hud.isSquashed}
-              className={`touch-none w-12 h-12 rounded-full border-2 text-[11px] font-bold active:scale-95 transition-all ${
+              className={`absolute left-2 bottom-0 touch-none w-[52px] h-[52px] rounded-full border-2 text-[11px] font-bold shadow-[0_5px_16px_rgba(4,12,10,0.52)] active:scale-95 transition-all ${
                 hud.isSquashed
                   ? 'bg-[#54a664] border-[#dcffbe] text-[#0e1f14] ring-2 ring-[#a8eb86]/75 shadow-[0_0_14px_rgba(130,224,116,0.7)] scale-95'
-                  : 'bg-[#2a4a38]/92 border-[#75b085] text-[#eef6ec]'
+                  : 'bg-[#2a4a38]/90 border-[#75b085] text-[#eef6ec]'
               }`}
             >
               Sıxıl
@@ -717,7 +738,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               onPointerMove={(e) => e.stopPropagation()}
               onPointerUp={(e) => e.stopPropagation()}
               onPointerCancel={(e) => e.stopPropagation()}
-              className={`touch-none relative w-13 h-13 rounded-full border-2 text-xs font-bold active:scale-95 transition-all ${
+              className={`absolute right-[68px] bottom-[38px] touch-none w-[60px] h-[60px] rounded-full border-2 text-xs font-bold shadow-[0_5px_18px_rgba(4,12,10,0.55)] active:scale-95 transition-all ${
                 hud.targetLabelAz
                   ? 'tongue-lock-pulse bg-[#de4782] border-[#ffe399] text-[#ffffff] ring-2 ring-[#ff9ec4]/85'
                   : 'bg-[#b53f6c]/92 border-[#f79ec0] text-[#fff2f7]'
@@ -740,7 +761,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               onPointerCancel={handleJumpRelease}
               onLostPointerCapture={handleJumpRelease}
               aria-pressed={hud.isGliding}
-              className={`touch-none w-14 h-14 rounded-full border-2 text-[10px] leading-tight font-bold active:scale-95 px-1 transition-all ${
+              className={`absolute right-0 bottom-1.5 touch-none w-[68px] h-[68px] rounded-full border-2 text-[11px] leading-tight font-bold shadow-[0_6px_20px_rgba(4,12,10,0.58)] active:scale-95 px-1 transition-all ${
                 hud.isGliding
                   ? 'bg-[#f8c94e] border-[#fff7c9] text-[#141f1b] ring-2 ring-[#ffe484]/90 shadow-[0_0_18px_rgba(255,220,115,0.9)] scale-105'
                   : 'bg-[#e09128]/94 border-[#ffe099] text-[#141f1b]'

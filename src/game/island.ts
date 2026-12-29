@@ -120,6 +120,29 @@ function createWaterfallFlowTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+function createSoftRadialTexture(
+  innerHex: string,
+  midHex: string,
+  innerStop = 0.25,
+  midStop = 0.62,
+): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d')!;
+  const grad = ctx.createRadialGradient(64, 64, 2, 64, 64, 64);
+  grad.addColorStop(0, innerHex);
+  grad.addColorStop(innerStop, innerHex);
+  grad.addColorStop(midStop, midHex);
+  grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 function createWoodenSignTexture(labelAz: string, accentHex: string): THREE.CanvasTexture {
   const c = document.createElement('canvas');
   c.width = 512;
@@ -1272,22 +1295,26 @@ export function buildUnifiedIsland(
     group.add(sheet);
   }
 
+  const plungeFoamTex = trackTex(
+    createSoftRadialTexture('rgba(235, 251, 255, 0.85)', 'rgba(182, 240, 255, 0.34)', 0.2, 0.56),
+  );
   const plungeFoamMat = trackMat(
     new THREE.MeshBasicMaterial({
-      color: 0xebfbff,
+      map: plungeFoamTex,
+      color: 0xe8fbff,
       transparent: true,
-      opacity: 0.62,
+      opacity: 0.72,
       depthWrite: false,
     }),
   );
-  const plungeFoamRing = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(4.6, 0.88, 7, 20)), plungeFoamMat);
-  plungeFoamRing.rotation.x = Math.PI / 2;
+  const plungeFoamRing = new THREE.Mesh(trackGeo(new THREE.RingGeometry(2.4, 5.8, 24)), plungeFoamMat);
+  plungeFoamRing.rotation.x = -Math.PI / 2;
   plungeFoamRing.position.set(-35.6 + CH2_SHIFT.x, SEA_LEVEL + 0.14, -47.2 + CH2_SHIFT.z);
   group.add(plungeFoamRing);
 
-  const plungeFoamInner = new THREE.Mesh(trackGeo(new THREE.CircleGeometry(3.8, 16)), plungeFoamMat);
+  const plungeFoamInner = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(7.8, 7.8)), plungeFoamMat);
   plungeFoamInner.rotation.x = -Math.PI / 2;
-  plungeFoamInner.position.set(-35.6 + CH2_SHIFT.x, SEA_LEVEL + 0.11, -47.2 + CH2_SHIFT.z);
+  plungeFoamInner.position.set(-35.6 + CH2_SHIFT.x, SEA_LEVEL + 0.12, -47.2 + CH2_SHIFT.z);
   group.add(plungeFoamInner);
 
   // Chapter 3 cave arch rings framing the open West doorway throat into the cavern
@@ -2172,7 +2199,7 @@ export function buildUnifiedIsland(
     const fx = Math.cos(a) * r;
     const fz = nearHub ? 62 + HUB_SHIFT.z + Math.sin(a) * r : Math.sin(a) * r;
     const fy = getTerrainHeight(fx, fz);
-    if (fy < 2.3 || fy > 22 || isInFloraKeepOut(fx, fz)) {
+    if (fy < 2.3 || fy > 22 || getTerrainNormalTuple(fx, fz)[1] < 0.88 || isInFloraKeepOut(fx, fz)) {
       continue;
     }
     flowers.push({
@@ -2185,20 +2212,20 @@ export function buildUnifiedIsland(
     });
   }
 
-  const stemGeo = trackGeo(new THREE.ConeGeometry(0.32, 0.38, 5));
-  stemGeo.translate(0, 0.16, 0);
-  const blossomGeo = trackGeo(new THREE.DodecahedronGeometry(0.18, 0));
+  const stemGeo = trackGeo(new THREE.CylinderGeometry(0.045, 0.11, 0.42, 5));
+  stemGeo.translate(0, 0.17, 0);
+  const blossomGeo = trackGeo(new THREE.DodecahedronGeometry(0.17, 0));
   blossomGeo.translate(0, 0.42, 0);
-  const stemMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x3f7b3c, roughness: 0.85 }));
-  const blossomMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.52 }));
-  applyFoliageWindAndRimShader(stemMat, shaderTime, 0.12, 0xd8f59a, 0.18);
-  applyFoliageWindAndRimShader(blossomMat, shaderTime, 0.16, 0xfff6cc, 0.25);
+  const stemMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x3b7638, roughness: 0.86 }));
+  const blossomMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.54 }));
+  applyFoliageWindAndRimShader(stemMat, shaderTime, 0.12, 0xd8f59a, 0.16);
+  applyFoliageWindAndRimShader(blossomMat, shaderTime, 0.16, 0xfff6cc, 0.22);
 
   const flowerStemsInst = new THREE.InstancedMesh(stemGeo, stemMat, flowers.length);
   const flowerHeadsInst = new THREE.InstancedMesh(blossomGeo, blossomMat, flowers.length);
   for (let i = 0; i < flowers.length; i++) {
     const f = flowers[i];
-    dummy.position.set(f.x, f.y - 0.03, f.z);
+    dummy.position.set(f.x, f.y - 0.08, f.z);
     dummy.rotation.set(0, f.rotY, 0);
     dummy.scale.setScalar(f.scale);
     dummy.updateMatrix();
@@ -2213,35 +2240,35 @@ export function buildUnifiedIsland(
   flowerHeadsInst.computeBoundingSphere();
   group.add(flowerStemsInst, flowerHeadsInst);
 
-  // Fern tufts along meadow & trail edges
+  // Fern tufts along meadow & trail edges (skip steep cliff walls)
   const ferns: FloraNode[] = [];
-  for (let i = 0; i < 1400 && ferns.length < 240; i++) {
+  for (let i = 0; i < 1800 && ferns.length < 240; i++) {
     const a = rand() * Math.PI * 2;
     const r = 18 + Math.sqrt(rand()) * 144;
     const fx = Math.cos(a) * r;
     const fz = Math.sin(a) * r;
     const fy = getTerrainHeight(fx, fz);
-    if (fy < 2.2 || fy > 24 || isInFloraKeepOut(fx, fz)) {
+    if (fy < 2.2 || fy > 24 || getTerrainNormalTuple(fx, fz)[1] < 0.89 || isInFloraKeepOut(fx, fz)) {
       continue;
     }
     ferns.push({
       x: fx,
       y: fy,
       z: fz,
-      scale: 0.78 + rand() * 0.9,
+      scale: 0.72 + rand() * 0.8,
       rotY: rand() * Math.PI * 2,
       colorHex: rand() > 0.5 ? 0x3b7a3d : 0x529146,
     });
   }
-  const fernGeo = trackGeo(new THREE.ConeGeometry(0.68, 0.55, 6));
-  fernGeo.scale(1.15, 0.65, 1.15);
-  fernGeo.translate(0, 0.18, 0);
+  const fernGeo = trackGeo(new THREE.ConeGeometry(0.54, 0.44, 6));
+  fernGeo.scale(1.12, 0.62, 1.12);
+  fernGeo.translate(0, 0.14, 0);
   const fernMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.84 }));
-  applyFoliageWindAndRimShader(fernMat, shaderTime, 0.14, 0xdcf79e, 0.22);
+  applyFoliageWindAndRimShader(fernMat, shaderTime, 0.14, 0xdcf79e, 0.2);
   const fernsInst = new THREE.InstancedMesh(fernGeo, fernMat, ferns.length);
   for (let i = 0; i < ferns.length; i++) {
     const f = ferns[i];
-    dummy.position.set(f.x, f.y - 0.04, f.z);
+    dummy.position.set(f.x, f.y - 0.12, f.z);
     dummy.rotation.set(0, f.rotY, 0);
     dummy.scale.setScalar(f.scale);
     dummy.updateMatrix();
@@ -2649,25 +2676,29 @@ export function buildUnifiedIsland(
     group.add(beam);
   }
 
-  // Low-lying soft volumetric valley mist banks over canyon & coastal coves
-  const valleyMistGeo = trackGeo(new THREE.CircleGeometry(1, 14));
+  // Low-lying soft volumetric valley mist banks over canyon & coastal coves (soft radial falloff)
+  const valleyMistGeo = trackGeo(new THREE.PlaneGeometry(2, 2));
   valleyMistGeo.rotateX(-Math.PI / 2);
+  const valleyMistTex = trackTex(
+    createSoftRadialTexture('rgba(218, 240, 248, 0.42)', 'rgba(186, 224, 240, 0.14)', 0.12, 0.52),
+  );
   const valleyMistMat = trackMat(
     new THREE.MeshBasicMaterial({
-      color: 0xe8f6ff,
+      map: valleyMistTex,
+      color: 0xe6f4fb,
       transparent: true,
-      opacity: 0.14,
+      opacity: 0.45,
       depthWrite: false,
     }),
   );
   const valleyMistNodes: Array<{ mesh: THREE.Mesh; bx: number; bz: number; phase: number; radius: number }> = [];
   const mistCoords: ReadonlyArray<[number, number, number, number]> = [
-    [-35 + CH2_SHIFT.x, 3.2, -46 + CH2_SHIFT.z, 18],
-    [-46 + CH2_SHIFT.x, 2.8, -56 + CH2_SHIFT.z, 16],
-    [-65 + CH1_SHIFT.x, 4.6, 14 + CH1_SHIFT.z, 14],
-    [120, 3.8, -45, 22],
-    [-125, 3.4, 75, 20],
-    [35, 3.5, 138, 18],
+    [-35 + CH2_SHIFT.x, 1.05, -46 + CH2_SHIFT.z, 17],
+    [-46 + CH2_SHIFT.x, 0.85, -56 + CH2_SHIFT.z, 14],
+    [-65 + CH1_SHIFT.x, 4.4, 14 + CH1_SHIFT.z, 13],
+    [120, 2.2, -45, 22],
+    [-125, 2.1, 75, 20],
+    [35, 2.2, 138, 18],
   ];
   for (let i = 0; i < mistCoords.length; i++) {
     const [mx, my, mz, rad] = mistCoords[i];
@@ -2760,7 +2791,7 @@ export function buildUnifiedIsland(
     if (gy < SEA_LEVEL + 1.0 || gy > 27) return false;
 
     const [nx, ny, nz] = getTerrainNormalTuple(gx, gz);
-    if (ny < 0.78) return false;
+    if (ny < 0.88) return false;
 
     const nBiome = valueNoise2D(gx * 0.068 + 11.4, gz * 0.068 - 7.2);
     const nPatch = valueNoise2D(gx * 0.21 - 4.1, gz * 0.21 + 9.6);
@@ -2775,7 +2806,7 @@ export function buildUnifiedIsland(
     const edgeScale = pm >= 0.03 && pm <= 0.32 ? 1.08 : 1.0;
     grassPlacements.push({
       x: gx,
-      y: gy - 0.03,
+      y: gy - 0.1,
       z: gz,
       nx,
       ny,
@@ -3236,14 +3267,14 @@ export function buildUnifiedIsland(
   if (pollenInst.instanceColor) pollenInst.instanceColor.needsUpdate = true;
   group.add(pollenInst);
 
-  // Chapter 2 Waterfall Luminous Mist Spray Puffs (28 soft billowing clouds at plunge pool)
+  // Chapter 2 Waterfall Luminous Mist Spray Puffs (28 soft translucent mist plumes at plunge pool)
   const waterfallSprayCount = 28;
-  const waterfallSprayGeo = trackGeo(new THREE.IcosahedronGeometry(0.75, 1));
+  const waterfallSprayGeo = trackGeo(new THREE.IcosahedronGeometry(0.68, 1));
   const waterfallSprayMat = trackMat(
     new THREE.MeshBasicMaterial({
-      color: 0xe8fbff,
+      color: 0xdff8ff,
       transparent: true,
-      opacity: 0.34,
+      opacity: 0.14,
       depthWrite: false,
     }),
   );
