@@ -415,9 +415,9 @@ export function buildChapter4Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
       if (id === 'c4_volcano_plug' && !finalBeaconLit) {
         finalBeaconLit = true;
         plugMesh.visible = false;
+        beaconRig.setLit(true);
         beaconRig.coreMat.color.setHex(0xfff09e);
         beaconRig.coreMat.emissiveIntensity = 2.6;
-        beaconRig.beamMesh.visible = true;
         return {
           message: 'Final Mayakı oyandı — meşənin işığı qayıtdı!',
           victoryTriggered: true,
@@ -562,16 +562,14 @@ export function buildChapter4Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
         steamPlatform.active = false;
       }
 
-      if (finalBeaconLit) {
-        beaconRig.coreMesh.rotation.y = elapsed * 2;
-      }
+      beaconRig.update(elapsed, finalBeaconLit);
     },
     forceIgniteFinalBeacon: () => {
       finalBeaconLit = true;
       plugMesh.visible = false;
+      beaconRig.setLit(true);
       beaconRig.coreMat.color.setHex(0xffec99);
       beaconRig.coreMat.emissiveIntensity = 2.6;
-      beaconRig.beamMesh.visible = true;
     },
     forceOpenSeal: () => {
       sealGate.position.y = sealOpenY;
@@ -606,9 +604,7 @@ export function buildChapter4Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
       steamPlatform.active = false;
       finalBeaconLit = false;
       plugMesh.visible = true;
-      beaconRig.coreMat.color.setHex(0x556452);
-      beaconRig.coreMat.emissiveIntensity = 0.06;
-      beaconRig.beamMesh.visible = false;
+      beaconRig.setLit(false);
     },
   };
 }

@@ -378,9 +378,7 @@ export function buildChapter3Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
     igniteLantern: () => {
       if (lanternLit) return false;
       lanternLit = true;
-      lanternRig.coreMat.color.setHex(0xffe484);
-      lanternRig.coreMat.emissiveIntensity = 2;
-      lanternRig.beamMesh.visible = true;
+      lanternRig.setLit(true);
       exitTrail.visible = true;
       return true;
     },
@@ -416,9 +414,7 @@ export function buildChapter3Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
       const targetDoorY = doorOpened ? doorOpenY : doorClosedY;
       stoneDoor.position.y = THREE.MathUtils.damp(stoneDoor.position.y, targetDoorY, 4.5, dt);
 
-      if (lanternLit) {
-        lanternRig.coreMesh.rotation.y = elapsed * 1.6;
-      }
+      lanternRig.update(elapsed, lanternLit);
     },
     reset: () => {
       pillarSteps = [0, 1, 1];
@@ -426,9 +422,7 @@ export function buildChapter3Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
       doorPlatform.active = true;
       stoneDoor.position.y = doorClosedY;
       lanternLit = false;
-      lanternRig.coreMat.color.setHex(0x556452);
-      lanternRig.coreMat.emissiveIntensity = 0.06;
-      lanternRig.beamMesh.visible = false;
+      lanternRig.setLit(false);
       exitTrail.visible = false;
     },
   };

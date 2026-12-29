@@ -5,6 +5,7 @@ import {
   createCheckpointStone,
   createGlowingBug,
   createStylizedTree,
+  type AncientLanternRig,
 } from '../props';
 import { HUB_SHIFT, LANDMARKS, getTerrainHeight } from '../terrain';
 import type { BugCollectible, CheckpointData, PlatformBox } from '../types';
@@ -20,6 +21,7 @@ export interface HubController {
     coreMat: THREE.MeshStandardMaterial;
     beamMesh: THREE.Mesh;
     coreMesh: THREE.Mesh;
+    rig: AncientLanternRig;
   }>;
   update: (
     dt: number,
@@ -706,6 +708,7 @@ export function buildHubZone(scene: THREE.Scene, mats: MaterialLibrary): HubCont
       coreMat: rig.coreMat,
       beamMesh: rig.beamMesh,
       coreMesh: rig.coreMesh,
+      rig,
     });
   }
 
@@ -928,12 +931,7 @@ export function buildHubZone(scene: THREE.Scene, mats: MaterialLibrary): HubCont
 
       monumentLanterns.forEach((ml, idx) => {
         const lit = lanternsLit[idx] || finalBeaconLit;
-        ml.coreMat.color.setHex(lit ? 0xffe484 : 0x52615f);
-        ml.coreMat.emissiveIntensity = lit ? 1.8 + Math.sin(elapsed * 6 + idx) * 0.25 : 0.06;
-        ml.beamMesh.visible = lit;
-        if (lit) {
-          ml.coreMesh.rotation.y = elapsed * 1.4 + idx;
-        }
+        ml.rig.update(elapsed, lit);
       });
     },
   };

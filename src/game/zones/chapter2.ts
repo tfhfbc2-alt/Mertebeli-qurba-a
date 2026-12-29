@@ -5,6 +5,7 @@ import {
   createCheckpointStone,
   createGlowingBug,
   createGrappleRing,
+  createGroundedGrappleArch,
 } from '../props';
 import { CH2_SHIFT, LANDMARKS, getTerrainHeight } from '../terrain';
 import type { BugCollectible, CheckpointData, PlatformBox, TongueCandidate, Vec3Like } from '../types';
@@ -155,6 +156,30 @@ export function buildChapter2Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
   ring2Mesh.position.copy(ring2Pos);
   group.add(ring2Mesh);
   group.add(createOverhangingBranchSupport(ring2Pos, -56.6 + CH2_SHIFT.x, -50.8 + CH2_SHIFT.z, mats));
+
+  // Grounded stone grapple arch perched cleanly on the level Ch2 canyon overlook rim
+  const archX = -59.8;
+  const archZ = -37.2;
+  const archY = getTerrainHeight(archX, archZ) - 0.12;
+  const entryArchRig = createGroundedGrappleArch(mats);
+  entryArchRig.group.position.set(archX, archY, archZ);
+  entryArchRig.group.rotation.y = Math.atan2(-(ring0Pos.z - archZ), ring0Pos.x - archX);
+  entryArchRig.group.updateMatrixWorld(true);
+  group.add(entryArchRig.group);
+  const entryArchAttachPos = entryArchRig.attachPointLocal
+    .clone()
+    .applyMatrix4(entryArchRig.group.matrixWorld);
+  platforms.push({
+    id: 'c2_entry_arch_base',
+    minX: archX - 1.15,
+    maxX: archX + 1.15,
+    minY: archY - 0.4,
+    maxY: archY + 3.2,
+    minZ: archZ - 1.15,
+    maxZ: archZ + 1.15,
+    kind: 'solid',
+    active: true,
+  });
 
   // Rotating waterwheel + grounded timber trestle frame
   const wheelPos = LANDMARKS.chapter2.waterwheel;
@@ -383,6 +408,7 @@ export function buildChapter2Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
     },
     getTongueCandidates: () => {
       const list: TongueCandidate[] = [
+        { id: 'c2_entry_arch', kind: 'grapple', position: entryArchAttachPos, labelAz: 'Qədim Halqa · Sallan', active: true, range: 14.5 },
         { id: 'c2_ring_0', kind: 'grapple', position: ring0Pos, labelAz: 'Budaq Halqası · Sallan', active: true, range: 15.5 },
         { id: 'c2_ring_1', kind: 'grapple', position: ring1Pos, labelAz: 'Budaq Halqası · Sallan', active: true, range: 15.5 },
         { id: 'c2_ring_2', kind: 'grapple', position: ring2Pos, labelAz: 'Budaq Halqası · Sallan', active: true, range: 15.5 },
@@ -428,9 +454,7 @@ export function buildChapter2Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
     igniteLantern: () => {
       if (lanternLit) return false;
       lanternLit = true;
-      lanternRig.coreMat.color.setHex(0xffe484);
-      lanternRig.coreMat.emissiveIntensity = 2;
-      lanternRig.beamMesh.visible = true;
+      lanternRig.setLit(true);
       vineVisual.visible = true;
       shortcutPlatforms.forEach((p) => {
         p.active = true;
@@ -443,9 +467,8 @@ export function buildChapter2Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
         bridgeAngle = Math.min(Math.PI / 2, bridgeAngle + dt * 3.2);
         bridgePivot.rotation.x = bridgeAngle;
       }
-      if (lanternLit) {
-        lanternRig.coreMesh.rotation.y = elapsed * 1.6;
-      }
+      entryArchRig.update(elapsed);
+      lanternRig.update(elapsed, lanternLit);
     },
     reset: () => {
       bridgeDropped = false;
@@ -454,9 +477,7 @@ export function buildChapter2Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
       rottedPillar.visible = true;
       droppedBridgePlat.active = false;
       lanternLit = false;
-      lanternRig.coreMat.color.setHex(0x556452);
-      lanternRig.coreMat.emissiveIntensity = 0.06;
-      lanternRig.beamMesh.visible = false;
+      lanternRig.setLit(false);
       vineVisual.visible = false;
       shortcutPlatforms.forEach((p) => {
         p.active = false;

@@ -231,15 +231,132 @@ export function generateSurfaceMaps(opts: SurfaceMapOptions): ProceduralSurfaceM
 }
 
 // ============================================================================
-// PBR SHADER EXTENSIONS: FRESNEL RIM LIGHT & FOLIAGE WIND SWAY
+// SHARED CEL-SHADED TOON GRADIENT MAP & STYLIZED ROCK SHADER (BotW / Short Hike)
+// ============================================================================
+
+export type StylizedSurfaceMaterial = THREE.MeshStandardMaterial | THREE.MeshToonMaterial;
+
+/**
+ * Creates a crisp 3- or 4-band procedural DataTexture gradient map for
+ * THREE.MeshToonMaterial (NearestFilter, no mipmaps) so props, rocks,
+ * volcano basalt, and terrain share one unified cel-shaded aesthetic.
+ */
+export function createToonGradientMap(steps: 3 | 4 = 4): THREE.DataTexture {
+  const bands = steps === 3 ? [86, 174, 255] : [68, 136, 204, 255];
+  const data = new Uint8Array(bands.length * 4);
+  for (let i = 0; i < bands.length; i++) {
+    const v = bands[i];
+    data[i * 4] = v;
+    data[i * 4 + 1] = v;
+    data[i * 4 + 2] = v;
+    data[i * 4 + 3] = 255;
+  }
+  const tex = new THREE.DataTexture(data, bands.length, 1, THREE.RGBAFormat);
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.unpackAlignment = 1;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export interface CelShadedToonOptions {
+  shadowTintHex?: number;
+  sunTintHex?: number;
+  rimColorHex?: number;
+  celStrength?: number;
+  rimStrength?: number;
+}
+
+/**
+ * Applies crisp 4-band BotW / A Short Hike cel-shaded toon lighting wrap + subtle
+ * rim light onto a MeshStandardMaterial (such as volcano basalt & island rock)
+ * while preserving full PBR normal/roughness/AO maps and shadow reception.
+ */
+export function applyCelShadedToonShader(
+  material: THREE.MeshStandardMaterial,
+  opts: CelShadedToonOptions = {},
+): void {
+  const shadowTintHex = opts.shadowTintHex ?? 0xc8d2ea;
+  const sunTintHex = opts.sunTintHex ?? 0xfff4df;
+  const rimColorHex = opts.rimColorHex ?? 0xdde8f8;
+  const celStrength = opts.celStrength ?? 0.62;
+  const rimStrength = opts.rimStrength ?? 0.16;
+
+  const shadowTint = new THREE.Color(shadowTintHex);
+  const sunTint = new THREE.Color(sunTintHex);
+  const rimColor = new THREE.Color(rimColorHex);
+  const sunDir = new THREE.Vector3(34, 42, 24).normalize();
+  const cacheKey = `cel_toon_rock_${shadowTintHex}_${sunTintHex}_${rimColorHex}_${celStrength.toFixed(2)}_${rimStrength.toFixed(2)}`;
+
+  material.customProgramCacheKey = () => cacheKey;
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uCelSunDir = { value: sunDir };
+    shader.uniforms.uCelShadowTint = { value: shadowTint };
+    shader.uniforms.uCelSunTint = { value: sunTint };
+    shader.uniforms.uCelRimColor = { value: rimColor };
+    shader.uniforms.uCelStrength = { value: celStrength };
+    shader.uniforms.uCelRimStrength = { value: rimStrength };
+
+    shader.vertexShader = `varying vec3 vCelWorldNormal;\n` + shader.vertexShader;
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      `
+      #include <begin_vertex>
+      vec3 celObjN = objectNormal;
+      #ifdef USE_INSTANCING
+        celObjN = mat3(instanceMatrix) * celObjN;
+      #endif
+      vCelWorldNormal = normalize(mat3(modelMatrix) * celObjN);
+      `,
+    );
+
+    shader.fragmentShader =
+      `
+      uniform vec3 uCelSunDir;
+      uniform vec3 uCelShadowTint;
+      uniform vec3 uCelSunTint;
+      uniform vec3 uCelRimColor;
+      uniform float uCelStrength;
+      uniform float uCelRimStrength;
+      varying vec3 vCelWorldNormal;
+      ` + shader.fragmentShader;
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <dithering_fragment>',
+      `
+      vec3 celWN = normalize(vCelWorldNormal);
+      float celWrap = dot(celWN, uCelSunDir) * 0.5 + 0.5;
+      float celBand = 0.22
+        + 0.26 * smoothstep(0.22, 0.28, celWrap)
+        + 0.26 * smoothstep(0.48, 0.55, celWrap)
+        + 0.26 * smoothstep(0.73, 0.80, celWrap);
+      vec3 celTint = mix(uCelShadowTint, uCelSunTint, celBand);
+      gl_FragColor.rgb *= mix(vec3(1.0), celTint, uCelStrength);
+      if (uCelRimStrength > 0.001) {
+        vec3 celView = normalize(vViewPosition);
+        float celFres = pow(1.0 - clamp(abs(dot(normalize(normal), celView)), 0.0, 1.0), 3.0);
+        float celUp = smoothstep(-0.15, 0.85, celWN.y);
+        gl_FragColor.rgb += uCelRimColor * celFres * (0.4 + 0.6 * celUp) * uCelRimStrength;
+      }
+      #include <dithering_fragment>
+      `,
+    );
+  };
+  material.needsUpdate = true;
+}
+
+// ============================================================================
+// PBR & TOON SHADER EXTENSIONS: FRESNEL RIM LIGHT & GPU VERTEX WIND SWAY
 // ============================================================================
 
 /**
- * Extends any MeshStandardMaterial with a view-dependent Fresnel rim glow
- * via onBeforeCompile while keeping full Three.js PBR lighting & shadows intact.
+ * Extends any MeshStandardMaterial or MeshToonMaterial with a view-dependent Fresnel
+ * rim glow via onBeforeCompile while keeping full Three.js lighting & shadows intact.
  */
 export function applyFresnelRimShader(
-  material: THREE.MeshStandardMaterial,
+  material: StylizedSurfaceMaterial,
   rimColorHex = 0xfff0c2,
   strength = 0.28,
   power = 3.2,
@@ -271,11 +388,13 @@ export function applyFresnelRimShader(
 }
 
 /**
- * Extends instanced tree foliage / ferns / flowers with gentle world-space GLSL
- * wind sway AND warm sunlit subsurface-scattering / backlit Fresnel leaf glow.
+ * Pure-GPU 60 FPS vertex-shader wind sway for tree canopies, ferns, bushes & flowers
+ * (both instanced and standard meshes; supports MeshStandardMaterial & MeshToonMaterial)
+ * with multi-frequency organic gusts, world-space phase offsets, base-locked quadratic
+ * flex, and warm sunlit subsurface-scattering / backlit Fresnel leaf glow.
  */
 export function applyFoliageWindAndRimShader(
-  material: THREE.MeshStandardMaterial,
+  material: StylizedSurfaceMaterial,
   timeUniform: { value: number },
   windStrength = 0.16,
   rimColorHex = 0xdff59a,
@@ -283,7 +402,7 @@ export function applyFoliageWindAndRimShader(
 ): void {
   const rimColor = new THREE.Color(rimColorHex);
   const sunDir = new THREE.Vector3(28, 48, 22).normalize();
-  const cacheKey = `foliage_wind_sss_${windStrength.toFixed(2)}_${rimColorHex}_${rimStrength.toFixed(2)}`;
+  const cacheKey = `foliage_wind_sss_v2_${windStrength.toFixed(3)}_${rimColorHex}_${rimStrength.toFixed(2)}`;
   material.customProgramCacheKey = () => cacheKey;
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uWindTime = timeUniform;
@@ -306,13 +425,29 @@ export function applyFoliageWindAndRimShader(
         instOrigin = instanceMatrix[3].xyz;
         leafObjN = mat3(instanceMatrix) * leafObjN;
       #endif
+      vec3 windWorldAnchor = (modelMatrix * vec4(instOrigin, 1.0)).xyz;
       vLeafWorldNormal = normalize(mat3(modelMatrix) * leafObjN);
       vLeafHeight = clamp(position.y * 0.28 + 0.5, 0.0, 1.0);
-      float heightFactor = clamp(position.y * 0.22, 0.0, 1.6);
-      float breezePhase = uWindTime * 1.65 + instOrigin.x * 0.11 + instOrigin.z * 0.09 + position.y * 0.4;
-      float gust = sin(breezePhase) * 0.72 + cos(breezePhase * 0.55 + 1.4) * 0.28;
-      transformed.x += gust * uWindStrength * heightFactor;
-      transformed.z += cos(breezePhase * 0.85) * uWindStrength * 0.65 * heightFactor;
+
+      // Base locked at y <= 0, tips flex smoothly upward with quadratic weighting
+      float hNorm = clamp(position.y * 0.22, 0.0, 1.65);
+      float flexWeight = hNorm * (0.62 + 0.38 * min(hNorm, 1.2));
+
+      // Multi-frequency organic island trade-wind gusts + high-freq leaf flutter
+      float swellPhase = uWindTime * 0.72 - windWorldAnchor.x * 0.045 - windWorldAnchor.z * 0.038;
+      float gustEnvelope = 0.68 + 0.32 * sin(swellPhase);
+      float breezePhase = uWindTime * 1.68 + windWorldAnchor.x * 0.12 + windWorldAnchor.z * 0.095 + position.y * 0.36;
+      float flutterPhase = uWindTime * 3.45 + position.x * 1.25 + position.z * 1.05 + windWorldAnchor.x * 0.21;
+
+      float swayX = (sin(breezePhase) * 0.68 + cos(breezePhase * 0.54 + 1.4) * 0.24 + sin(flutterPhase) * 0.08) * gustEnvelope;
+      float swayZ = (cos(breezePhase * 0.86 + 0.5) * 0.64 + sin(breezePhase * 0.43 - 0.8) * 0.26 + cos(flutterPhase * 1.1) * 0.10) * gustEnvelope;
+
+      float dispX = swayX * uWindStrength * flexWeight;
+      float dispZ = swayZ * uWindStrength * 0.72 * flexWeight;
+      transformed.x += dispX;
+      transformed.z += dispZ;
+      // Subtle arc conservation so swaying foliage bends naturally without stretching
+      transformed.y -= (dispX * dispX + dispZ * dispZ) * 0.12;
       `,
     );
 
@@ -344,17 +479,18 @@ export function applyFoliageWindAndRimShader(
 }
 
 /**
- * Extends instanced meadow grass tufts with rolling world-space wind sway,
- * smooth radial player-bend displacement, and a warm sunlit Fresnel tip glow.
+ * Pure-GPU 60 FPS vertex-shader rolling meadow wind + interactive radial player bend
+ * for instanced or standard grass tufts (supports MeshStandardMaterial & MeshToonMaterial).
+ * Base stays strictly anchored at y = 0 while tips sway in multi-frequency traveling gusts.
  */
 export function applyGrassWindAndBendShader(
-  material: THREE.MeshStandardMaterial,
+  material: StylizedSurfaceMaterial,
   timeUniform: { value: number },
   playerPosUniform: { value: THREE.Vector3 },
   windStrength = 0.14,
 ): void {
   const tipGlowColor = new THREE.Color(0xeaf9a2);
-  const cacheKey = `grass_wind_bend_${windStrength.toFixed(3)}`;
+  const cacheKey = `grass_wind_bend_v2_${windStrength.toFixed(3)}`;
   material.customProgramCacheKey = () => cacheKey;
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uGrassTime = timeUniform;
@@ -374,23 +510,29 @@ export function applyGrassWindAndBendShader(
       #ifdef USE_INSTANCING
         grassOrigin = instanceMatrix[3].xyz;
       #endif
+      vec3 grassWorld = (modelMatrix * vec4(grassOrigin, 1.0)).xyz;
       float tipWeight = clamp(position.y * 1.45, 0.0, 1.0);
       vGrassTip = tipWeight;
       float tipCurve = tipWeight * tipWeight;
 
-      // Smooth rolling meadow breeze wave in world space
-      float windPhase = uGrassTime * 2.1 + grassOrigin.x * 0.16 + grassOrigin.z * 0.13;
-      float gust = sin(windPhase) * 0.68 + cos(windPhase * 0.48 + grassOrigin.x * 0.05) * 0.32;
+      // Multi-frequency traveling meadow breeze wave in world space (base strictly locked)
+      float macroWave = sin(uGrassTime * 1.15 - grassWorld.x * 0.055 - grassWorld.z * 0.048);
+      float gustMod = 0.68 + 0.32 * macroWave;
+      float windPhase = uGrassTime * 2.25 + grassWorld.x * 0.17 + grassWorld.z * 0.14;
+      float flutter = sin(uGrassTime * 4.15 + grassWorld.x * 0.42 - grassWorld.z * 0.37) * 0.16;
+      float gustX = (sin(windPhase) * 0.66 + cos(windPhase * 0.48 + grassWorld.x * 0.05) * 0.24 + flutter) * gustMod;
+      float gustZ = (cos(windPhase * 0.84 + 0.6) * 0.62 + sin(windPhase * 0.41 - 0.5) * 0.26 - flutter * 0.7) * gustMod;
       vec3 worldDisp = vec3(
-        gust * uGrassWindStrength * tipWeight,
+        gustX * uGrassWindStrength * tipCurve,
         0.0,
-        cos(windPhase * 0.84 + 0.6) * uGrassWindStrength * 0.62 * tipWeight
+        gustZ * uGrassWindStrength * 0.72 * tipCurve
       );
+      worldDisp.y -= length(worldDisp.xz) * 0.18 * tipWeight;
 
       // Interactive player bend: push grass tips smoothly away and slightly downward
-      vec2 toTuft = grassOrigin.xz - uPlayerPos.xz;
+      vec2 toTuft = grassWorld.xz - uPlayerPos.xz;
       float dist = length(toTuft);
-      float vertDist = abs(grassOrigin.y - uPlayerPos.y);
+      float vertDist = abs(grassWorld.y - uPlayerPos.y);
       if (dist < 2.35 && vertDist < 3.0) {
         float bendAmt = (1.0 - smoothstep(0.35, 2.35, dist)) * (1.0 - smoothstep(1.8, 3.0, vertDist));
         vec2 awayDir = dist > 0.001 ? (toTuft / dist) : vec2(1.0, 0.0);
@@ -421,6 +563,109 @@ export function applyGrassWindAndBendShader(
       vec3 grassView = normalize(vViewPosition);
       float grassFresnel = pow(1.0 - clamp(abs(dot(normalize(normal), grassView)), 0.0, 1.0), 2.5);
       gl_FragColor.rgb += uGrassTipColor * grassFresnel * (0.35 + vGrassTip * 0.65) * 0.24;
+      #include <dithering_fragment>
+      `,
+    );
+  };
+  material.needsUpdate = true;
+}
+
+export interface VineWindOptions {
+  /** 'hanging' locks top anchor (y >= 0) and sways hanging tips (y < 0); 'upright' locks base (y <= 0) and sways tips (y > 0). Default: 'hanging'. */
+  mode?: 'hanging' | 'upright';
+  /** Reference length in local units for quadratic flex curve. Default: 3.2. */
+  length?: number;
+  /** Subtle backlit Fresnel rim glow strength. Default: 0.16. */
+  rimStrength?: number;
+  /** Backlit Fresnel rim glow tint hex. Default: 0xd6f79c. */
+  rimColorHex?: number;
+}
+
+/**
+ * Pure-GPU 60 FPS vertex-shader wind helper for hanging jungle vines, lianas,
+ * tall ferns, and trailing foliage (supports MeshStandardMaterial & MeshToonMaterial,
+ * both instanced and standard meshes). Locks the attachment end at y = 0 and sways
+ * the free hanging/upper tip with multi-frequency pendulum gusts and traveling curl.
+ */
+export function applyVineWindShader(
+  material: StylizedSurfaceMaterial,
+  timeUniform: { value: number },
+  amplitude = 0.18,
+  options: VineWindOptions = {},
+): void {
+  const mode = options.mode ?? 'hanging';
+  const isHanging = mode === 'hanging';
+  const refLen = Math.max(0.4, options.length ?? 3.2);
+  const rimStrength = options.rimStrength ?? 0.16;
+  const rimColorHex = options.rimColorHex ?? 0xd6f79c;
+  const rimColor = new THREE.Color(rimColorHex);
+  const cacheKey = `vine_wind_v1_${mode}_${amplitude.toFixed(3)}_${refLen.toFixed(2)}_${rimStrength.toFixed(2)}`;
+
+  material.customProgramCacheKey = () => cacheKey;
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uVineTime = timeUniform;
+    shader.uniforms.uVineAmp = { value: amplitude };
+    shader.uniforms.uVineLen = { value: refLen };
+    shader.uniforms.uVineHanging = { value: isHanging ? 1.0 : 0.0 };
+    shader.uniforms.uVineRimColor = { value: rimColor };
+    shader.uniforms.uVineRimStrength = { value: rimStrength };
+
+    shader.vertexShader =
+      `
+      uniform float uVineTime;
+      uniform float uVineAmp;
+      uniform float uVineLen;
+      uniform float uVineHanging;
+      varying float vVineTip;
+      ` + shader.vertexShader;
+
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      `
+      #include <begin_vertex>
+      vec3 vineInstOrigin = vec3(0.0);
+      #ifdef USE_INSTANCING
+        vineInstOrigin = instanceMatrix[3].xyz;
+      #endif
+      vec3 vineWorld = (modelMatrix * vec4(vineInstOrigin, 1.0)).xyz;
+
+      float rawSpan = uVineHanging > 0.5 ? max(0.0, -position.y) : max(0.0, position.y);
+      float spanNorm = clamp(rawSpan / uVineLen, 0.0, 1.5);
+      vVineTip = clamp(spanNorm, 0.0, 1.0);
+      float flexCurve = spanNorm * (0.34 + 0.66 * min(spanNorm, 1.25));
+
+      // Multi-frequency world-space pendulum breeze + traveling vine-tip ripple
+      float worldPhase = vineWorld.x * 0.14 + vineWorld.z * 0.11 + vineWorld.y * 0.07;
+      float gustEnv = 0.66 + 0.34 * sin(uVineTime * 0.62 - vineWorld.x * 0.05 - vineWorld.z * 0.045);
+      float swingA = sin(uVineTime * 1.48 + worldPhase - spanNorm * 1.15);
+      float swingB = cos(uVineTime * 1.12 + worldPhase * 1.27 + 0.85 - spanNorm * 0.9);
+      float tipRipple = sin(uVineTime * 2.95 + worldPhase * 1.7 - spanNorm * 2.4) * 0.24;
+
+      float vxDisp = (swingA * 0.74 + swingB * 0.26 + tipRipple) * uVineAmp * gustEnv * flexCurve;
+      float vzDisp = (swingB * 0.70 - swingA * 0.22 - tipRipple * 0.75) * uVineAmp * 0.78 * gustEnv * flexCurve;
+      transformed.x += vxDisp;
+      transformed.z += vzDisp;
+      // Pendulum arc lift for hanging vines vs arc drop for upright stalks
+      float arcDelta = (vxDisp * vxDisp + vzDisp * vzDisp) * 0.14;
+      transformed.y += uVineHanging > 0.5 ? arcDelta : -arcDelta;
+      `,
+    );
+
+    shader.fragmentShader =
+      `
+      uniform vec3 uVineRimColor;
+      uniform float uVineRimStrength;
+      varying float vVineTip;
+      ` + shader.fragmentShader;
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <dithering_fragment>',
+      `
+      if (uVineRimStrength > 0.001) {
+        vec3 vineView = normalize(vViewPosition);
+        float vineFres = pow(1.0 - clamp(abs(dot(normalize(normal), vineView)), 0.0, 1.0), 2.6);
+        gl_FragColor.rgb += uVineRimColor * vineFres * (0.4 + 0.6 * vVineTip) * uVineRimStrength;
+      }
       #include <dithering_fragment>
       `,
     );
@@ -598,20 +843,22 @@ export function createOceanWaterMaterial(
 
 // ============================================================================
 // CEL-SHADED DIORAMA TERRAIN SHADER (BotW / Lil Gator Game / A Short Hike)
-// Sharp slope-based grass + cliff strata layers + mossy cliff overhang + volcano lava veins
+// Smooth painterly walkable grass & ochre trails (<35 deg) + crisp rock strata
+// & mossy lip on steep cliffs (>=35 deg) + cel-shaded Ch4-only volcanic lava
 // ============================================================================
 
 export function applyStylizedTerrainShader(
   material: THREE.MeshStandardMaterial,
   timeUniform: { value: number },
 ): void {
-  material.customProgramCacheKey = () => 'stylized_diorama_terrain_v1';
+  material.customProgramCacheKey = () => 'stylized_diorama_terrain_v2';
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uTerrTime = timeUniform;
     shader.uniforms.uTerrSunDir = { value: new THREE.Vector3(34, 42, 24).normalize() };
 
     shader.vertexShader =
-      `varying vec3 vTerrWorldPos;\nvarying vec3 vTerrWorldNormal;\n` + shader.vertexShader;
+      `varying vec3 vTerrWorldPos;\nvarying vec3 vTerrWorldNormal;\nvarying vec3 vTerrViewUp;\n` +
+      shader.vertexShader;
 
     shader.vertexShader = shader.vertexShader.replace(
       '#include <begin_vertex>',
@@ -619,6 +866,7 @@ export function applyStylizedTerrainShader(
       #include <begin_vertex>
       vTerrWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
       vTerrWorldNormal = normalize(mat3(modelMatrix) * objectNormal);
+      vTerrViewUp = normalize((viewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
       `,
     );
 
@@ -628,6 +876,7 @@ export function applyStylizedTerrainShader(
       uniform vec3 uTerrSunDir;
       varying vec3 vTerrWorldPos;
       varying vec3 vTerrWorldNormal;
+      varying vec3 vTerrViewUp;
 
       float terrHash(vec2 p) {
         return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
@@ -643,6 +892,14 @@ export function applyStylizedTerrainShader(
           u.y
         );
       }
+
+      // Rotated 2-octave organic fBm breaks up any axis-aligned grid repetition
+      float terrRotFbm(vec2 p) {
+        mat2 rot = mat2(0.8, -0.6, 0.6, 0.8);
+        float a = terrNoise(p);
+        float b = terrNoise(rot * p * 2.07 + vec2(5.3, -3.9));
+        return a * 0.64 + b * 0.36;
+      }
       ` + shader.fragmentShader;
 
     shader.fragmentShader = shader.fragmentShader.replace(
@@ -650,47 +907,73 @@ export function applyStylizedTerrainShader(
       `
       #include <color_fragment>
       vec3 terrWN = normalize(vTerrWorldNormal);
-      float terrSlope = 1.0 - clamp(terrWN.y, 0.0, 1.0);
-      float tMacro = terrNoise(vTerrWorldPos.xz * 0.105 + vec2(4.2, -2.7));
-      float tMicro = terrNoise(vTerrWorldPos.xz * 0.34 - vec2(7.1, 5.4));
+      float terrUp = clamp(terrWN.y, 0.0, 1.0);
+      // Exact 35 deg threshold (cos(35 deg) = 0.81915): walkable <35 deg vs steep cliffs >=35 deg
+      float walkableMask = smoothstep(0.77, 0.85, terrUp);
+      float cliffMask = smoothstep(0.84, 0.76, terrUp) * smoothstep(0.8, 2.4, vTerrWorldPos.y);
 
-      // Volcano region mask centered around the northern stepped volcanic caldera
+      float tMacro = terrRotFbm(vTerrWorldPos.xz * 0.095 + vec2(4.2, -2.7));
+      float tMicro = terrRotFbm(vTerrWorldPos.xz * 0.29 - vec2(7.1, 5.4));
+
+      // Strict Chapter 4 volcano domain (z < 46 && hypot(x, z + 6) < 35.5, well within 38m) — zero bleed into Hub/Ch1/Ch2/Ch3/NE Shrine
       float vRad = length(vTerrWorldPos.xz - vec2(0.0, -6.0));
-      float volcanoMask = smoothstep(14.5, 30.0, vTerrWorldPos.y) * (1.0 - smoothstep(26.0, 48.0, vRad));
+      float ch4ZGate = 1.0 - smoothstep(38.0, 46.0, vTerrWorldPos.z);
+      float ch4RadGate = 1.0 - smoothstep(25.0, 35.5, vRad);
+      float ch4Domain = ch4ZGate * ch4RadGate;
+      float volcanoMask = smoothstep(18.0, 30.0, vTerrWorldPos.y) * ch4Domain;
+
       // Chapter 3 amphitheater stone prominence mask
       float amphRad = length(vTerrWorldPos.xz - vec2(70.0, 42.0));
       float amphMask = (1.0 - smoothstep(17.0, 27.0, amphRad)) * smoothstep(18.0, 21.5, vTerrWorldPos.y);
 
-      // Sharp BotW / Lil Gator Game geological rock strata layers on steep cliff walls (>~40 deg)
-      float cliffMask = smoothstep(0.21, 0.33, terrSlope) * smoothstep(0.8, 2.4, vTerrWorldPos.y);
-      float strataCoord = vTerrWorldPos.y * 0.92 + tMacro * 2.1 + tMicro * 0.45;
+      // Crisp BotW / Lil Gator Game horizontal rock strata layers strictly on steep cliffs (>=35 deg)
+      float strataCoord = vTerrWorldPos.y * 0.90 + tMacro * 1.95 + tMicro * 0.42;
       float strataBand = floor(fract(strataCoord * 0.36) * 3.0) * 0.5;
-      float strataSeam = 1.0 - smoothstep(0.0, 0.12, abs(fract(strataCoord * 0.72) - 0.5));
+      float strataSeam = 1.0 - smoothstep(0.0, 0.11, abs(fract(strataCoord * 0.72) - 0.5));
 
-      // Regular island limestone/slate strata vs volcanic dark basalt strata
-      vec3 rockLight = vec3(0.47, 0.45, 0.39);
-      vec3 rockMid = vec3(0.32, 0.34, 0.33);
-      vec3 rockDark = vec3(0.18, 0.21, 0.23);
-      vec3 islandStrata = mix(rockDark, mix(rockMid, rockLight, strataBand), 1.0 - strataSeam * 0.65);
+      // Stylized warm limestone/slate island cliffs vs crisp cool-indigo cel-shaded volcano basalt
+      vec3 rockLight = vec3(0.50, 0.48, 0.42);
+      vec3 rockMid = vec3(0.35, 0.37, 0.36);
+      vec3 rockDark = vec3(0.20, 0.23, 0.26);
+      vec3 islandStrata = mix(rockDark, mix(rockMid, rockLight, strataBand), 1.0 - strataSeam * 0.62);
 
-      vec3 basaltLight = vec3(0.26, 0.19, 0.18);
-      vec3 basaltMid = vec3(0.16, 0.12, 0.13);
-      vec3 basaltDark = vec3(0.08, 0.06, 0.07);
-      vec3 volcanoStrata = mix(basaltDark, mix(basaltMid, basaltLight, strataBand), 1.0 - strataSeam * 0.75);
+      vec3 basaltLight = vec3(0.31, 0.30, 0.36);
+      vec3 basaltMid = vec3(0.20, 0.20, 0.25);
+      vec3 basaltDark = vec3(0.11, 0.11, 0.16);
+      vec3 volcanoStrata = mix(basaltDark, mix(basaltMid, basaltLight, strataBand), 1.0 - strataSeam * 0.72);
 
       vec3 finalCliffCol = mix(islandStrata, volcanoStrata, volcanoMask);
-      diffuseColor.rgb = mix(diffuseColor.rgb, finalCliffCol, cliffMask * 0.88);
+      diffuseColor.rgb = mix(diffuseColor.rgb, finalCliffCol, cliffMask * 0.90);
 
-      // Lush overhanging mossy grass lip hugging the crest edge of every stepped terrace
-      float mossEdge = smoothstep(0.12, 0.22, terrSlope) * (1.0 - smoothstep(0.24, 0.36, terrSlope));
+      // Lush overhanging mossy grass lip hugging ONLY steep cliff crests (>=33..45 deg)
+      float mossEdge = smoothstep(0.845, 0.79, terrUp) * (1.0 - smoothstep(0.76, 0.64, terrUp));
       mossEdge *= (1.0 - volcanoMask) * (1.0 - amphMask * 0.7) * smoothstep(2.4, 4.4, vTerrWorldPos.y);
-      vec3 mossLipCol = mix(vec3(0.28, 0.54, 0.18), vec3(0.48, 0.70, 0.22), smoothstep(0.3, 0.8, tMacro * 0.7 + tMicro * 0.3));
-      diffuseColor.rgb = mix(diffuseColor.rgb, mossLipCol, mossEdge * 0.76);
+      vec3 mossLipCol = mix(vec3(0.30, 0.56, 0.20), vec3(0.50, 0.72, 0.24), smoothstep(0.30, 0.78, tMacro * 0.7 + tMicro * 0.3));
+      diffuseColor.rgb = mix(diffuseColor.rgb, mossLipCol, mossEdge * 0.78);
 
-      // Painterly stepped grass blades micro-mottling on flat plateau tops
-      float grassTop = (1.0 - smoothstep(0.12, 0.24, terrSlope)) * (1.0 - volcanoMask) * (1.0 - amphMask) * smoothstep(2.2, 4.2, vTerrWorldPos.y);
-      float celGrassBand = smoothstep(0.35, 0.65, tMacro * 0.75 + tMicro * 0.25);
-      diffuseColor.rgb *= mix(1.0, mix(0.92, 1.11, celGrassBand), grassTop * 0.55);
+      // Smooth painterly micro-dapple organic variation on walkable grass & ochre dirt trails (<35 deg)
+      float walkableLand = walkableMask * (1.0 - volcanoMask) * (1.0 - amphMask) * smoothstep(2.0, 3.8, vTerrWorldPos.y);
+      float tDapple = terrRotFbm(vTerrWorldPos.xz * 0.08 + vec2(-3.1, 6.4)) * 0.62 + tMicro * 0.38;
+      float tBrush = terrRotFbm(vTerrWorldPos.xz * 0.52 + vec2(11.2, -8.5));
+      float trailHint = smoothstep(0.02, 0.16, diffuseColor.r - diffuseColor.g * 0.92) * smoothstep(0.08, 0.22, diffuseColor.r - diffuseColor.b);
+      float grassMod = mix(0.94, 1.09, smoothstep(0.28, 0.76, tDapple)) * mix(0.97, 1.03, tBrush);
+      float trailMod = mix(0.95, 1.06, smoothstep(0.24, 0.78, tBrush * 0.65 + tDapple * 0.35));
+      diffuseColor.rgb *= mix(1.0, mix(grassMod, trailMod, trailHint), walkableLand * 0.72);
+      `,
+    );
+
+    // Soften coarse terrain-grid & normal-map facets on walkable grass & dirt trails (<35 deg)
+    // while keeping full sharp normal detail on steep rocky cliffs (>=35 deg)!
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <normal_fragment_maps>',
+      `
+      #include <normal_fragment_maps>
+      float terrUpN = clamp(normalize(vTerrWorldNormal).y, 0.0, 1.0);
+      float smoothGround = smoothstep(0.77, 0.85, terrUpN);
+      if (smoothGround > 0.001) {
+        normal = normalize(mix(normal, nonPerturbedNormal, smoothGround * 0.68));
+        normal = normalize(mix(normal, normalize(vTerrViewUp), smoothGround * 0.24));
+      }
       `,
     );
 
@@ -698,17 +981,23 @@ export function applyStylizedTerrainShader(
       '#include <emissivemap_fragment>',
       `
       #include <emissivemap_fragment>
+      // Strictly gate volcanic lava fissures inside Chapter 4 (z < 46, r < 35.5, y > 22)
       float eRad = length(vTerrWorldPos.xz - vec2(0.0, -6.0));
-      float eVolc = smoothstep(18.0, 34.0, vTerrWorldPos.y) * (1.0 - smoothstep(24.0, 44.0, eRad));
-      if (eVolc > 0.01) {
-        float flowN = terrNoise(vTerrWorldPos.xz * 0.17 + vec2(0.0, -uTerrTime * 0.22));
-        float ridgeVein = 1.0 - abs(flowN * 2.0 - 1.0);
-        float chuteProximity = 1.0 - smoothstep(2.2, 8.2, abs(vTerrWorldPos.x - (7.5 + max(0.0, vTerrWorldPos.z + 12.0) * 0.14)));
-        float calderaHeat = smoothstep(48.0, 62.0, vTerrWorldPos.y) * 0.55;
-        float lavaCrackMask = smoothstep(0.82, 0.96, ridgeVein + chuteProximity * 0.18 + calderaHeat * 0.22) * eVolc;
-        float lavaPulse = 0.82 + 0.18 * sin(uTerrTime * 3.1 + vTerrWorldPos.y * 0.35);
-        vec3 moltenGlow = mix(vec3(1.15, 0.24, 0.02), vec3(1.85, 0.78, 0.12), smoothstep(0.88, 0.98, ridgeVein));
-        totalEmissiveRadiance += moltenGlow * lavaCrackMask * lavaPulse * 0.95;
+      if (vTerrWorldPos.z < 46.0 && eRad < 35.5 && vTerrWorldPos.y > 22.0) {
+        float eZGate = 1.0 - smoothstep(38.0, 46.0, vTerrWorldPos.z);
+        float eRGate = 1.0 - smoothstep(24.0, 35.5, eRad);
+        float eYGate = smoothstep(22.0, 34.0, vTerrWorldPos.y);
+        float eVolc = eZGate * eRGate * eYGate;
+        if (eVolc > 0.01) {
+          float flowN = terrNoise(vTerrWorldPos.xz * 0.17 + vec2(0.0, -uTerrTime * 0.22));
+          float ridgeVein = 1.0 - abs(flowN * 2.0 - 1.0);
+          float chuteProximity = 1.0 - smoothstep(2.2, 7.8, abs(vTerrWorldPos.x - (7.4 + max(0.0, vTerrWorldPos.z + 12.0) * 0.13)));
+          float calderaHeat = smoothstep(48.0, 62.0, vTerrWorldPos.y) * 0.55;
+          float lavaCrackMask = smoothstep(0.83, 0.96, ridgeVein + chuteProximity * 0.18 + calderaHeat * 0.22) * eVolc;
+          float lavaPulse = 0.82 + 0.18 * sin(uTerrTime * 3.1 + vTerrWorldPos.y * 0.35);
+          vec3 moltenGlow = mix(vec3(1.15, 0.24, 0.02), vec3(1.85, 0.78, 0.12), smoothstep(0.88, 0.98, ridgeVein));
+          totalEmissiveRadiance += moltenGlow * lavaCrackMask * lavaPulse * 0.95;
+        }
       }
       `,
     );
@@ -716,12 +1005,34 @@ export function applyStylizedTerrainShader(
     shader.fragmentShader = shader.fragmentShader.replace(
       '#include <dithering_fragment>',
       `
-      // Subtle BotW / A Short Hike stylized 3-band toon wrap tint (preserves crisp soft shadows)
-      float sunWrap = dot(normalize(vTerrWorldNormal), uTerrSunDir) * 0.5 + 0.5;
-      float celStep = mix(sunWrap, floor(sunWrap * 3.4 + 0.2) / 3.0, 0.28);
-      vec3 coolShadowKiss = vec3(0.88, 0.93, 1.04);
-      vec3 warmSunKiss = vec3(1.06, 1.02, 0.94);
-      gl_FragColor.rgb *= mix(coolShadowKiss, warmSunKiss, smoothstep(0.25, 0.78, celStep));
+      // Unified BotW / A Short Hike cel-shading:
+      // - Smooth, non-faceted painterly cel bands on walkable grass & ochre trails (<35 deg)
+      // - Crisp 4-step toon rock bands on steep cliffs & volcanic basalt (>=35 deg)
+      vec3 terrWNEnd = normalize(vTerrWorldNormal);
+      float upEnd = clamp(terrWNEnd.y, 0.0, 1.0);
+      float cliffEnd = smoothstep(0.84, 0.76, upEnd);
+
+      vec3 softNormal = normalize(mix(terrWNEnd, vec3(0.0, 1.0, 0.0), 0.36 * (1.0 - cliffEnd)));
+      float sunWrapSoft = dot(softNormal, uTerrSunDir) * 0.5 + 0.5;
+      float sunWrap = dot(terrWNEnd, uTerrSunDir) * 0.5 + 0.5;
+
+      float softCel = 0.30
+        + 0.35 * smoothstep(0.24, 0.50, sunWrapSoft)
+        + 0.35 * smoothstep(0.56, 0.84, sunWrapSoft);
+      float crispCel = 0.22
+        + 0.26 * smoothstep(0.22, 0.28, sunWrap)
+        + 0.26 * smoothstep(0.48, 0.55, sunWrap)
+        + 0.26 * smoothstep(0.73, 0.80, sunWrap);
+      float celLevel = mix(softCel, crispCel, cliffEnd);
+
+      float volcEndRad = length(vTerrWorldPos.xz - vec2(0.0, -6.0));
+      float volcEndMask = smoothstep(18.0, 30.0, vTerrWorldPos.y)
+        * (1.0 - smoothstep(38.0, 46.0, vTerrWorldPos.z))
+        * (1.0 - smoothstep(25.0, 35.5, volcEndRad));
+
+      vec3 coolShadowKiss = mix(vec3(0.88, 0.93, 1.05), vec3(0.78, 0.82, 1.02), volcEndMask);
+      vec3 warmSunKiss = mix(vec3(1.06, 1.02, 0.94), vec3(1.09, 1.01, 0.96), volcEndMask);
+      gl_FragColor.rgb *= mix(coolShadowKiss, warmSunKiss, celLevel);
       #include <dithering_fragment>
       `,
     );

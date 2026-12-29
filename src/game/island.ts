@@ -1,9 +1,17 @@
 import * as THREE from 'three';
+import {
+  createDiscoveryChest,
+  createSummitFrogTotemBeacon,
+  getToonGradientMap,
+  type SummitFrogTotemBeaconRig,
+} from './interactives';
+import { PLACEMENT_PRIORITY, PlacementRegistry } from './placement';
 import { getGraphicsPreset, getRouteRuneGlowTarget, type WaystoneRouteId } from './rules';
 import {
   applyFoliageWindAndRimShader,
   applyGrassWindAndBendShader,
   applyStylizedTerrainShader,
+  applyVineWindShader,
   computeBiomeRainIntensity,
   createCascadeWaterMaterial,
   createLavaFlowMaterial,
@@ -24,12 +32,14 @@ import {
   SEA_LEVEL,
   SIGNPOST_COORDS,
   VISTA_LOOKOUTS,
+  WATERFALL_SPECS,
   WATER_POOLS,
   fbm2D,
   getPathMask,
   getSlopeDegrees,
   getTerrainHeight,
   getTerrainNormalTuple,
+  isInChapter4LavaZone,
   isInFloraKeepOut,
   isInObstacleKeepOut,
   ridged2D,
@@ -320,6 +330,8 @@ function mergeStylizedGeometries(
 }
 
 function createBillowingCanopyGeometry(): THREE.BufferGeometry {
+  // High, airy, layered cel-shaded jungle canopy (base ~6.8m, crown ~12.6m)
+  // leaves the entire player sightline (0..6.5m) wide open and readable!
   const puffs: ReadonlyArray<{
     r: number;
     sx: number;
@@ -330,15 +342,16 @@ function createBillowingCanopyGeometry(): THREE.BufferGeometry {
     oz: number;
     phase: number;
   }> = [
-    { r: 2.15, sx: 1.22, sy: 0.84, sz: 1.18, ox: 0.0, oy: 5.52, oz: 0.0, phase: 0.4 },
-    { r: 1.68, sx: 1.18, sy: 0.78, sz: 1.12, ox: 1.44, oy: 4.24, oz: 0.56, phase: 1.9 },
-    { r: 1.65, sx: 1.16, sy: 0.8, sz: 1.14, ox: -1.28, oy: 4.44, oz: 0.92, phase: 3.3 },
-    { r: 1.6, sx: 1.18, sy: 0.78, sz: 1.14, ox: -0.18, oy: 4.34, oz: -1.42, phase: 4.8 },
+    { r: 2.35, sx: 1.24, sy: 0.78, sz: 1.2, ox: 0.0, oy: 10.25, oz: 0.0, phase: 0.4 },
+    { r: 1.85, sx: 1.22, sy: 0.74, sz: 1.15, ox: 1.72, oy: 8.65, oz: 0.68, phase: 1.9 },
+    { r: 1.82, sx: 1.2, sy: 0.74, sz: 1.18, ox: -1.56, oy: 8.9, oz: 1.02, phase: 3.3 },
+    { r: 1.76, sx: 1.2, sy: 0.72, sz: 1.16, ox: -0.22, oy: 8.75, oz: -1.68, phase: 4.8 },
+    { r: 1.52, sx: 1.18, sy: 0.7, sz: 1.15, ox: 1.02, oy: 9.25, oz: -1.18, phase: 5.7 },
   ];
 
   const parts: THREE.BufferGeometry[] = [];
-  const minY = 2.65;
-  const maxY = 7.45;
+  const minY = 7.0;
+  const maxY = 12.6;
   const spanY = maxY - minY;
 
   for (let p = 0; p < puffs.length; p++) {
@@ -352,8 +365,8 @@ function createBillowingCanopyGeometry(): THREE.BufferGeometry {
       const vz = pos.getZ(i);
       const disp =
         1 +
-        Math.sin(vx * 2.05 + vy * 1.65 + spec.phase) * 0.085 +
-        Math.cos(vz * 2.2 - vx * 1.45 - spec.phase) * 0.065;
+        Math.sin(vx * 1.9 + vy * 1.55 + spec.phase) * 0.09 +
+        Math.cos(vz * 2.1 - vx * 1.4 - spec.phase) * 0.065;
       pos.setXYZ(
         i,
         vx * disp * spec.sx + spec.ox,
@@ -375,20 +388,20 @@ function createBillowingCanopyGeometry(): THREE.BufferGeometry {
       const ry = (py - spec.oy) * 1.2;
       const rz = pz - spec.oz;
       const rLen = Math.hypot(rx, ry, rz) || 1;
-      const nx = norm.getX(i) * 0.42 + (rx / rLen) * 0.58;
-      const ny = norm.getY(i) * 0.42 + (ry / rLen) * 0.58;
-      const nz = norm.getZ(i) * 0.42 + (rz / rLen) * 0.58;
+      const nx = norm.getX(i) * 0.38 + (rx / rLen) * 0.62;
+      const ny = norm.getY(i) * 0.38 + (ry / rLen) * 0.62;
+      const nz = norm.getZ(i) * 0.38 + (rz / rLen) * 0.62;
       const nLen = Math.hypot(nx, ny, nz) || 1;
       norm.setXYZ(i, nx / nLen, ny / nLen, nz / nLen);
 
       const tY = THREE.MathUtils.clamp((py - minY) / spanY, 0, 1);
-      const coreDist = Math.hypot(px, (py - 4.4) * 0.85, pz);
-      const cavityAo = 0.84 + smoothstep(0.6, 2.3, coreDist) * 0.16;
-      const shade = (0.52 + 0.64 * Math.pow(tY, 0.82)) * cavityAo;
+      const coreDist = Math.hypot(px, (py - 8.9) * 0.85, pz);
+      const cavityAo = 0.84 + smoothstep(0.7, 2.5, coreDist) * 0.16;
+      const shade = (0.56 + 0.62 * Math.pow(tY, 0.8)) * cavityAo;
 
-      vColors[i * 3] = shade * (0.85 + tY * 0.27);
+      vColors[i * 3] = shade * (0.86 + tY * 0.25);
       vColors[i * 3 + 1] = shade * (0.96 + tY * 0.12);
-      vColors[i * 3 + 2] = shade * (1.08 - tY * 0.22);
+      vColors[i * 3 + 2] = shade * (1.06 - tY * 0.2);
     }
 
     g.setAttribute('color', new THREE.BufferAttribute(vColors, 3));
@@ -399,9 +412,11 @@ function createBillowingCanopyGeometry(): THREE.BufferGeometry {
 }
 
 function createGnarledOakTrunkGeometry(): THREE.BufferGeometry {
+  // ~1.84x taller organic curved jungle trunk (8.0m main height, flared buttress roots, 4 high boughs)
+  const trunkH = 8.0;
   const parts: THREE.BufferGeometry[] = [];
-  const mainTrunk = new THREE.CylinderGeometry(0.32, 0.74, 4.35, 7, 4);
-  mainTrunk.translate(0, 2.175, 0);
+  const mainTrunk = new THREE.CylinderGeometry(0.32, 0.8, trunkH, 7, 7);
+  mainTrunk.translate(0, trunkH * 0.5, 0);
   const pos = mainTrunk.attributes.position;
   const vCol = new Float32Array(pos.count * 3);
 
@@ -409,40 +424,51 @@ function createGnarledOakTrunkGeometry(): THREE.BufferGeometry {
     let x = pos.getX(i);
     const y = pos.getY(i);
     let z = pos.getZ(i);
-    const t = THREE.MathUtils.clamp(y / 4.35, 0, 1);
+    const t = THREE.MathUtils.clamp(y / trunkH, 0, 1);
     const angle = Math.atan2(z, x);
 
-    if (t < 0.34) {
-      const rootT = 1 - t / 0.34;
-      const flare = 1 + rootT * rootT * (0.38 + 0.24 * Math.cos(angle * 4 + 0.35));
+    // Flared jungle buttress roots anchoring smoothly into the ground
+    if (t < 0.28) {
+      const rootT = 1 - t / 0.28;
+      const flare = 1 + rootT * rootT * (0.52 + 0.34 * Math.cos(angle * 5 + 0.35));
       x *= flare;
       z *= flare;
     }
 
-    x += Math.sin(t * Math.PI * 1.15) * 0.24;
-    z += Math.sin(t * Math.PI * 0.85 + 0.9) * 0.15;
+    // Gentle organic S-curve sweep
+    x += Math.sin(t * Math.PI * 1.1) * 0.42;
+    z += Math.sin(t * Math.PI * 0.9 + 0.8) * 0.24;
     pos.setXYZ(i, x, y, z);
 
-    const mossMix = (1 - smoothstep(0.0, 1.18, y)) * 0.62;
-    const crownShade = smoothstep(2.9, 4.35, y) * 0.28;
+    const mossMix = (1 - smoothstep(0.0, 2.05, y)) * 0.64;
+    const crownShade = smoothstep(5.4, trunkH, y) * 0.26;
     const baseShade = 1 - crownShade;
-    vCol[i * 3] = (0.98 * (1 - mossMix) + 0.56 * mossMix) * baseShade;
-    vCol[i * 3 + 1] = (0.94 * (1 - mossMix) + 0.78 * mossMix) * baseShade;
+    vCol[i * 3] = (0.98 * (1 - mossMix) + 0.54 * mossMix) * baseShade;
+    vCol[i * 3 + 1] = (0.94 * (1 - mossMix) + 0.8 * mossMix) * baseShade;
     vCol[i * 3 + 2] = (0.88 * (1 - mossMix) + 0.42 * mossMix) * baseShade;
   }
   mainTrunk.computeVertexNormals();
   mainTrunk.setAttribute('color', new THREE.BufferAttribute(vCol, 3));
   parts.push(mainTrunk);
 
-  const boughSpecs: ReadonlyArray<{ rotX: number; rotZ: number; ox: number; oy: number; oz: number }> = [
-    { rotX: 0.2, rotZ: -0.64, ox: 0.62, oy: 3.68, oz: 0.26 },
-    { rotX: 0.34, rotZ: 0.56, ox: -0.56, oy: 3.82, oz: 0.4 },
-    { rotX: -0.58, rotZ: 0.08, ox: -0.1, oy: 3.74, oz: -0.58 },
+  // 4 sweeping upper boughs feeding the high billowing canopy
+  const boughSpecs: ReadonlyArray<{
+    len: number;
+    rotX: number;
+    rotZ: number;
+    ox: number;
+    oy: number;
+    oz: number;
+  }> = [
+    { len: 2.8, rotX: 0.26, rotZ: -0.72, ox: 1.0, oy: 7.45, oz: 0.38 },
+    { len: 2.65, rotX: 0.38, rotZ: 0.66, ox: -0.92, oy: 7.65, oz: 0.56 },
+    { len: 2.5, rotX: -0.68, rotZ: 0.1, ox: -0.15, oy: 7.5, oz: -0.92 },
+    { len: 2.35, rotX: -0.45, rotZ: -0.48, ox: 0.68, oy: 8.15, oz: -0.68 },
   ];
 
   for (let b = 0; b < boughSpecs.length; b++) {
     const bs = boughSpecs[b];
-    const bough = new THREE.CylinderGeometry(0.14, 0.27, 1.75, 5, 1);
+    const bough = new THREE.CylinderGeometry(0.13, 0.28, bs.len, 5, 1);
     bough.rotateX(bs.rotX);
     bough.rotateZ(bs.rotZ);
     bough.translate(bs.ox, bs.oy, bs.oz);
@@ -458,6 +484,213 @@ function createGnarledOakTrunkGeometry(): THREE.BufferGeometry {
   }
 
   return mergeStylizedGeometries(parts, true);
+}
+
+function createHangingVineClusterGeometry(): THREE.BufferGeometry {
+  // Local y = 0 is the locked attachment point (for applyVineWindShader mode: 'hanging')
+  // Strands descend gracefully to y = -3.4..-4.6m with small trailing leaves.
+  const parts: THREE.BufferGeometry[] = [];
+  const strands: ReadonlyArray<{ ox: number; oz: number; len: number; curve: number }> = [
+    { ox: 0, oz: 0, len: 4.4, curve: 0.18 },
+    { ox: 0.22, oz: 0.14, len: 3.1, curve: -0.15 },
+    { ox: -0.18, oz: -0.1, len: 2.55, curve: 0.14 },
+  ];
+
+  for (let s = 0; s < strands.length; s++) {
+    const st = strands[s];
+    const segs = 6;
+    const vine = new THREE.CylinderGeometry(0.028, 0.048, st.len, 4, segs);
+    vine.translate(0, -st.len * 0.5, 0);
+    const vp = vine.attributes.position;
+    const vc = new Float32Array(vp.count * 3);
+    for (let i = 0; i < vp.count; i++) {
+      const y = vp.getY(i);
+      const t = THREE.MathUtils.clamp(-y / st.len, 0, 1);
+      vp.setX(i, vp.getX(i) + st.ox + Math.sin(t * Math.PI * 1.35 + s) * st.curve * t);
+      vp.setZ(i, vp.getZ(i) + st.oz + Math.cos(t * Math.PI * 1.1 + s) * st.curve * 0.65 * t);
+      const shade = 0.72 + t * 0.34;
+      vc[i * 3] = shade * 0.9;
+      vc[i * 3 + 1] = shade * 1.05;
+      vc[i * 3 + 2] = shade * 0.88;
+    }
+    vine.computeVertexNormals();
+    vine.setAttribute('color', new THREE.BufferAttribute(vc, 3));
+    parts.push(vine);
+
+    // Small diamond trailing leaves spaced down each vine strand
+    const leafCount = Math.max(3, Math.floor(st.len / 0.82));
+    for (let l = 1; l <= leafCount; l++) {
+      const t = l / (leafCount + 0.5);
+      const ly = -t * st.len;
+      const lx = st.ox + Math.sin(t * Math.PI * 1.35 + s) * st.curve * t;
+      const lz = st.oz + Math.cos(t * Math.PI * 1.1 + s) * st.curve * 0.65 * t;
+      const leaf = new THREE.OctahedronGeometry(0.16, 0);
+      leaf.scale(1.45, 0.25, 0.78);
+      const side = l % 2 === 0 ? 1 : -1;
+      leaf.rotateZ(side * 0.55);
+      leaf.rotateY(l * 1.7 + s * 1.2);
+      leaf.translate(lx + side * 0.14, ly, lz);
+      const lp = leaf.attributes.position;
+      const lc = new Float32Array(lp.count * 3);
+      for (let k = 0; k < lp.count; k++) {
+        lc[k * 3] = 0.92 + t * 0.16;
+        lc[k * 3 + 1] = 1.06 + t * 0.12;
+        lc[k * 3 + 2] = 0.84;
+      }
+      leaf.setAttribute('color', new THREE.BufferAttribute(lc, 3));
+      parts.push(leaf);
+    }
+  }
+  return mergeStylizedGeometries(parts, false);
+}
+
+function createGiantJungleLeafGeometry(): THREE.BufferGeometry {
+  // 5 broad fanning tropical elephant-ear fronds radiating gracefully from a central clump
+  const parts: THREE.BufferGeometry[] = [];
+  const fronds = 5;
+  for (let f = 0; f < fronds; f++) {
+    const yaw = (f / fronds) * Math.PI * 2 + (f % 2) * 0.25;
+    const len = 1.35 + (f % 3) * 0.22;
+    const width = 0.58 + (f % 2) * 0.12;
+    const positions = new Float32Array([
+      0.0, 0.02, 0.0,
+      -width * 0.45, 0.42, len * 0.34,
+      width * 0.45, 0.42, len * 0.34,
+      -width, 0.68, len * 0.68,
+      0.0, 0.78, len * 0.66,
+      width, 0.68, len * 0.68,
+      0.0, 0.46, len,
+    ]);
+    const colors = new Float32Array([
+      0.56, 0.72, 0.52,
+      0.8, 0.94, 0.74,
+      0.8, 0.94, 0.74,
+      0.98, 1.08, 0.86,
+      1.06, 1.14, 0.9,
+      0.98, 1.08, 0.86,
+      1.12, 1.18, 0.88,
+    ]);
+    const indices = [
+      0, 1, 4,
+      0, 4, 2,
+      1, 3, 4,
+      4, 5, 2,
+      3, 6, 4,
+      4, 6, 5,
+    ];
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    g.setIndex(indices);
+    g.rotateX(-0.24 - (f % 2) * 0.12);
+    g.rotateY(yaw);
+    g.computeVertexNormals();
+    parts.push(g);
+  }
+  return mergeStylizedGeometries(parts, false);
+}
+
+function createMultiFrondFernGeometry(): THREE.BufferGeometry {
+  // 7 arching curved fern fronds fanning out from the ground base
+  const parts: THREE.BufferGeometry[] = [];
+  const count = 7;
+  for (let i = 0; i < count; i++) {
+    const yaw = (i / count) * Math.PI * 2 + (i % 2) * 0.18;
+    const len = 0.76 + (i % 3) * 0.12;
+    const w = 0.21;
+    const positions = new Float32Array([
+      0.0, 0.0, 0.0,
+      -w, 0.26, len * 0.36,
+      w, 0.26, len * 0.36,
+      -w * 0.76, 0.42, len * 0.72,
+      w * 0.76, 0.42, len * 0.72,
+      0.0, 0.22, len,
+    ]);
+    const colors = new Float32Array([
+      0.58, 0.74, 0.56,
+      0.86, 0.96, 0.78,
+      0.86, 0.96, 0.78,
+      1.04, 1.12, 0.88,
+      1.04, 1.12, 0.88,
+      1.15, 1.2, 0.9,
+    ]);
+    const indices = [0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4];
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    g.setIndex(indices);
+    g.rotateX(-0.18);
+    g.rotateY(yaw);
+    g.computeVertexNormals();
+    parts.push(g);
+  }
+  return mergeStylizedGeometries(parts, false);
+}
+
+function createFloweringShrubGeometry(): THREE.BufferGeometry {
+  // Lush clustered rounded cel-shaded shrub with bright little blossom buds
+  const parts: THREE.BufferGeometry[] = [];
+  const blobs: ReadonlyArray<[number, number, number, number]> = [
+    [0.0, 0.48, 0.0, 0.62],
+    [0.44, 0.36, 0.24, 0.46],
+    [-0.42, 0.38, 0.28, 0.44],
+    [0.06, 0.34, -0.44, 0.45],
+  ];
+  for (let b = 0; b < blobs.length; b++) {
+    const [ox, oy, oz, r] = blobs[b];
+    const g = new THREE.IcosahedronGeometry(r, 1);
+    g.scale(1.12, 0.86, 1.12);
+    g.translate(ox, oy, oz);
+    const pos = g.attributes.position;
+    const col = new Float32Array(pos.count * 3);
+    for (let i = 0; i < pos.count; i++) {
+      const tY = THREE.MathUtils.clamp(pos.getY(i) / 1.05, 0, 1);
+      const shade = 0.62 + tY * 0.52;
+      col[i * 3] = shade * (0.9 + tY * 0.14);
+      col[i * 3 + 1] = shade * (0.98 + tY * 0.08);
+      col[i * 3 + 2] = shade * (1.02 - tY * 0.16);
+    }
+    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    parts.push(g);
+  }
+  // Tiny warm sunlit blossom buds dotting the shrub crown
+  const buds: ReadonlyArray<[number, number, number]> = [
+    [0.24, 0.88, 0.28],
+    [-0.36, 0.72, 0.22],
+    [0.05, 0.74, -0.34],
+    [0.52, 0.62, 0.06],
+  ];
+  for (const [bx, by, bz] of buds) {
+    const bud = new THREE.OctahedronGeometry(0.11, 0);
+    bud.translate(bx, by, bz);
+    const bp = bud.attributes.position;
+    const bc = new Float32Array(bp.count * 3);
+    for (let k = 0; k < bp.count; k++) {
+      bc[k * 3] = 1.65;
+      bc[k * 3 + 1] = 1.38;
+      bc[k * 3 + 2] = 0.78;
+    }
+    bud.setAttribute('color', new THREE.BufferAttribute(bc, 3));
+    parts.push(bud);
+  }
+  return mergeStylizedGeometries(parts, false);
+}
+
+function createTropicalFlowerHeadGeometry(): THREE.BufferGeometry {
+  // Bright 5-petal tropical blossom cluster
+  const parts: THREE.BufferGeometry[] = [];
+  for (let p = 0; p < 5; p++) {
+    const a = (p / 5) * Math.PI * 2;
+    const petal = new THREE.OctahedronGeometry(0.11, 0);
+    petal.scale(1.25, 0.35, 0.72);
+    petal.translate(Math.cos(a) * 0.12, 0.45, Math.sin(a) * 0.12);
+    petal.rotateY(0);
+    parts.push(petal);
+  }
+  const core = new THREE.OctahedronGeometry(0.085, 0);
+  core.translate(0, 0.49, 0);
+  parts.push(core);
+  return mergeStylizedGeometries(parts, false);
 }
 
 function createVolcanicTreeGeometries(): {
@@ -760,6 +993,17 @@ export function buildUnifiedIsland(
   const group = new THREE.Group();
   group.name = 'UnifiedDioramaIsland';
   const platforms: PlatformBox[] = [];
+  const placement = new PlacementRegistry();
+  const toonGrad = getToonGradientMap();
+  const trackedObjectTrees: THREE.Object3D[] = [];
+  const archVineAnchors: Array<{
+    x: number;
+    y: number;
+    z: number;
+    scaleXZ: number;
+    scaleY: number;
+    rotY: number;
+  }> = [];
 
   const geometries: THREE.BufferGeometry[] = [];
   const materials: THREE.Material[] = [];
@@ -939,14 +1183,16 @@ export function buildUnifiedIsland(
         tmpColor.lerp(cCaveFloor, (1 - smoothstep(13.5, 20.5, caveDist)) * 0.85);
       }
 
-      // Towering Volcano basalt & glowing magma cracks
-      const volcanoMask = smoothstep(16, 34, vy) * (1 - smoothstep(28, 52, vDist));
-      if (volcanoMask > 0.01) {
-        tmpVolcano.copy(cVolcanoDark).lerp(cVolcanoWarm, nVal * 0.65 + nMicro * 0.35);
-        tmpColor.lerp(tmpVolcano, volcanoMask * 0.95);
-        const crack = smoothstep(0.75, 0.9, ridged2D(vx * 0.11, vz * 0.11, 2));
-        if (vy > 34 && crack > 0.05) {
-          tmpColor.lerp(cLavaCrack, crack * volcanoMask * 0.85);
+      // Towering Volcano basalt & glowing magma cracks (strictly gated inside Chapter 4!)
+      if (isInChapter4LavaZone(vx, vz, vy)) {
+        const volcanoMask = smoothstep(22, 34, vy) * (1 - smoothstep(26, 35.5, vDist));
+        if (volcanoMask > 0.01) {
+          tmpVolcano.copy(cVolcanoDark).lerp(cVolcanoWarm, nVal * 0.65 + nMicro * 0.35);
+          tmpColor.lerp(tmpVolcano, volcanoMask * 0.92);
+          const crack = smoothstep(0.75, 0.9, ridged2D(vx * 0.11, vz * 0.11, 2));
+          if (vy > 34 && crack > 0.05) {
+            tmpColor.lerp(cLavaCrack, crack * volcanoMask * 0.85);
+          }
         }
       }
 
@@ -1236,7 +1482,130 @@ export function buildUnifiedIsland(
     }
   }
 
-  // Helper to build crisp cascading GLSL waterfalls + animated splash foam
+  // Grounded Waterfall Sheet Builder + Carved Rock Cleft / Mossy Spring Arch
+  const cleftRockMat = trackMat(
+    new THREE.MeshToonMaterial({
+      color: 0x6c756d,
+      gradientMap: toonGrad,
+    }),
+  );
+  const cleftMossMat = trackMat(
+    new THREE.MeshToonMaterial({
+      color: 0x4f8f42,
+      gradientMap: toonGrad,
+    }),
+  );
+  const grottoDarkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x1b262b, roughness: 0.96 }));
+
+  const addCarvedWaterfallCleft = (
+    x: number,
+    y: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+    width: number,
+    id: string,
+  ) => {
+    const yaw = Math.atan2(dirX, dirZ);
+    const cg = new THREE.Group();
+    cg.position.set(x, y, z);
+    cg.rotation.y = yaw;
+
+    const backH = Math.max(7.6, width * 2.1);
+    const headWall = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(width * 0.85, width * 1.38, backH, 7)),
+      cleftRockMat,
+    );
+    headWall.scale.set(1.22, 1, 0.85);
+    headWall.position.set(0, -1.35, -width * 0.62);
+    headWall.castShadow = castShadows;
+    headWall.receiveShadow = true;
+    cg.add(headWall);
+
+    // Recessed dark spring mouth right behind the water origin
+    const springMouth = new THREE.Mesh(
+      trackGeo(new THREE.CircleGeometry(width * 0.48, 10, 0, Math.PI)),
+      grottoDarkMat,
+    );
+    springMouth.position.set(0, -0.05, -0.35);
+    cg.add(springMouth);
+
+    // Left & right carved mossy flank boulders anchoring cleanly down into the slope
+    for (const side of [-1, 1]) {
+      const flank = new THREE.Mesh(
+        trackGeo(new THREE.DodecahedronGeometry(width * 0.54, 0)),
+        cleftRockMat,
+      );
+      flank.position.set(side * (width * 0.68), 0.35, -0.1);
+      flank.scale.set(0.95, 1.55, 1.15);
+      flank.rotation.set(0.15, side * 0.7, side * 0.12);
+      flank.castShadow = castShadows;
+      flank.receiveShadow = true;
+      cg.add(flank);
+
+      const footRock = new THREE.Mesh(
+        trackGeo(new THREE.DodecahedronGeometry(width * 0.48, 0)),
+        cleftRockMat,
+      );
+      footRock.position.set(side * (width * 0.78), -1.85, 0.55);
+      footRock.scale.set(1.1, 1.05, 1.25);
+      footRock.receiveShadow = true;
+      cg.add(footRock);
+
+      const mossPad = new THREE.Mesh(
+        trackGeo(new THREE.SphereGeometry(width * 0.42, 7, 6)),
+        cleftMossMat,
+      );
+      mossPad.position.set(side * (width * 0.66), 2.15, -0.1);
+      mossPad.scale.set(1.15, 0.42, 1.05);
+      cg.add(mossPad);
+    }
+
+    // Overhanging carved mossy stone arch spanning over the waterfall mouth
+    const arch = new THREE.Mesh(
+      trackGeo(new THREE.TorusGeometry(width * 0.72, Math.max(0.75, width * 0.24), 6, 12, Math.PI)),
+      cleftRockMat,
+    );
+    arch.position.set(0, 0.55, -0.18);
+    arch.castShadow = castShadows;
+    arch.receiveShadow = true;
+    cg.add(arch);
+
+    const archMoss = new THREE.Mesh(
+      trackGeo(new THREE.SphereGeometry(width * 0.78, 8, 6)),
+      cleftMossMat,
+    );
+    archMoss.scale.set(1.12, 0.34, 0.92);
+    archMoss.position.set(0, width * 0.72 + 1.0, -0.25);
+    cg.add(archMoss);
+
+    // Lower stone spillway sill tucked right beneath the waterfall lip
+    const sill = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(width * 1.18, 1.4, 1.65)),
+      cleftRockMat,
+    );
+    sill.position.set(0, -0.68, -0.22);
+    cg.add(sill);
+
+    group.add(cg);
+
+    // Drape hanging jungle vines from the left & right edges of the waterfall cleft arch!
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+    for (const side of [-1, 1]) {
+      const lx = side * (width * 0.52);
+      const lz = 0.28;
+      archVineAnchors.push({
+        x: x + lx * cosY + lz * sinY,
+        y: y + width * 0.72 + 0.9,
+        z: z - lx * sinY + lz * cosY,
+        scaleXZ: 0.72,
+        scaleY: 0.52 + (id.length % 2) * 0.16,
+        rotY: yaw + side * 0.4,
+      });
+    }
+  };
+
   const addWaterfallSheet = (
     x1: number,
     y1: number,
@@ -1245,6 +1614,9 @@ export function buildUnifiedIsland(
     y2: number,
     z2: number,
     width: number,
+    splashRadius: number,
+    hasRockCleft: boolean,
+    id: string,
   ) => {
     const dx = x2 - x1;
     const dy = y1 - y2;
@@ -1254,43 +1626,68 @@ export function buildUnifiedIsland(
     const yaw = Math.atan2(dx, dz);
     const pitch = Math.atan2(horiz, dy);
 
-    const sheetGeo = trackGeo(new THREE.PlaneGeometry(width, Math.max(1.2, length - 0.1), 3, 8));
-    // Gentle outward waterfall bow
+    if (hasRockCleft) {
+      addCarvedWaterfallCleft(x1, y1, z1, dx / horiz, dz / horiz, width, id);
+    }
+
+    const sheetGeo = trackGeo(new THREE.PlaneGeometry(width, Math.max(1.2, length + 0.35), 3, 10));
+    // Gentle outward waterfall bow that meets the cleft lip and plunges smoothly into the pool
     const sp = sheetGeo.attributes.position;
     for (let k = 0; k < sp.count; k++) {
-      const ny = sp.getY(k) / (Math.max(1.2, length - 0.1) * 0.5);
-      const bow = (1 - ny * ny) * 0.55;
+      const ny = sp.getY(k) / (Math.max(1.2, length + 0.35) * 0.5);
+      const bow = (1 - ny * ny) * 0.48;
       sp.setZ(k, bow);
     }
     sheetGeo.computeVertexNormals();
 
     const sheet = new THREE.Mesh(sheetGeo, waterfallCascadeMat);
-    sheet.position.set((x1 + x2) * 0.5, (y1 + y2) * 0.5 - 0.22, (z1 + z2) * 0.5);
+    sheet.position.set((x1 + x2) * 0.5, (y1 + y2) * 0.5 - 0.12, (z1 + z2) * 0.5);
     sheet.rotation.order = 'YXZ';
     sheet.rotation.y = yaw;
     sheet.rotation.x = -pitch;
     group.add(sheet);
 
-    // Churning white foam ring at waterfall splashdown
-    const splashRing = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(width * 1.9, width * 1.9)), plungeFoamMat);
+    // Churning white foam ring at waterfall splashdown (sized from WATERFALL_SPECS.splashRadius)
+    const ringSize = Math.max(width * 1.65, splashRadius * 2.0);
+    const splashRing = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(ringSize, ringSize)), plungeFoamMat);
     splashRing.rotation.x = -Math.PI / 2;
     splashRing.position.set(x2, y2 + 0.14, z2);
     group.add(splashRing);
     animatedFoamRings.push({ mesh: splashRing, phase: x2 * 0.3 + z2 * 0.2, baseScale: 1.0 });
+
+    // Flanking mossy wet boulders framing the base splash zone
+    const perpX = -dz / horiz;
+    const perpZ = dx / horiz;
+    for (const side of [-1, 1]) {
+      const rx = x2 + perpX * side * (width * 0.68);
+      const rz = z2 + perpZ * side * (width * 0.68);
+      const bankRock = new THREE.Mesh(
+        trackGeo(new THREE.DodecahedronGeometry(0.92, 0)),
+        cleftRockMat,
+      );
+      bankRock.position.set(rx, y2 - 0.12, rz);
+      bankRock.scale.set(1.18, 0.72, 1.08);
+      bankRock.rotation.y = yaw + side * 0.9;
+      bankRock.receiveShadow = true;
+      group.add(bankRock);
+    }
   };
 
-  // 1) Volcano Cold Pool -> West Ridge Cascade -> Ch2 Upper Grotto Pool
-  addWaterfallSheet(-5.8, 46.5, -5.2, -19.5, 36.2, -16.0, 3.6);
-  addWaterfallSheet(-21.0, 36.0, -17.5, -38.8, 25.9, -32.2, 4.0);
-  // 2) Ch2 Upper Grotto Waterfall -> Ch2 Mid Cascade Pool
-  addWaterfallSheet(-42.0, 25.9, -35.8, -46.2, 13.9, -41.0, 4.8);
-  // 3) Ch2 Mid Cascade -> Plunge Pool & Waterwheel Bay (main double-sheet falls!)
-  addWaterfallSheet(-48.5, 13.9, -44.8, -51.6, SEA_LEVEL + 0.06, -49.2, 5.4);
-  // 4) West Creek Waterfall Cascade beside Ch1 -> West Creek Pool -> West Coastal Bay
-  addWaterfallSheet(-32.8, 10.6, 51.5, -28.8, 5.55, 60.5, 3.8);
-  addWaterfallSheet(-28.4, 5.55, 72.5, -30.5, SEA_LEVEL + 0.06, 80.5, 4.4);
-  // 5) Central Lotus Pond Spillway -> East Turquoise Bay under East Suspension Bridge
-  addWaterfallSheet(22.2, 6.1, 67.2, 26.8, SEA_LEVEL + 0.06, 76.2, 4.2);
+  // Single source of truth: build every waterfall strictly from WATERFALL_SPECS
+  for (const wf of WATERFALL_SPECS) {
+    addWaterfallSheet(
+      wf.sourceX,
+      wf.sourceY,
+      wf.sourceZ,
+      wf.targetX,
+      wf.targetY,
+      wf.targetZ,
+      wf.width,
+      wf.splashRadius,
+      wf.hasRockCleft,
+      wf.id,
+    );
+  }
 
   // Chapter 2 main plunge foam ring right beside waterwheel
   const plungeFoamRing = new THREE.Mesh(trackGeo(new THREE.RingGeometry(2.2, 5.6, 24)), plungeFoamMat);
@@ -1299,16 +1696,7 @@ export function buildUnifiedIsland(
   group.add(plungeFoamRing);
 
   // Chapter 2 Upper Waterfall Grotto Stone Arch (iconic waterfall cave from concept art!)
-  const grottoStoneMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x676f69,
-      normalMap: rockMaps.normalMap,
-      normalScale: new THREE.Vector2(1.0, 1.0),
-      roughnessMap: rockMaps.roughnessMap,
-      roughness: 0.9,
-    }),
-  );
-  const grottoDarkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x1e282d, roughness: 0.95 }));
+  const grottoStoneMat = cleftRockMat;
   const grottoGroup = new THREE.Group();
   grottoGroup.position.set(-40.2, 25.8, -33.2);
   grottoGroup.rotation.y = -Math.PI * 0.25;
@@ -1321,40 +1709,53 @@ export function buildUnifiedIsland(
   grottoGroup.add(grottoBack);
   group.add(grottoGroup);
 
-  // Volcano Dramatic Eastern Molten Lava River + Glowing Magma Pool (concept art centerpiece!)
+  // Drape lush hanging vines from the Ch2 Upper Waterfall Grotto Arch lip
+  for (const ox of [-3.2, -1.6, 1.6, 3.2]) {
+    const gCos = Math.cos(-Math.PI * 0.25);
+    const gSin = Math.sin(-Math.PI * 0.25);
+    const archY = 25.8 + Math.sqrt(Math.max(0, 4.4 * 4.4 - ox * ox)) + 0.4;
+    archVineAnchors.push({
+      x: -40.2 + ox * gCos + 0.9 * gSin,
+      y: archY,
+      z: -33.2 - ox * gSin + 0.9 * gCos,
+      scaleXZ: 0.88,
+      scaleY: 0.72 + (Math.abs(ox) > 2 ? 0.22 : 0.08),
+      rotY: -Math.PI * 0.25 + ox * 0.2,
+    });
+  }
+
+  // Volcano Dramatic Eastern Molten Lava River + High Magma Pocket (strictly on upper Ch4 basalt slope, clear of village huts!)
   const lavaPts: THREE.Vector3[] = [
-    new THREE.Vector3(3.8, getTerrainHeight(3.8, -16.5) + 0.3, -16.5),
-    new THREE.Vector3(6.8, getTerrainHeight(6.8, -8.0) + 0.42, -8.0),
-    new THREE.Vector3(9.0, getTerrainHeight(9.0, 2.0) + 0.48, 2.0),
-    new THREE.Vector3(10.8, getTerrainHeight(10.8, 12.5) + 0.48, 12.5),
-    new THREE.Vector3(12.4, getTerrainHeight(12.4, 24.0) + 0.45, 24.0),
-    new THREE.Vector3(13.8, getTerrainHeight(13.8, 35.5) + 0.42, 35.5),
-    new THREE.Vector3(15.2, getTerrainHeight(15.2, 46.0) + 0.38, 46.0),
+    new THREE.Vector3(3.8, getTerrainHeight(3.8, -16.5) + 0.18, -16.5),
+    new THREE.Vector3(6.8, getTerrainHeight(6.8, -8.0) + 0.16, -8.0),
+    new THREE.Vector3(9.0, getTerrainHeight(9.0, 2.0) + 0.16, 2.0),
+    new THREE.Vector3(10.4, getTerrainHeight(10.4, 10.5) + 0.14, 10.5),
+    new THREE.Vector3(11.2, getTerrainHeight(11.2, 16.5) + 0.1, 16.5),
   ];
   const lavaCurve = new THREE.CatmullRomCurve3(lavaPts);
   const lavaRiverMesh = new THREE.Mesh(
-    trackGeo(new THREE.TubeGeometry(lavaCurve, 36, 1.35, 7, false)),
+    trackGeo(new THREE.TubeGeometry(lavaCurve, 32, 0.85, 7, false)),
     lavaFlowMat,
   );
-  lavaRiverMesh.scale.set(1.15, 0.48, 1);
   group.add(lavaRiverMesh);
 
   // Secondary western summit caldera fissure ribbon
   const lavaWestPts: THREE.Vector3[] = [
-    new THREE.Vector3(-4.2, getTerrainHeight(-4.2, -16.0) + 0.28, -16.0),
-    new THREE.Vector3(-9.5, getTerrainHeight(-9.5, -18.5) + 0.34, -18.5),
-    new THREE.Vector3(-15.5, getTerrainHeight(-15.5, -22.0) + 0.32, -22.0),
+    new THREE.Vector3(-4.2, getTerrainHeight(-4.2, -16.0) + 0.18, -16.0),
+    new THREE.Vector3(-9.5, getTerrainHeight(-9.5, -18.5) + 0.18, -18.5),
+    new THREE.Vector3(-15.5, getTerrainHeight(-15.5, -22.0) + 0.14, -22.0),
   ];
   const lavaWestCurve = new THREE.CatmullRomCurve3(lavaWestPts);
-  group.add(new THREE.Mesh(trackGeo(new THREE.TubeGeometry(lavaWestCurve, 16, 0.72, 6, false)), lavaFlowMat));
+  group.add(new THREE.Mesh(trackGeo(new THREE.TubeGeometry(lavaWestCurve, 16, 0.65, 6, false)), lavaFlowMat));
 
-  // Glowing Magma Pool at the foot of the eastern lava waterfall (above the thatched huts!)
-  const magmaPoolY = getTerrainHeight(15.5, 47.5) + 0.28;
-  const magmaPoolGeo = trackGeo(new THREE.CircleGeometry(3.8, 18));
+  // Small high-elevation magma ledge at the end of the eastern volcano chute (far above village huts!)
+  const magmaPoolY = getTerrainHeight(11.2, 16.5) + 0.16;
+  const magmaPoolGeo = trackGeo(new THREE.CircleGeometry(1.9, 14));
   magmaPoolGeo.rotateX(-Math.PI / 2);
   const magmaPoolMesh = new THREE.Mesh(magmaPoolGeo, lavaFlowMat);
-  magmaPoolMesh.position.set(15.5, magmaPoolY, 47.5);
+  magmaPoolMesh.position.set(11.2, magmaPoolY, 16.5);
   group.add(magmaPoolMesh);
+
 
   // =========================================================================
   // 0D. DIORAMA ARCHITECTURE: WALKABLE BRIDGES, PIERS, HUTS, AMPHITHEATER,
@@ -1423,14 +1824,6 @@ export function buildUnifiedIsland(
       roughness: 0.88,
     }),
   );
-  const totemVolcanoStoneMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x524442,
-      normalMap: rockMaps.normalMap,
-      normalScale: new THREE.Vector2(1.1, 1.1),
-      roughness: 0.88,
-    }),
-  );
   const goldTrimMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0xebb842,
@@ -1450,6 +1843,116 @@ export function buildUnifiedIsland(
     }),
   );
 
+  // =========================================================================
+  // 0D-PRE: REGISTER PRIORITY 1 (ROADS, POOLS, WATERFALLS, INTERACTIVES)
+  // =========================================================================
+  for (const rKey of ['chapter1', 'chapter2', 'chapter3', 'chapter4'] as const) {
+    ROUTE_PATHS[rKey].forEach(([ax, az, bx, bz], idx) => {
+      placement.registerSegment({
+        id: `route_${rKey}_${idx}`,
+        layer: 'roads_bridges_interactives',
+        priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+        ax,
+        az,
+        bx,
+        bz,
+        halfWidth: rKey === 'chapter4' ? 4.4 : 3.3,
+      });
+    });
+  }
+  for (const wp of WATER_POOLS) {
+    const r = Math.max(wp.radiusX, wp.radiusZ) + 0.8;
+    placement.registerCircle({
+      id: `pool_${wp.id}`,
+      layer: 'roads_bridges_interactives',
+      priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+      x: wp.x,
+      z: wp.z,
+      radius: r,
+    });
+  }
+  for (const wf of WATERFALL_SPECS) {
+    placement.registerSegment({
+      id: `wf_${wf.id}`,
+      layer: 'roads_bridges_interactives',
+      priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+      ax: wf.sourceX,
+      az: wf.sourceZ,
+      bx: wf.targetX,
+      bz: wf.targetZ,
+      halfWidth: wf.width * 0.5 + 1.2,
+    });
+  }
+  for (const cp of CHECKPOINT_COORDS) {
+    placement.registerCircle({
+      id: cp.id,
+      layer: 'roads_bridges_interactives',
+      priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+      x: cp.x,
+      z: cp.z,
+      radius: 3.4,
+    });
+  }
+  for (const sp of SIGNPOST_COORDS) {
+    placement.registerCircle({
+      id: sp.id,
+      layer: 'roads_bridges_interactives',
+      priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+      x: sp.x,
+      z: sp.z,
+      radius: 2.8,
+    });
+  }
+  for (const vl of VISTA_LOOKOUTS) {
+    placement.registerCircle({
+      id: vl.id,
+      layer: 'roads_bridges_interactives',
+      priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+      x: vl.x,
+      z: vl.z,
+      radius: 4.5,
+    });
+  }
+  // Key puzzle/landmark centers
+  const p1Circles: ReadonlyArray<[string, number, number, number]> = [
+    ['lm_spawn', LANDMARKS.hub.spawn.x, LANDMARKS.hub.spawn.z, 4.8],
+    ['lm_ancient_tree', LANDMARKS.hub.ancientTree.x, LANDMARKS.hub.ancientTree.z, 5.2],
+    ['lm_monument_dais', LANDMARKS.hub.monumentDais.x, LANDMARKS.hub.monumentDais.z, 3.8],
+    ['lm_tortoise', LANDMARKS.hub.tortoise.x, LANDMARKS.hub.tortoise.z, 2.8],
+    ['lm_ch1_tunnel', LANDMARKS.chapter1.hollowLogTunnel.x, LANDMARKS.chapter1.hollowLogTunnel.z, 6.8],
+    ['lm_ch1_tramp1', LANDMARKS.chapter1.trampoline1.x, LANDMARKS.chapter1.trampoline1.z, 3.2],
+    ['lm_ch1_tramp2', LANDMARKS.chapter1.trampoline2.x, LANDMARKS.chapter1.trampoline2.z, 3.2],
+    ['lm_ch1_scale', LANDMARKS.chapter1.scaleLift.x, LANDMARKS.chapter1.scaleLift.z, 5.5],
+    ['lm_ch1_lantern', LANDMARKS.chapter1.lantern1.x, LANDMARKS.chapter1.lantern1.z, 4.2],
+    ['lm_ch2_lantern', LANDMARKS.chapter2.lantern2.x, LANDMARKS.chapter2.lantern2.z, 4.2],
+    ['lm_ch3_arena', caveCenterX, caveCenterZ, 15.6],
+    ['lm_ch3_p1', LANDMARKS.chapter3.crystalPillar1.x, LANDMARKS.chapter3.crystalPillar1.z, 2.6],
+    ['lm_ch3_p2', LANDMARKS.chapter3.crystalPillar2.x, LANDMARKS.chapter3.crystalPillar2.z, 2.6],
+    ['lm_ch3_p3', LANDMARKS.chapter3.crystalPillar3.x, LANDMARKS.chapter3.crystalPillar3.z, 2.6],
+    ['lm_ch3_lantern', LANDMARKS.chapter3.lantern3.x, LANDMARKS.chapter3.lantern3.z, 3.8],
+    ['lm_ch4_final', LANDMARKS.chapter4.finalBeacon.x, LANDMARKS.chapter4.finalBeacon.z, 4.4],
+  ];
+  for (const [id, lx, lz, lr] of p1Circles) {
+    placement.registerCircle({
+      id,
+      layer: 'roads_bridges_interactives',
+      priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+      x: lx,
+      z: lz,
+      radius: lr,
+    });
+  }
+  placement.registerSegment({
+    id: 'ch3_entry_corridor',
+    layer: 'roads_bridges_interactives',
+    priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+    ax: 48,
+    az: 47,
+    bx: 70,
+    bz: 42,
+    halfWidth: 5.5,
+  });
+
   // Reusable Walkable Suspension / Plank Bridge Builder (adds stepped solid PlatformBox segments!)
   const addWalkableBridge = (
     idPrefix: string,
@@ -1463,6 +1966,17 @@ export function buildUnifiedIsland(
     archSag = 0.55,
     withPillars = true,
   ) => {
+    placement.registerSegment({
+      id: `bridge_p1_${idPrefix}`,
+      layer: 'roads_bridges_interactives',
+      priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+      ax,
+      az,
+      bx,
+      bz,
+      halfWidth: width * 0.5 + 1.4,
+    });
+
     const dx = bx - ax;
     const dz = bz - az;
     const len = Math.hypot(dx, dz) || 1;
@@ -1555,6 +2069,19 @@ export function buildUnifiedIsland(
 
   // Reusable Level-0 Walkable Wooden Pier (Estakada) Builder
   const addWoodenPier = (id: string, x: number, z: number, yaw: number, length: number, width: number) => {
+    const dirX = Math.sin(yaw);
+    const dirZ = Math.cos(yaw);
+    placement.registerSegment({
+      id: `pier_p1_${id}`,
+      layer: 'roads_bridges_interactives',
+      priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+      ax: x,
+      az: z,
+      bx: x + dirX * length,
+      bz: z + dirZ * length,
+      halfWidth: width * 0.5 + 1.4,
+    });
+
     const deckY = 1.38;
     const pg = new THREE.Group();
     pg.position.set(x, 0, z);
@@ -1599,8 +2126,6 @@ export function buildUnifiedIsland(
     group.add(pg);
 
     // Push solid walkable PlatformBox along the pier
-    const dirX = Math.sin(yaw);
-    const dirZ = Math.cos(yaw);
     const segments = 4;
     for (let s = 0; s < segments; s++) {
       const dist = ((s + 0.5) / segments) * length;
@@ -1626,7 +2151,8 @@ export function buildUnifiedIsland(
   addWoodenPier('pier_east_cove', 54.0, 82.8, 0.42, 10.5, 3.3);
   addWoodenPier('pier_sw_cove', -56.0, 80.8, -0.45, 10.0, 3.3);
 
-  // Cozy Timber Cottages, Round Thatched Huts & Striped Market Stalls
+  // Cozy Timber Cottages, Round Thatched Huts & Striped Market Stalls (Priority 2 + solid colliders!)
+  let hutIdx = 0;
   const addVillageStructure = (
     x: number,
     z: number,
@@ -1634,8 +2160,65 @@ export function buildUnifiedIsland(
     style: 'cottage' | 'thatch' | 'stall_red' | 'stall_teal',
   ) => {
     const gy = getTerrainHeight(x, z);
+    const id = `hut_${style}_${hutIdx++}`;
+
+    if (style === 'cottage') {
+      const placed = placement.tryRegisterBox(
+        {
+          id,
+          layer: 'huts_npcs',
+          priority: PLACEMENT_PRIORITY.huts_npcs,
+          minX: x - 2.25,
+          maxX: x + 2.25,
+          minZ: z - 2.05,
+          maxZ: z + 2.05,
+          collider: { minY: gy - 0.5, maxY: gy + 4.4, halfX: 2.0, halfZ: 1.75 },
+        },
+        0.5,
+      );
+      if (!placed) {
+        placement.registerBox({
+          id,
+          layer: 'huts_npcs',
+          priority: PLACEMENT_PRIORITY.huts_npcs,
+          minX: x - 2.1,
+          maxX: x + 2.1,
+          minZ: z - 1.9,
+          maxZ: z + 1.9,
+          collider: { minY: gy - 0.5, maxY: gy + 4.4, halfX: 1.95, halfZ: 1.7 },
+        });
+      }
+    } else if (style === 'thatch') {
+      placement.tryRegisterCircle(
+        {
+          id,
+          layer: 'huts_npcs',
+          priority: PLACEMENT_PRIORITY.huts_npcs,
+          x,
+          z,
+          radius: 2.55,
+          collider: { minY: gy - 0.5, maxY: gy + 4.2, radius: 2.05 },
+        },
+        0.4,
+      );
+    } else {
+      placement.tryRegisterBox(
+        {
+          id,
+          layer: 'huts_npcs',
+          priority: PLACEMENT_PRIORITY.huts_npcs,
+          minX: x - 1.65,
+          maxX: x + 1.65,
+          minZ: z - 1.05,
+          maxZ: z + 1.05,
+          collider: { minY: gy - 0.5, maxY: gy + 2.6, halfX: 1.45, halfZ: 0.78 },
+        },
+        0.35,
+      );
+    }
+
     const hg = new THREE.Group();
-    hg.position.set(x, gy - 0.12, z);
+    hg.position.set(x, gy - 0.14, z);
     hg.rotation.y = yaw;
 
     if (style === 'cottage') {
@@ -1720,115 +2303,103 @@ export function buildUnifiedIsland(
   addVillageStructure(27.5, 57.5, -1.7, 'thatch');
   addVillageStructure(46.2, 76.2, 0.7, 'cottage');
 
-  // Sculpted Ancient Stone Frog Statues (Amphitheater Idol, NE Shrine Statue, Volcano Totem Beacon!)
+  // Sculpted Ancient Stone Frog Statues (Amphitheater Idol & NE Shrine Statue, Priority 4 + solid collider!)
+  let statueIdx = 0;
   const addSculptedStoneFrog = (
     x: number,
     y: number,
     z: number,
     yaw: number,
     scale: number,
-    style: 'amphitheater' | 'shrine' | 'totem',
+    style: 'amphitheater' | 'shrine',
   ) => {
+    placement.registerCircle({
+      id: `frog_statue_${style}_${statueIdx++}`,
+      layer: 'statues_rocks',
+      priority: PLACEMENT_PRIORITY.statues_rocks,
+      x,
+      z,
+      radius: 2.6 * scale,
+      collider: {
+        minY: y - 0.3,
+        maxY: y + 4.4 * scale,
+        radius: 1.95 * scale,
+      },
+    });
+
     const fg = new THREE.Group();
     fg.position.set(x, y, z);
     fg.rotation.y = yaw;
     fg.scale.setScalar(scale);
 
-    const bodyMat = style === 'totem' ? totemVolcanoStoneMat : ancientStoneMat;
-    const eyeMat =
-      style === 'totem'
-        ? lavaFlowMat
-        : style === 'amphitheater'
-          ? amphCrystalMat
-          : goldTrimMat;
+    const bodyMat = ancientStoneMat;
+    const eyeMat = style === 'amphitheater' ? amphCrystalMat : goldTrimMat;
 
-    if (style === 'totem') {
-      // Towering carved cylindrical Frog Totem Pillar crowning the Volcano Summit
-      const plinth = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(2.4, 2.9, 1.8, 8)), bodyMat);
-      plinth.position.y = 0.9;
-      fg.add(plinth);
-      const pillar = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(1.9, 2.3, 6.4, 8)), bodyMat);
-      pillar.position.y = 4.6;
-      pillar.castShadow = castShadows;
-      fg.add(pillar);
-      // Carved stone crown & frog face relief
-      const head = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.4, 2.2, 2.8)), bodyMat);
-      head.position.set(0, 7.6, 0.25);
-      head.castShadow = castShadows;
-      fg.add(head);
-      for (const sx of [-1.05, 1.05]) {
-        const brow = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.75, 8, 7)), bodyMat);
-        brow.position.set(sx, 8.7, 0.95);
-        fg.add(brow);
-        const eye = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.42, 8, 6)), eyeMat);
-        eye.position.set(sx, 8.65, 1.48);
-        fg.add(eye);
-      }
-      const mouth = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.4, 0.55, 0.6)), lavaFlowMat);
-      mouth.position.set(0, 7.15, 1.5);
-      fg.add(mouth);
-      // Crown crenellations
-      for (let c = -1; c <= 1; c++) {
-        const merlon = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.72, 1.15, 0.72)), bodyMat);
-        merlon.position.set(c * 1.1, 9.25, 0);
-        fg.add(merlon);
-      }
-    } else {
-      // Iconic Seated Stone Frog Idol (rounded wide body, bulging eyes, wide carved smile, mossy shoulders)
-      const dais = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.4, 1.1, 3.8)), bodyMat);
-      dais.position.y = 0.55;
-      dais.castShadow = castShadows;
-      dais.receiveShadow = true;
-      fg.add(dais);
+    // Iconic Seated Stone Frog Idol (rounded wide body, bulging eyes, wide carved smile, mossy shoulders)
+    const dais = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.4, 1.1, 3.8)), bodyMat);
+    dais.position.y = 0.55;
+    dais.castShadow = castShadows;
+    dais.receiveShadow = true;
+    fg.add(dais);
 
-      const torso = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(1.55, 10, 8)), bodyMat);
-      torso.scale.set(1.15, 0.95, 1.05);
-      torso.position.set(0, 2.15, -0.1);
-      torso.castShadow = castShadows;
-      fg.add(torso);
+    const torso = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(1.55, 10, 8)), bodyMat);
+    torso.scale.set(1.15, 0.95, 1.05);
+    torso.position.set(0, 2.15, -0.1);
+    torso.castShadow = castShadows;
+    fg.add(torso);
 
-      const head = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(1.22, 10, 8)), bodyMat);
-      head.scale.set(1.25, 0.78, 1.1);
-      head.position.set(0, 3.35, 0.25);
-      head.castShadow = castShadows;
-      fg.add(head);
+    const head = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(1.22, 10, 8)), bodyMat);
+    head.scale.set(1.25, 0.78, 1.1);
+    head.position.set(0, 3.35, 0.25);
+    head.castShadow = castShadows;
+    fg.add(head);
 
-      // Haunches & front legs
-      for (const sx of [-1.25, 1.25]) {
-        const haunch = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.78, 8, 6)), bodyMat);
-        haunch.scale.set(0.85, 0.75, 1.2);
-        haunch.position.set(sx, 1.55, -0.3);
-        fg.add(haunch);
+    // Haunches & front legs
+    for (const sx of [-1.25, 1.25]) {
+      const haunch = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.78, 8, 6)), bodyMat);
+      haunch.scale.set(0.85, 0.75, 1.2);
+      haunch.position.set(sx, 1.55, -0.3);
+      fg.add(haunch);
 
-        const arm = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.28, 0.34, 1.25, 6)), bodyMat);
-        arm.position.set(sx * 0.72, 1.65, 0.88);
-        arm.rotation.x = 0.25;
-        fg.add(arm);
+      const arm = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.28, 0.34, 1.25, 6)), bodyMat);
+      arm.position.set(sx * 0.72, 1.65, 0.88);
+      arm.rotation.x = 0.25;
+      fg.add(arm);
 
-        const eyeRidge = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.46, 8, 6)), bodyMat);
-        eyeRidge.position.set(sx * 0.62, 4.02, 0.72);
-        fg.add(eyeRidge);
+      const eyeRidge = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.46, 8, 6)), bodyMat);
+      eyeRidge.position.set(sx * 0.62, 4.02, 0.72);
+      fg.add(eyeRidge);
 
-        const eye = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.24, 7, 6)), eyeMat);
-        eye.position.set(sx * 0.62, 4.0, 1.06);
-        fg.add(eye);
-      }
-
-      // Mossy cap on head & shoulders
-      const mossCap = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.95, 8, 6)), ancientMossMat);
-      mossCap.scale.set(1.2, 0.32, 0.9);
-      mossCap.position.set(0, 4.15, -0.05);
-      fg.add(mossCap);
+      const eye = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.24, 7, 6)), eyeMat);
+      eye.position.set(sx * 0.62, 4.0, 1.06);
+      fg.add(eye);
     }
+
+    // Mossy cap on head & shoulders
+    const mossCap = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.95, 8, 6)), ancientMossMat);
+    mossCap.scale.set(1.2, 0.32, 0.9);
+    mossCap.position.set(0, 4.15, -0.05);
+    fg.add(mossCap);
 
     group.add(fg);
   };
 
-  // Wooden Lookout Watchtower Builder
+  // Wooden Lookout Watchtower Builder (Priority 2 + solid collider!)
+  let towerIdx = 0;
   const addWatchtower = (x: number, z: number, yaw: number, height: number) => {
     const gy = getTerrainHeight(x, z);
+    placement.registerCircle({
+      id: `watchtower_${towerIdx++}`,
+      layer: 'huts_npcs',
+      priority: PLACEMENT_PRIORITY.huts_npcs,
+      x,
+      z,
+      radius: 2.8,
+      collider: { minY: gy - 0.5, maxY: gy + height + 1.5, radius: 1.75 },
+    });
+
     const tg = new THREE.Group();
-    tg.position.set(x, gy - 0.15, z);
+    tg.position.set(x, gy - 0.16, z);
     tg.rotation.y = yaw;
 
     const legH = height;
@@ -1869,24 +2440,24 @@ export function buildUnifiedIsland(
     group.add(tg);
   };
 
-  // Treasure Chest Discovery Pocket Prop
+  // Upgraded Reference-Accurate Discovery Chest Prop from interactives.ts (Priority 4 + collider!)
+  let chestIdx = 0;
   const addTreasureChest = (x: number, z: number, yaw: number) => {
     const gy = getTerrainHeight(x, z);
-    const cg = new THREE.Group();
-    cg.position.set(x, gy, z);
-    cg.rotation.y = yaw;
-    const box = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.45, 0.85, 0.95)), bridgePostMat);
-    box.position.y = 0.42;
-    box.castShadow = castShadows;
-    cg.add(box);
-    const lid = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.47, 0.47, 1.46, 8, 1, false, 0, Math.PI)), bridgePlankMat);
-    lid.rotation.z = Math.PI * 0.5;
-    lid.position.y = 0.84;
-    cg.add(lid);
-    const clasp = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.26, 0.34, 0.14)), goldTrimMat);
-    clasp.position.set(0, 0.78, 0.49);
-    cg.add(clasp);
-    group.add(cg);
+    placement.registerCircle({
+      id: `discovery_chest_${chestIdx++}`,
+      layer: 'statues_rocks',
+      priority: PLACEMENT_PRIORITY.statues_rocks,
+      x,
+      z,
+      radius: 1.5,
+      collider: { minY: gy - 0.3, maxY: gy + 1.25, radius: 0.95 },
+    });
+    const chestRig = createDiscoveryChest();
+    chestRig.group.position.set(x, gy - 0.12, z);
+    chestRig.group.rotation.y = yaw;
+    trackedObjectTrees.push(chestRig.group);
+    group.add(chestRig.group);
   };
 
   // Watchtowers (matching concept art: Ch1/Ch2 overlook + NE Shrine peak!)
@@ -1897,15 +2468,24 @@ export function buildUnifiedIsland(
   const frogTowerX = -83.2;
   const frogTowerZ = 27.0;
   const frogTowerY = getTerrainHeight(frogTowerX, frogTowerZ);
+  placement.registerCircle({
+    id: 'ch1_frog_tower',
+    layer: 'statues_rocks',
+    priority: PLACEMENT_PRIORITY.statues_rocks,
+    x: frogTowerX,
+    z: frogTowerZ,
+    radius: 2.8,
+    collider: { minY: frogTowerY - 0.4, maxY: frogTowerY + 7.2, radius: 2.15 },
+  });
   const frogTowerBase = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(1.9, 2.35, 5.2, 8)), ancientStoneMat);
   frogTowerBase.position.set(frogTowerX, frogTowerY + 2.4, frogTowerZ);
   frogTowerBase.castShadow = castShadows;
   group.add(frogTowerBase);
   addSculptedStoneFrog(frogTowerX, frogTowerY + 4.9, frogTowerZ, 0.8, 0.52, 'shrine');
 
-  // NE Discovery Pocket: Stepped Ancient Frog Shrine + Discovery Chests
+  // NE Discovery Pocket: Stepped Ancient Frog Shrine + Reference Discovery Chests
   const neShrineY = getTerrainHeight(31.5, 2.5);
-  addSculptedStoneFrog(31.5, neShrineY - 0.1, 2.5, 0.45, 1.35, 'shrine');
+  addSculptedStoneFrog(31.5, neShrineY - 0.12, 2.5, 0.45, 1.35, 'shrine');
   addTreasureChest(35.8, 8.8, 0.4);
   addTreasureChest(51.5, 78.0, -0.5);
 
@@ -1976,6 +2556,18 @@ export function buildUnifiedIsland(
       alcoveArch.position.set(0, 5.4, -0.15);
       bayGroup.add(alcoveArch);
 
+      // Drape hanging jungle vines from every back cave alcove arch!
+      const inX = -Math.cos(angle);
+      const inZ = -Math.sin(angle);
+      archVineAnchors.push({
+        x: caveCenterX + bx + inX * 0.4,
+        y: caveFloorY + 7.9,
+        z: caveCenterZ + bz + inZ * 0.4,
+        scaleXZ: 0.92,
+        scaleY: 0.68 + (b % 3) * 0.14,
+        rotY: -angle,
+      });
+
       // Glowing cyan crystal spikes jutting from the alcove shadow
       const spk = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.05, 0.48, 3.1, 5)), amphCrystalMat);
       spk.position.set(b % 2 === 0 ? -1.35 : 1.35, 2.35, -0.45);
@@ -1999,14 +2591,29 @@ export function buildUnifiedIsland(
   group.add(amphRingGroup);
 
   // Giant Seated Ancient Stone Frog Idol overlooking Chapter 3 Amphitheater from North Alcove!
-  addSculptedStoneFrog(caveCenterX, caveFloorY + 0.1, caveCenterZ - 14.8, 0, 1.45, 'amphitheater');
+  addSculptedStoneFrog(caveCenterX, caveFloorY + 0.04, caveCenterZ - 14.8, 0, 1.45, 'amphitheater');
 
   // =========================================================================
-  // 0F. CHAPTER 4: VOLCANO WOODEN SCAFFOLDING & STONE FROG TOTEM SUMMIT
+  // 0F. CHAPTER 4: VOLCANO WOODEN SCAFFOLDING & SUMMIT FROG TOTEM BEACON
   // =========================================================================
   const summitPos = LANDMARKS.chapter4.finalBeacon;
-  // Iconic Stone Frog Totem Beacon Monument crowning the Volcano behind (0, -18)
-  addSculptedStoneFrog(summitPos.x, summitPos.y - 0.1, summitPos.z - 5.2, 0, 1.15, 'totem');
+  const summitTotemX = summitPos.x;
+  const summitTotemZ = summitPos.z - 5.2;
+  const summitTotemY = getTerrainHeight(summitTotemX, summitTotemZ) - 0.12;
+  const summitTotemRig: SummitFrogTotemBeaconRig = createSummitFrogTotemBeacon();
+  summitTotemRig.group.position.set(summitTotemX, summitTotemY, summitTotemZ);
+  summitTotemRig.group.scale.setScalar(1.65);
+  trackedObjectTrees.push(summitTotemRig.group);
+  placement.registerCircle({
+    id: 'summit_frog_totem_beacon',
+    layer: 'statues_rocks',
+    priority: PLACEMENT_PRIORITY.statues_rocks,
+    x: summitTotemX,
+    z: summitTotemZ,
+    radius: 3.6,
+    collider: { minY: summitTotemY - 0.4, maxY: summitTotemY + 7.2, radius: 2.3 },
+  });
+  group.add(summitTotemRig.group);
 
   // Wrap-around wooden volcano trestle scaffolding & stairs (matching concept art!)
   const scaffoldArcs: ReadonlyArray<{ x: number; y: number; z: number; yaw: number; len: number }> = [
@@ -2402,10 +3009,10 @@ export function buildUnifiedIsland(
     ],
     chapter4: [
       [-4.2, 68.5],
-      [4.2, 57.0],
-      [6.2, 39.5],
-      [-6.2, 29.5],
-      [6.2, 19.5],
+      [4.2, 51.8],
+      [4.6, 35.5],
+      [-4.6, 25.5],
+      [4.6, 15.5],
     ],
   };
 
@@ -2500,9 +3107,24 @@ export function buildUnifiedIsland(
   const cRuneVolcano = new THREE.Color(0xff9f54);
   const cRuneFlash = new THREE.Color(0xfffbe6);
 
+  // Grounding helper: samples terrain at center + 4 rim points and returns the lowest
+  // height so rocks, trees, and props on slopes NEVER float with an exposed underside!
+  const sampleGroundedY = (x: number, z: number, sampleRadius: number): number => {
+    const c = getTerrainHeight(x, z);
+    if (sampleRadius <= 0.05) return c;
+    return Math.min(
+      c,
+      getTerrainHeight(x + sampleRadius, z),
+      getTerrainHeight(x - sampleRadius, z),
+      getTerrainHeight(x, z + sampleRadius),
+      getTerrainHeight(x, z - sampleRadius),
+    );
+  };
+
   // =========================================================================
-  // 4. FRAMING-ONLY INSTANCED TREES (ZERO EMPTY FLAT WOODED PLAINS!)
-  //    Strictly placed along cliff rims, terrace edges & trail borders!
+  // 4. PRIORITY 3: TALLER (1.8–2x) CURVED JUNGLE TREES + HANGING VINES
+  //    Strictly placed along cliff rims, terrace edges & trail borders via
+  //    PlacementRegistry, with airy high canopies and solid trunk colliders!
   // =========================================================================
   interface TreePlacement {
     x: number;
@@ -2520,7 +3142,7 @@ export function buildUnifiedIsland(
   const maxPineTarget = Math.max(18, Math.round(treeCount * 0.22));
   const maxBroadleafTarget = Math.max(1, treeCount - maxPineTarget);
 
-  for (let i = 0; i < 6500 && broadleafPlacements.length + pinePlacements.length < treeCount; i++) {
+  for (let i = 0; i < 8500 && broadleafPlacements.length + pinePlacements.length < treeCount; i++) {
     const a = rand() * Math.PI * 2;
     const r = 18 + Math.sqrt(rand()) * 88;
     const tx = Math.cos(a) * r;
@@ -2531,7 +3153,7 @@ export function buildUnifiedIsland(
     }
 
     const slopeDeg = getSlopeDegrees(tx, tz);
-    if (slopeDeg > 37) continue;
+    if (slopeDeg > 36) continue;
 
     // FRAMING-ONLY RULE: trees ONLY frame cliff edges, terrace drop-offs, or trail shoulders!
     const rimDelta = Math.max(
@@ -2542,47 +3164,63 @@ export function buildUnifiedIsland(
     );
     const pm = getPathMask(tx, tz);
     const framesTrail = pm >= 0.01 && pm <= 0.24;
-    const framesCliffOrTerrace = rimDelta >= 2.1 || slopeDeg >= 11;
+    const framesCliffOrTerrace = rimDelta >= 2.0 || slopeDeg >= 10.5;
     const framesAmphitheater = Math.abs(Math.hypot(tx - caveCenterX, tz - caveCenterZ) - 24.5) < 4.5;
     if (!framesTrail && !framesCliffOrTerrace && !framesAmphitheater) {
       continue;
     }
-
-    // Keep trees cleanly separated so canopies form readable clusters without clutter
-    let tooClose = false;
-    for (let k = broadleafPlacements.length - 1; k >= Math.max(0, broadleafPlacements.length - 36); k--) {
-      if (Math.hypot(tx - broadleafPlacements[k].x, tz - broadleafPlacements[k].z) < 4.2) {
-        tooClose = true;
-        break;
-      }
-    }
-    if (tooClose) continue;
 
     const inCanyonOrHigh = (tx < -22 && tz < -10) || ty > 20.0;
     const wantsPine =
       pinePlacements.length < maxPineTarget &&
       ((inCanyonOrHigh && rand() < 0.72) || (!inCanyonOrHigh && ty > 15.0 && rand() < 0.2));
 
+    const sc = wantsPine ? 0.9 + rand() * 0.65 : 0.88 + rand() * 0.42;
+    const spacingR = wantsPine ? 2.15 * sc : 2.55 * sc;
+    const trunkColR = wantsPine ? Math.max(0.38, 0.44 * sc) : Math.max(0.46, 0.56 * sc);
+    const groundedY = sampleGroundedY(tx, tz, 0.55 * sc) - 0.34;
+
+    if (
+      !placement.tryRegisterCircle(
+        {
+          id: `tree_${broadleafPlacements.length + pinePlacements.length}`,
+          layer: 'tall_trees',
+          priority: PLACEMENT_PRIORITY.tall_trees,
+          x: tx,
+          z: tz,
+          radius: spacingR,
+          collider: {
+            minY: groundedY - 0.4,
+            maxY: groundedY + (wantsPine ? 5.6 : 7.8) * sc,
+            radius: trunkColR,
+          },
+        },
+        0.35,
+      )
+    ) {
+      continue;
+    }
+
     if (wantsPine) {
       pinePlacements.push({
         x: tx,
-        y: ty - 0.35,
+        y: groundedY,
         z: tz,
-        scale: 0.92 + rand() * 0.78,
-        scaleY: 1.0 + rand() * 0.22,
+        scale: sc,
+        scaleY: 1.0 + rand() * 0.18,
         rotY: rand() * Math.PI * 2,
         tint: rand(),
         kind: 'pine',
       });
     } else if (broadleafPlacements.length < maxBroadleafTarget) {
       const groveNoise = valueNoise2D(tx * 0.045 + 5.7, tz * 0.045 - 3.9);
-      const isAutumn = rand() < (groveNoise > 0.56 ? 0.45 : 0.16);
+      const isAutumn = rand() < (groveNoise > 0.56 ? 0.42 : 0.14);
       broadleafPlacements.push({
         x: tx,
-        y: ty - 0.32,
+        y: groundedY,
         z: tz,
-        scale: 0.88 + rand() * 0.74,
-        scaleY: isAutumn ? 0.96 + rand() * 0.2 : 0.9 + rand() * 0.22,
+        scale: sc,
+        scaleY: isAutumn ? 0.96 + rand() * 0.16 : 0.94 + rand() * 0.18,
         rotY: rand() * Math.PI * 2,
         tint: rand(),
         kind: isAutumn ? 'autumn' : 'oak',
@@ -2594,25 +3232,20 @@ export function buildUnifiedIsland(
   const oakCanopyGeo = trackGeo(createBillowingCanopyGeometry());
 
   const oakTrunkMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x765136,
+    new THREE.MeshToonMaterial({
+      color: 0x7c563a,
       vertexColors: true,
-      normalMap: treeBarkMaps.normalMap,
-      normalScale: new THREE.Vector2(0.95, 0.95),
-      roughnessMap: treeBarkMaps.roughnessMap,
-      roughness: 0.92,
-      metalness: 0.03,
+      gradientMap: toonGrad,
     }),
   );
   const oakCanopyMat = trackMat(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshToonMaterial({
       color: 0xffffff,
       vertexColors: true,
-      roughness: 0.78,
-      metalness: 0.02,
+      gradientMap: toonGrad,
     }),
   );
-  applyFoliageWindAndRimShader(oakCanopyMat, shaderTime, 0.15, 0xffe99e, 0.24);
+  applyFoliageWindAndRimShader(oakCanopyMat, shaderTime, 0.22, 0xffe99e, 0.26);
 
   const oakTrunksInst = new THREE.InstancedMesh(
     oakTrunkGeo,
@@ -2632,19 +3265,39 @@ export function buildUnifiedIsland(
   oakCanopiesInst.receiveShadow = true;
 
   const cOakDeep = new THREE.Color(0x367d3c);
-  const cOakMid = new THREE.Color(0x4e9b44);
-  const cOakSun = new THREE.Color(0x72b64c);
+  const cOakMid = new THREE.Color(0x4f9f44);
+  const cOakSun = new THREE.Color(0x78be4e);
   const cAutumnOchre = new THREE.Color(0xe69432);
   const cAutumnBurnt = new THREE.Color(0xd96d24);
   const cAutumnGold = new THREE.Color(0xf0bc3e);
   const cBarkWarm = new THREE.Color(0xffffff);
   const cBarkDark = new THREE.Color(0xd8cbc0);
 
+  // Collect hanging vine anchor transforms descending from upper tree boughs & rock arches!
+  interface VinePlacement {
+    x: number;
+    y: number;
+    z: number;
+    scaleXZ: number;
+    scaleY: number;
+    rotY: number;
+    colorHex: number;
+  }
+  const vinePlacements: VinePlacement[] = [];
+  const vinePalette = [0x3d8a3f, 0x4ca645, 0x62b84f, 0x2f7539];
+  const boughVineOffsets: ReadonlyArray<[number, number, number]> = [
+    [1.75, 7.65, 0.72],
+    [-1.62, 7.85, 0.92],
+    [-0.32, 7.55, -1.68],
+    [0.92, 8.15, -1.22],
+  ];
+
   for (let idx = 0; idx < broadleafPlacements.length; idx++) {
     const p = broadleafPlacements[idx];
+    const totalSy = p.scale * p.scaleY;
     dummy.position.set(p.x, p.y, p.z);
     dummy.rotation.set(0, p.rotY, 0);
-    dummy.scale.set(p.scale, p.scale * p.scaleY, p.scale);
+    dummy.scale.set(p.scale, totalSy, p.scale);
     dummy.updateMatrix();
     oakTrunksInst.setMatrixAt(idx, dummy.matrix);
     oakCanopiesInst.setMatrixAt(idx, dummy.matrix);
@@ -2665,6 +3318,27 @@ export function buildUnifiedIsland(
       }
       oakCanopiesInst.setColorAt(idx, instColor);
     }
+
+    // Hang lush swaying jungle vines from ~65% of broadleaf trees (keep golden autumn trees airy)
+    const maxVinesPerTree = p.kind === 'autumn' ? 1 : 2 + (idx % 2);
+    const cosY = Math.cos(p.rotY);
+    const sinY = Math.sin(p.rotY);
+    for (let v = 0; v < maxVinesPerTree && vinePlacements.length < 440; v++) {
+      const [ox, oy, oz] = boughVineOffsets[(idx + v) % boughVineOffsets.length];
+      const wx = p.x + (ox * cosY + oz * sinY) * p.scale;
+      const wz = p.z + (-ox * sinY + oz * cosY) * p.scale;
+      const wy = p.y + oy * totalSy;
+      const vLen = 0.68 + rand() * 0.62;
+      vinePlacements.push({
+        x: wx,
+        y: wy,
+        z: wz,
+        scaleXZ: 0.78 + rand() * 0.48,
+        scaleY: vLen,
+        rotY: rand() * Math.PI * 2,
+        colorHex: vinePalette[(idx + v) % vinePalette.length],
+      });
+    }
   }
   oakTrunksInst.instanceMatrix.needsUpdate = true;
   oakCanopiesInst.instanceMatrix.needsUpdate = true;
@@ -2674,7 +3348,54 @@ export function buildUnifiedIsland(
   oakCanopiesInst.computeBoundingSphere();
   group.add(oakTrunksInst, oakCanopiesInst);
 
-  // 4B. Coastal & Canyon Pines
+  // Also drape vines across Ch2 grotto arch, waterfall rock clefts, and Ch3 amphitheater back arches!
+  for (const va of archVineAnchors) {
+    vinePlacements.push({
+      x: va.x,
+      y: va.y,
+      z: va.z,
+      scaleXZ: va.scaleXZ,
+      scaleY: va.scaleY,
+      rotY: va.rotY,
+      colorHex: vinePalette[Math.floor(rand() * vinePalette.length)],
+    });
+  }
+
+  const vineGeo = trackGeo(createHangingVineClusterGeometry());
+  const vineMat = trackMat(
+    new THREE.MeshToonMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      gradientMap: toonGrad,
+      side: THREE.DoubleSide,
+    }),
+  );
+  applyVineWindShader(vineMat, shaderTime, 0.24, {
+    mode: 'hanging',
+    length: 4.5,
+    rimStrength: 0.22,
+    rimColorHex: 0xaef594,
+  });
+  const placedVineCount = vinePlacements.length;
+  const vinesInst = new THREE.InstancedMesh(vineGeo, vineMat, Math.max(1, placedVineCount));
+  vinesInst.count = placedVineCount;
+  vinesInst.castShadow = false;
+  vinesInst.receiveShadow = true;
+  for (let i = 0; i < placedVineCount; i++) {
+    const v = vinePlacements[i];
+    dummy.position.set(v.x, v.y, v.z);
+    dummy.rotation.set(0, v.rotY, 0);
+    dummy.scale.set(v.scaleXZ, v.scaleY, v.scaleXZ);
+    dummy.updateMatrix();
+    vinesInst.setMatrixAt(i, dummy.matrix);
+    vinesInst.setColorAt(i, instColor.setHex(v.colorHex));
+  }
+  vinesInst.instanceMatrix.needsUpdate = true;
+  if (vinesInst.instanceColor) vinesInst.instanceColor.needsUpdate = true;
+  vinesInst.computeBoundingSphere();
+  group.add(vinesInst);
+
+  // 4B. Taller Coastal & Canyon Pines
   const applyCanopyVertexAo = (
     geo: THREE.BufferGeometry,
     minY: number,
@@ -2705,41 +3426,37 @@ export function buildUnifiedIsland(
     geo.setAttribute('color', new THREE.BufferAttribute(vColors, 3));
   };
 
-  const pineTrunkGeo = trackGeo(new THREE.CylinderGeometry(0.24, 0.5, 3.4, 7));
-  pineTrunkGeo.translate(0, 1.7, 0);
+  // ~1.65x taller pine trunk so lower canopy starts high above sightline (~5.2m)
+  const pineTrunkGeo = trackGeo(new THREE.CylinderGeometry(0.24, 0.54, 5.8, 7));
+  pineTrunkGeo.translate(0, 2.9, 0);
 
-  const pineTierLow = new THREE.ConeGeometry(2.15, 3.6, 8, 2);
-  pineTierLow.translate(0, 3.8, 0);
-  applyCanopyVertexAo(pineTierLow, 2.0, 5.6, 0.54, 1.04);
+  const pineTierLow = new THREE.ConeGeometry(2.35, 3.85, 8, 2);
+  pineTierLow.translate(0, 6.4, 0);
+  applyCanopyVertexAo(pineTierLow, 4.4, 8.35, 0.54, 1.04);
 
-  const pineTierMid = new THREE.ConeGeometry(1.68, 3.15, 8, 2);
-  pineTierMid.translate(0, 5.6, 0);
-  applyCanopyVertexAo(pineTierMid, 4.0, 7.2, 0.62, 1.08);
+  const pineTierMid = new THREE.ConeGeometry(1.85, 3.45, 8, 2);
+  pineTierMid.translate(0, 8.45, 0);
+  applyCanopyVertexAo(pineTierMid, 6.7, 10.2, 0.62, 1.08);
 
-  const pineTierHigh = new THREE.ConeGeometry(1.16, 2.65, 8, 2);
-  pineTierHigh.translate(0, 7.25, 0);
-  applyCanopyVertexAo(pineTierHigh, 5.9, 8.6, 0.72, 1.15);
+  const pineTierHigh = new THREE.ConeGeometry(1.28, 3.05, 8, 2);
+  pineTierHigh.translate(0, 10.45, 0);
+  applyCanopyVertexAo(pineTierHigh, 8.9, 12.0, 0.72, 1.15);
 
   const pineCanopyGeo = trackGeo(mergeStylizedGeometries([pineTierLow, pineTierMid, pineTierHigh], false));
   const pineTrunkMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x5c402c,
-      normalMap: treeBarkMaps.normalMap,
-      normalScale: new THREE.Vector2(0.95, 0.95),
-      roughnessMap: treeBarkMaps.roughnessMap,
-      roughness: 0.92,
-      metalness: 0.03,
+    new THREE.MeshToonMaterial({
+      color: 0x62432e,
+      gradientMap: toonGrad,
     }),
   );
   const pineCanopyMat = trackMat(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshToonMaterial({
       color: 0xffffff,
       vertexColors: true,
-      roughness: 0.8,
-      metalness: 0.02,
+      gradientMap: toonGrad,
     }),
   );
-  applyFoliageWindAndRimShader(pineCanopyMat, shaderTime, 0.18, 0xcff5a6, 0.24);
+  applyFoliageWindAndRimShader(pineCanopyMat, shaderTime, 0.2, 0xcff5a6, 0.24);
 
   const pineTrunksInst = new THREE.InstancedMesh(
     pineTrunkGeo,
@@ -2780,20 +3497,16 @@ export function buildUnifiedIsland(
   pineCanopiesInst.computeBoundingSphere();
   group.add(pineTrunksInst, pineCanopiesInst);
 
-  // 4C. Volcanic Charred Trees around Chapter 4 outer basalt terraces (~20)
+  // 4C. STRICT Chapter 4-ONLY Volcanic Charred Trees (NEVER leak into Hub/Ch1/Ch2/Ch3!)
   const volcanicTreeGeos = createVolcanicTreeGeometries();
   const volcanicTrunkGeo = trackGeo(volcanicTreeGeos.trunkGeo);
   const volcanicEmberGeo = trackGeo(volcanicTreeGeos.emberTuftsGeo);
 
   const volcanicTrunkMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x2a2222,
+    new THREE.MeshToonMaterial({
+      color: 0x2e2426,
       vertexColors: true,
-      normalMap: treeBarkMaps.normalMap,
-      normalScale: new THREE.Vector2(1.05, 1.05),
-      roughnessMap: treeBarkMaps.roughnessMap,
-      roughness: 0.94,
-      metalness: 0.06,
+      gradientMap: toonGrad,
     }),
   );
   const volcanicEmberMat = trackMat(
@@ -2818,23 +3531,50 @@ export function buildUnifiedIsland(
     tint: number;
   }
   const volcanicTrees: VolcanicTreeNode[] = [];
-  for (let i = 0; i < 900 && volcanicTrees.length < 20; i++) {
+  for (let i = 0; i < 2400 && volcanicTrees.length < 16; i++) {
     const a = rand() * Math.PI * 2;
-    const r = 32.5 + rand() * 16.0;
+    const r = 8.0 + rand() * 26.5;
     const vx = Math.cos(a) * r;
     const vz = -6 + Math.sin(a) * r;
-    if (isInObstacleKeepOut(vx, vz, 1.0)) continue;
+    if (vz >= 42 || Math.hypot(vx, vz + 6) >= 35) continue;
+    // Keep clear of Ch4 central ascent stairs & NE Frog Shrine pocket (pools/beacon/totem checked by PlacementRegistry)
+    if (Math.abs(vx) < 7.5 && vz > -21 && vz < 46) continue;
+    if (Math.hypot(vx - 35.5, vz - 6.5) < 14.5) continue;
     const vy = getTerrainHeight(vx, vz);
-    if (vy < 12.0 || vy > 40.0) continue;
-    if (getSlopeDegrees(vx, vz) > 38) continue;
+    if (vy < 14.0 || vy > 68.5) continue;
+    if (getSlopeDegrees(vx, vz) >= 30) continue;
+
+    const sc = 0.85 + rand() * 0.52;
+    const groundedY = sampleGroundedY(vx, vz, 0.5 * sc) - 0.24;
+    if (
+      !placement.tryRegisterCircle(
+        {
+          id: `vtree_${volcanicTrees.length}`,
+          layer: 'tall_trees',
+          priority: PLACEMENT_PRIORITY.tall_trees,
+          x: vx,
+          z: vz,
+          radius: 1.8 * sc,
+          collider: {
+            minY: groundedY - 0.4,
+            maxY: groundedY + 5.2 * sc,
+            radius: 0.46 * sc,
+          },
+        },
+        0.35,
+      )
+    ) {
+      continue;
+    }
+
     volcanicTrees.push({
       x: vx,
-      y: vy - 0.35,
+      y: groundedY,
       z: vz,
-      scale: 0.88 + rand() * 0.62,
+      scale: sc,
       rotY: rand() * Math.PI * 2,
-      tiltX: (rand() - 0.5) * 0.16,
-      tiltZ: (rand() - 0.5) * 0.16,
+      tiltX: (rand() - 0.5) * 0.12,
+      tiltZ: (rand() - 0.5) * 0.12,
       tint: rand(),
     });
   }
@@ -2874,126 +3614,19 @@ export function buildUnifiedIsland(
   group.add(volcanicTrunksInst, volcanicEmbersInst);
 
   // =========================================================================
-  // 5. WILDFLOWERS (240) & FOREST FERN TUFTS (170) WITH WIND SWAY SHADER
-  // =========================================================================
-  interface FloraNode {
-    x: number;
-    y: number;
-    z: number;
-    scale: number;
-    rotY: number;
-    colorHex: number;
-  }
-  const flowerPalette = [0xffe066, 0xff8c6b, 0xcab6ff, 0xfff6dc, 0xffb3c1];
-  const flowers: FloraNode[] = [];
-  for (let i = 0; i < 1600 && flowers.length < 240; i++) {
-    const nearHub = i < 240;
-    const a = rand() * Math.PI * 2;
-    const r = nearHub ? 8.0 + rand() * 24 : 16 + Math.sqrt(rand()) * 86;
-    const fx = Math.cos(a) * r;
-    const fz = nearHub ? 62 + HUB_SHIFT.z + Math.sin(a) * r : islandCenterZ + Math.sin(a) * r;
-    const fy = getTerrainHeight(fx, fz);
-    if (fy < 2.3 || fy > 26 || getTerrainNormalTuple(fx, fz)[1] < 0.88 || isInFloraKeepOut(fx, fz)) {
-      continue;
-    }
-    flowers.push({
-      x: fx,
-      y: fy,
-      z: fz,
-      scale: 0.72 + rand() * 0.65,
-      rotY: rand() * Math.PI * 2,
-      colorHex: flowerPalette[Math.floor(rand() * flowerPalette.length)],
-    });
-  }
-
-  const stemGeo = trackGeo(new THREE.CylinderGeometry(0.045, 0.11, 0.42, 5));
-  stemGeo.translate(0, 0.17, 0);
-  const blossomGeo = trackGeo(new THREE.DodecahedronGeometry(0.17, 0));
-  blossomGeo.translate(0, 0.42, 0);
-  const stemMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x3b7638, roughness: 0.86 }));
-  const blossomMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.54 }));
-  applyFoliageWindAndRimShader(stemMat, shaderTime, 0.12, 0xd8f59a, 0.16);
-  applyFoliageWindAndRimShader(blossomMat, shaderTime, 0.16, 0xfff6cc, 0.22);
-
-  const flowerStemsInst = new THREE.InstancedMesh(stemGeo, stemMat, Math.max(1, flowers.length));
-  const flowerHeadsInst = new THREE.InstancedMesh(blossomGeo, blossomMat, Math.max(1, flowers.length));
-  flowerStemsInst.count = flowers.length;
-  flowerHeadsInst.count = flowers.length;
-  for (let i = 0; i < flowers.length; i++) {
-    const f = flowers[i];
-    dummy.position.set(f.x, f.y - 0.08, f.z);
-    dummy.rotation.set(0, f.rotY, 0);
-    dummy.scale.setScalar(f.scale);
-    dummy.updateMatrix();
-    flowerStemsInst.setMatrixAt(i, dummy.matrix);
-    flowerHeadsInst.setMatrixAt(i, dummy.matrix);
-    flowerHeadsInst.setColorAt(i, instColor.setHex(f.colorHex));
-  }
-  flowerStemsInst.instanceMatrix.needsUpdate = true;
-  flowerHeadsInst.instanceMatrix.needsUpdate = true;
-  if (flowerHeadsInst.instanceColor) flowerHeadsInst.instanceColor.needsUpdate = true;
-  flowerStemsInst.computeBoundingSphere();
-  flowerHeadsInst.computeBoundingSphere();
-  group.add(flowerStemsInst, flowerHeadsInst);
-
-  const ferns: FloraNode[] = [];
-  for (let i = 0; i < 1500 && ferns.length < 170; i++) {
-    const a = rand() * Math.PI * 2;
-    const r = 16 + Math.sqrt(rand()) * 88;
-    const fx = Math.cos(a) * r;
-    const fz = islandCenterZ + Math.sin(a) * r;
-    const fy = getTerrainHeight(fx, fz);
-    if (fy < 2.2 || fy > 26 || getTerrainNormalTuple(fx, fz)[1] < 0.89 || isInFloraKeepOut(fx, fz)) {
-      continue;
-    }
-    ferns.push({
-      x: fx,
-      y: fy,
-      z: fz,
-      scale: 0.72 + rand() * 0.75,
-      rotY: rand() * Math.PI * 2,
-      colorHex: rand() > 0.5 ? 0x3f8440 : 0x589b4a,
-    });
-  }
-  const fernGeo = trackGeo(new THREE.ConeGeometry(0.54, 0.44, 6));
-  fernGeo.scale(1.12, 0.62, 1.12);
-  fernGeo.translate(0, 0.14, 0);
-  const fernMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.84 }));
-  applyFoliageWindAndRimShader(fernMat, shaderTime, 0.14, 0xdcf79e, 0.2);
-  const fernsInst = new THREE.InstancedMesh(fernGeo, fernMat, Math.max(1, ferns.length));
-  fernsInst.count = ferns.length;
-  for (let i = 0; i < ferns.length; i++) {
-    const f = ferns[i];
-    dummy.position.set(f.x, f.y - 0.12, f.z);
-    dummy.rotation.set(0, f.rotY, 0);
-    dummy.scale.setScalar(f.scale);
-    dummy.updateMatrix();
-    fernsInst.setMatrixAt(i, dummy.matrix);
-    fernsInst.setColorAt(i, instColor.setHex(f.colorHex));
-  }
-  fernsInst.instanceMatrix.needsUpdate = true;
-  if (fernsInst.instanceColor) fernsInst.instanceColor.needsUpdate = true;
-  fernsInst.computeBoundingSphere();
-  group.add(fernsInst);
-
-  // =========================================================================
-  // 6. BIOME ROCKS: MOSSY BOULDERS, COASTAL SEA STACKS, CRYSTAL & BASALT ROCKS
+  // 5. PRIORITY 4: GROUNDED BIOME ROCKS, SEA STACKS, CRYSTALS & CH4 BASALT
   // =========================================================================
   const mossyRockGeo = trackGeo(createBoulderGeometry(true));
   const seaRockGeo = trackGeo(createBoulderGeometry(false));
   const rockMat = trackMat(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshToonMaterial({
       color: 0xffffff,
       vertexColors: true,
-      normalMap: rockMaps.normalMap,
-      normalScale: new THREE.Vector2(0.88, 0.88),
-      roughnessMap: rockMaps.roughnessMap,
-      roughness: 0.9,
-      metalness: 0.05,
+      gradientMap: toonGrad,
     }),
   );
 
-  // 6A. Mossy Diorama Boulders framing cliff bases & terraces (125)
+  // 5A. Mossy Diorama Boulders framing cliff bases & terraces (125)
   const forestRocksInst = new THREE.InstancedMesh(mossyRockGeo, rockMat, 125);
   forestRocksInst.castShadow = castShadows;
   forestRocksInst.receiveShadow = true;
@@ -3001,19 +3634,46 @@ export function buildUnifiedIsland(
   const cMossRockWarm = new THREE.Color(0xe6e8de);
 
   let placedForestRocks = 0;
-  for (let i = 0; i < 1200 && placedForestRocks < 125; i++) {
+  for (let i = 0; i < 1600 && placedForestRocks < 125; i++) {
     const a = rand() * Math.PI * 2;
     const r = 18 + rand() * 88;
     const rx = Math.cos(a) * r;
     const rz = islandCenterZ + Math.sin(a) * r;
     if (isInObstacleKeepOut(rx, rz, 0.6)) continue;
-    if (Math.hypot(rx, rz + 6) < 42) continue;
+    if (Math.hypot(rx, rz + 6) < 40) continue;
     const ry = getTerrainHeight(rx, rz);
     if (ry < 1.8 || ry > 27.5) continue;
-    const sc = 1.05 + rand() * 2.2;
-    dummy.position.set(rx, ry - sc * 0.14, rz);
-    dummy.rotation.set((rand() - 0.5) * 0.25, rand() * Math.PI * 2, (rand() - 0.5) * 0.25);
-    dummy.scale.set(sc * (0.85 + rand() * 0.4), sc * (0.64 + rand() * 0.24), sc * (0.85 + rand() * 0.4));
+    if (getSlopeDegrees(rx, rz) > 34) continue;
+    const sc = 1.0 + rand() * 1.95;
+    const groundedY = sampleGroundedY(rx, rz, sc * 0.55) - Math.max(0.16, sc * 0.28);
+
+    if (
+      !placement.tryRegisterCircle(
+        {
+          id: `frock_${placedForestRocks}`,
+          layer: 'statues_rocks',
+          priority: PLACEMENT_PRIORITY.statues_rocks,
+          x: rx,
+          z: rz,
+          radius: sc * 0.92,
+          collider:
+            sc >= 1.15
+              ? {
+                  minY: groundedY - 0.3,
+                  maxY: groundedY + sc * 1.1,
+                  radius: sc * 0.72,
+                }
+              : undefined,
+        },
+        0.35,
+      )
+    ) {
+      continue;
+    }
+
+    dummy.position.set(rx, groundedY + sc * 0.14, rz);
+    dummy.rotation.set((rand() - 0.5) * 0.22, rand() * Math.PI * 2, (rand() - 0.5) * 0.22);
+    dummy.scale.set(sc * (0.85 + rand() * 0.35), sc * (0.68 + rand() * 0.22), sc * (0.85 + rand() * 0.35));
     dummy.updateMatrix();
     forestRocksInst.setMatrixAt(placedForestRocks, dummy.matrix);
     forestRocksInst.setColorAt(placedForestRocks, instColor.copy(cMossRockLight).lerp(cMossRockWarm, rand()));
@@ -3025,7 +3685,7 @@ export function buildUnifiedIsland(
   forestRocksInst.computeBoundingSphere();
   group.add(forestRocksInst);
 
-  // 6B. Coastal Sea Rocks framing the compact turquoise bays (48 stacks)
+  // 5B. Coastal Sea Rocks framing the compact turquoise bays (48 stacks)
   const seaRocksInst = new THREE.InstancedMesh(seaRockGeo, rockMat, 48);
   seaRocksInst.castShadow = castShadows;
   seaRocksInst.receiveShadow = true;
@@ -3049,16 +3709,12 @@ export function buildUnifiedIsland(
   seaRocksInst.computeBoundingSphere();
   group.add(seaRocksInst);
 
-  // 6C. Chapter 3 Crystal Cave Rocks framing the Amphitheater cliffs & outer entrance (~18)
+  // 5C. Chapter 3 Crystal Cave Rocks framing the Amphitheater cliffs & outer entrance (~18)
   const crystalSpikeGeo = trackGeo(createCrystalSpikeClusterGeometry());
   const crystalRockMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x354858,
-      normalMap: rockMaps.normalMap,
-      normalScale: new THREE.Vector2(0.95, 0.95),
-      roughnessMap: rockMaps.roughnessMap,
-      roughness: 0.86,
-      metalness: 0.08,
+    new THREE.MeshToonMaterial({
+      color: 0x3b5061,
+      gradientMap: toonGrad,
     }),
   );
   const crystalSpikeMat = trackMat(
@@ -3084,7 +3740,7 @@ export function buildUnifiedIsland(
     tiltZ: number;
   }
   const crystalRocks: SpecialRockNode[] = [];
-  for (let i = 0; i < 420 && crystalRocks.length < 18; i++) {
+  for (let i = 0; i < 650 && crystalRocks.length < 18; i++) {
     let cx = 0;
     let cz = 0;
     if (crystalRocks.length < 6) {
@@ -3100,17 +3756,41 @@ export function buildUnifiedIsland(
     if (isInObstacleKeepOut(cx, cz, 0.4)) continue;
     const cy = getTerrainHeight(cx, cz);
     if (cy < 4.0) continue;
-    const sc = 1.1 + rand() * 1.15;
+    if (getSlopeDegrees(cx, cz) > 34) continue;
+    const sc = 1.05 + rand() * 1.1;
+    const groundedY = sampleGroundedY(cx, cz, sc * 0.5) - Math.max(0.18, sc * 0.28);
+
+    if (
+      !placement.tryRegisterCircle(
+        {
+          id: `crock_${crystalRocks.length}`,
+          layer: 'statues_rocks',
+          priority: PLACEMENT_PRIORITY.statues_rocks,
+          x: cx,
+          z: cz,
+          radius: sc * 0.9,
+          collider: {
+            minY: groundedY - 0.3,
+            maxY: groundedY + sc * 1.3,
+            radius: sc * 0.72,
+          },
+        },
+        0.3,
+      )
+    ) {
+      continue;
+    }
+
     crystalRocks.push({
       x: cx,
-      y: cy - sc * 0.18,
+      y: groundedY + sc * 0.14,
       z: cz,
       sx: sc * (0.9 + rand() * 0.35),
       sy: sc * (0.76 + rand() * 0.25),
       sz: sc * (0.9 + rand() * 0.35),
       rotY: rand() * Math.PI * 2,
-      tiltX: (rand() - 0.5) * 0.22,
-      tiltZ: (rand() - 0.5) * 0.22,
+      tiltX: (rand() - 0.5) * 0.18,
+      tiltZ: (rand() - 0.5) * 0.18,
     });
   }
 
@@ -3144,16 +3824,12 @@ export function buildUnifiedIsland(
   crystalSpikesInst.computeBoundingSphere();
   group.add(crystalRockBaseInst, crystalSpikesInst);
 
-  // 6D. Chapter 4 Magma-Cracked Volcanic Basalt Rocks (~20 framing Volcano flanks)
+  // 5D. STRICT Chapter 4-ONLY Magma-Cracked Volcanic Basalt Rocks (fixes floating rock!)
   const magmaSeamGeo = trackGeo(createMagmaSeamGeometry());
   const basaltRockMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x302629,
-      normalMap: rockMaps.normalMap,
-      normalScale: new THREE.Vector2(1.05, 1.05),
-      roughnessMap: rockMaps.roughnessMap,
-      roughness: 0.9,
-      metalness: 0.1,
+    new THREE.MeshToonMaterial({
+      color: 0x352b2e,
+      gradientMap: toonGrad,
     }),
   );
   const basaltMagmaMat = trackMat(
@@ -3167,25 +3843,54 @@ export function buildUnifiedIsland(
   );
 
   const basaltRocks: SpecialRockNode[] = [];
-  for (let i = 0; i < 650 && basaltRocks.length < 20; i++) {
+  for (let i = 0; i < 2400 && basaltRocks.length < 20; i++) {
     const a = rand() * Math.PI * 2;
-    const r = 32.5 + rand() * 16.0;
+    const r = 6.5 + rand() * 28.0;
     const bx = Math.cos(a) * r;
     const bz = -6 + Math.sin(a) * r;
-    if (isInObstacleKeepOut(bx, bz, 0.5)) continue;
+    // STRICT Ch4 interior gate: NEVER spawn over Hub, Ch1, Ch2, or Ch3 meadows!
+    if (bz >= 42 || Math.hypot(bx, bz + 6) >= 35) continue;
+    // Keep clear of Ch4 central ascent stairs & NE Frog Shrine pocket (pools/beacon/totem checked by PlacementRegistry)
+    if (Math.abs(bx) < 6.0 && bz > -20 && bz < 46) continue;
+    if (Math.hypot(bx - 35.5, bz - 6.5) < 14.5) continue;
     const by = getTerrainHeight(bx, bz);
-    if (by < 10.5 || by > 42.0) continue;
-    const sc = 1.15 + rand() * 1.45;
+    if (by < 14.0 || by > 68.5) continue;
+    if (getSlopeDegrees(bx, bz) >= 30) continue;
+
+    const sc = 1.1 + rand() * 1.3;
+    const groundedY = sampleGroundedY(bx, bz, sc * 0.58) - Math.max(0.22, sc * 0.36);
+
+    if (
+      !placement.tryRegisterCircle(
+        {
+          id: `brock_${basaltRocks.length}`,
+          layer: 'statues_rocks',
+          priority: PLACEMENT_PRIORITY.statues_rocks,
+          x: bx,
+          z: bz,
+          radius: sc * 0.92,
+          collider: {
+            minY: groundedY - 0.35,
+            maxY: groundedY + sc * 1.15,
+            radius: sc * 0.72,
+          },
+        },
+        0.35,
+      )
+    ) {
+      continue;
+    }
+
     basaltRocks.push({
       x: bx,
-      y: by - sc * 0.18,
+      y: groundedY + sc * 0.12,
       z: bz,
-      sx: sc * (0.9 + rand() * 0.4),
-      sy: sc * (0.72 + rand() * 0.28),
-      sz: sc * (0.9 + rand() * 0.4),
+      sx: sc * (0.9 + rand() * 0.35),
+      sy: sc * (0.72 + rand() * 0.24),
+      sz: sc * (0.9 + rand() * 0.35),
       rotY: rand() * Math.PI * 2,
-      tiltX: (rand() - 0.5) * 0.35,
-      tiltZ: (rand() - 0.5) * 0.35,
+      tiltX: (rand() - 0.5) * 0.18,
+      tiltZ: (rand() - 0.5) * 0.18,
     });
   }
 
@@ -3218,6 +3923,308 @@ export function buildUnifiedIsland(
   basaltRockInst.computeBoundingSphere();
   basaltMagmaInst.computeBoundingSphere();
   group.add(basaltRockInst, basaltMagmaInst);
+
+  // =========================================================================
+  // 6. PRIORITY 5: RICH INSTANCED JUNGLE FLORA (ALL PLACEMENT-CHECKED!)
+  //    (a) Broad tropical giant leaves, (b) Multi-frond ferns,
+  //    (c) Rounded flowering shrubs, (d) Tropical wildflowers, (e) Grass tufts
+  // =========================================================================
+  interface FloraNode {
+    x: number;
+    y: number;
+    z: number;
+    scale: number;
+    rotY: number;
+    colorHex: number;
+  }
+
+  // 6A. Broad Tropical Giant Jungle Leaves (fanning fronds near trunks, rivers & ponds!)
+  const giantLeafPalette = [0x3c8f42, 0x4ca64a, 0x2f7d40, 0x62b44e];
+  const giantLeaves: FloraNode[] = [];
+
+  const tryPlaceGiantLeaf = (lx: number, lz: number, sc: number): boolean => {
+    const ly = getTerrainHeight(lx, lz);
+    if (ly < 2.2 || ly > 27.5 || getTerrainNormalTuple(lx, lz)[1] < 0.85 || isInFloraKeepOut(lx, lz)) {
+      return false;
+    }
+    if (
+      !placement.tryRegisterCircle(
+        {
+          id: `gleaf_${giantLeaves.length}`,
+          layer: 'flora',
+          priority: PLACEMENT_PRIORITY.flora,
+          x: lx,
+          z: lz,
+          radius: 0.78 * sc,
+        },
+        0.16,
+      )
+    ) {
+      return false;
+    }
+    giantLeaves.push({
+      x: lx,
+      y: ly - 0.1,
+      z: lz,
+      scale: sc,
+      rotY: rand() * Math.PI * 2,
+      colorHex: giantLeafPalette[Math.floor(rand() * giantLeafPalette.length)],
+    });
+    return true;
+  };
+
+  // Ring around tall jungle trees & pond banks first for lush diorama storytelling
+  for (let i = 0; i < broadleafPlacements.length && giantLeaves.length < 150; i++) {
+    const t = broadleafPlacements[i];
+    const ang = rand() * Math.PI * 2;
+    const dist = 1.65 + rand() * 1.4;
+    tryPlaceGiantLeaf(t.x + Math.cos(ang) * dist, t.z + Math.sin(ang) * dist, 0.85 + rand() * 0.65);
+  }
+  for (let i = 0; i < WATER_POOLS.length && giantLeaves.length < 210; i++) {
+    const wp = WATER_POOLS[i];
+    if (wp.id === 'volcano_cold_pool') continue;
+    for (let k = 0; k < 10 && giantLeaves.length < 210; k++) {
+      const ang = (k / 10) * Math.PI * 2 + (rand() - 0.5) * 0.4;
+      const rx = wp.x + Math.cos(ang) * (wp.radiusX + 1.9 + rand() * 1.5);
+      const rz = wp.z + Math.sin(ang) * (wp.radiusZ + 1.9 + rand() * 1.5);
+      tryPlaceGiantLeaf(rx, rz, 0.9 + rand() * 0.72);
+    }
+  }
+  for (let i = 0; i < 900 && giantLeaves.length < 250; i++) {
+    const a = rand() * Math.PI * 2;
+    const r = 16 + Math.sqrt(rand()) * 86;
+    tryPlaceGiantLeaf(Math.cos(a) * r, islandCenterZ + Math.sin(a) * r, 0.82 + rand() * 0.68);
+  }
+
+  const giantLeafGeo = trackGeo(createGiantJungleLeafGeometry());
+  const giantLeafMat = trackMat(
+    new THREE.MeshToonMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      gradientMap: toonGrad,
+      side: THREE.DoubleSide,
+    }),
+  );
+  applyFoliageWindAndRimShader(giantLeafMat, shaderTime, 0.18, 0xd8f89a, 0.24);
+  const placedGiantLeafCount = giantLeaves.length;
+  const giantLeavesInst = new THREE.InstancedMesh(
+    giantLeafGeo,
+    giantLeafMat,
+    Math.max(1, placedGiantLeafCount),
+  );
+  giantLeavesInst.count = placedGiantLeafCount;
+  giantLeavesInst.receiveShadow = true;
+  for (let i = 0; i < placedGiantLeafCount; i++) {
+    const gl = giantLeaves[i];
+    dummy.position.set(gl.x, gl.y, gl.z);
+    dummy.rotation.set(0, gl.rotY, 0);
+    dummy.scale.setScalar(gl.scale);
+    dummy.updateMatrix();
+    giantLeavesInst.setMatrixAt(i, dummy.matrix);
+    giantLeavesInst.setColorAt(i, instColor.setHex(gl.colorHex));
+  }
+  giantLeavesInst.instanceMatrix.needsUpdate = true;
+  if (giantLeavesInst.instanceColor) giantLeavesInst.instanceColor.needsUpdate = true;
+  giantLeavesInst.computeBoundingSphere();
+  group.add(giantLeavesInst);
+
+  // 6B. Rounded Flowering Jungle Shrubs / Bushes (~150)
+  const shrubPalette = [0x3b863e, 0x4b9944, 0x357845, 0x5ca64b];
+  const shrubs: FloraNode[] = [];
+  for (let i = 0; i < 1800 && shrubs.length < 150; i++) {
+    const a = rand() * Math.PI * 2;
+    const r = 14 + Math.sqrt(rand()) * 88;
+    const sx = Math.cos(a) * r;
+    const sz = islandCenterZ + Math.sin(a) * r;
+    const sy = getTerrainHeight(sx, sz);
+    if (sy < 2.2 || sy > 26.5 || getTerrainNormalTuple(sx, sz)[1] < 0.87 || isInFloraKeepOut(sx, sz)) {
+      continue;
+    }
+    const sc = 0.78 + rand() * 0.62;
+    if (
+      !placement.tryRegisterCircle(
+        {
+          id: `shrub_${shrubs.length}`,
+          layer: 'flora',
+          priority: PLACEMENT_PRIORITY.flora,
+          x: sx,
+          z: sz,
+          radius: 0.92 * sc,
+        },
+        0.2,
+      )
+    ) {
+      continue;
+    }
+    shrubs.push({
+      x: sx,
+      y: sy - 0.14,
+      z: sz,
+      scale: sc,
+      rotY: rand() * Math.PI * 2,
+      colorHex: shrubPalette[Math.floor(rand() * shrubPalette.length)],
+    });
+  }
+
+  const shrubGeo = trackGeo(createFloweringShrubGeometry());
+  const shrubMat = trackMat(
+    new THREE.MeshToonMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      gradientMap: toonGrad,
+    }),
+  );
+  applyFoliageWindAndRimShader(shrubMat, shaderTime, 0.12, 0xe8fca6, 0.2);
+  const placedShrubCount = shrubs.length;
+  const shrubsInst = new THREE.InstancedMesh(shrubGeo, shrubMat, Math.max(1, placedShrubCount));
+  shrubsInst.count = placedShrubCount;
+  shrubsInst.castShadow = castShadows;
+  shrubsInst.receiveShadow = true;
+  for (let i = 0; i < placedShrubCount; i++) {
+    const sh = shrubs[i];
+    dummy.position.set(sh.x, sh.y, sh.z);
+    dummy.rotation.set(0, sh.rotY, 0);
+    dummy.scale.setScalar(sh.scale);
+    dummy.updateMatrix();
+    shrubsInst.setMatrixAt(i, dummy.matrix);
+    shrubsInst.setColorAt(i, instColor.setHex(sh.colorHex));
+  }
+  shrubsInst.instanceMatrix.needsUpdate = true;
+  if (shrubsInst.instanceColor) shrubsInst.instanceColor.needsUpdate = true;
+  shrubsInst.computeBoundingSphere();
+  group.add(shrubsInst);
+
+  // 6C. Bright Tropical Wildflowers (280)
+  const flowerPalette = [0xffe066, 0xff7b66, 0xd1b0ff, 0xfff6dc, 0xff9ec2, 0x7beeff];
+  const flowers: FloraNode[] = [];
+  for (let i = 0; i < 2400 && flowers.length < 280; i++) {
+    const nearHub = i < 320;
+    const a = rand() * Math.PI * 2;
+    const r = nearHub ? 8.0 + rand() * 24 : 16 + Math.sqrt(rand()) * 86;
+    const fx = Math.cos(a) * r;
+    const fz = nearHub ? 62 + HUB_SHIFT.z + Math.sin(a) * r : islandCenterZ + Math.sin(a) * r;
+    const fy = getTerrainHeight(fx, fz);
+    if (fy < 2.3 || fy > 26 || getTerrainNormalTuple(fx, fz)[1] < 0.88 || isInFloraKeepOut(fx, fz)) {
+      continue;
+    }
+    const sc = 0.78 + rand() * 0.65;
+    if (
+      !placement.tryRegisterCircle(
+        {
+          id: `flower_${flowers.length}`,
+          layer: 'flora',
+          priority: PLACEMENT_PRIORITY.flora,
+          x: fx,
+          z: fz,
+          radius: 0.38 * sc,
+        },
+        0.1,
+      )
+    ) {
+      continue;
+    }
+    flowers.push({
+      x: fx,
+      y: fy,
+      z: fz,
+      scale: sc,
+      rotY: rand() * Math.PI * 2,
+      colorHex: flowerPalette[Math.floor(rand() * flowerPalette.length)],
+    });
+  }
+
+  const stemGeo = trackGeo(new THREE.CylinderGeometry(0.045, 0.1, 0.48, 5));
+  stemGeo.translate(0, 0.2, 0);
+  const blossomGeo = trackGeo(createTropicalFlowerHeadGeometry());
+  const stemMat = trackMat(new THREE.MeshToonMaterial({ color: 0x3b7c38, gradientMap: toonGrad }));
+  const blossomMat = trackMat(new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: toonGrad }));
+  applyFoliageWindAndRimShader(stemMat, shaderTime, 0.13, 0xd8f59a, 0.16);
+  applyFoliageWindAndRimShader(blossomMat, shaderTime, 0.17, 0xfff6cc, 0.24);
+
+  const placedFlowerCount = flowers.length;
+  const flowerStemsInst = new THREE.InstancedMesh(stemGeo, stemMat, Math.max(1, placedFlowerCount));
+  const flowerHeadsInst = new THREE.InstancedMesh(blossomGeo, blossomMat, Math.max(1, placedFlowerCount));
+  flowerStemsInst.count = placedFlowerCount;
+  flowerHeadsInst.count = placedFlowerCount;
+  for (let i = 0; i < placedFlowerCount; i++) {
+    const f = flowers[i];
+    dummy.position.set(f.x, f.y - 0.08, f.z);
+    dummy.rotation.set(0, f.rotY, 0);
+    dummy.scale.setScalar(f.scale);
+    dummy.updateMatrix();
+    flowerStemsInst.setMatrixAt(i, dummy.matrix);
+    flowerHeadsInst.setMatrixAt(i, dummy.matrix);
+    flowerHeadsInst.setColorAt(i, instColor.setHex(f.colorHex));
+  }
+  flowerStemsInst.instanceMatrix.needsUpdate = true;
+  flowerHeadsInst.instanceMatrix.needsUpdate = true;
+  if (flowerHeadsInst.instanceColor) flowerHeadsInst.instanceColor.needsUpdate = true;
+  flowerStemsInst.computeBoundingSphere();
+  flowerHeadsInst.computeBoundingSphere();
+  group.add(flowerStemsInst, flowerHeadsInst);
+
+  // 6D. Multi-Frond Jungle Ferns (260)
+  const ferns: FloraNode[] = [];
+  for (let i = 0; i < 2400 && ferns.length < 260; i++) {
+    const a = rand() * Math.PI * 2;
+    const r = 14 + Math.sqrt(rand()) * 88;
+    const fx = Math.cos(a) * r;
+    const fz = islandCenterZ + Math.sin(a) * r;
+    const fy = getTerrainHeight(fx, fz);
+    if (fy < 2.2 || fy > 26 || getTerrainNormalTuple(fx, fz)[1] < 0.88 || isInFloraKeepOut(fx, fz)) {
+      continue;
+    }
+    const sc = 0.78 + rand() * 0.72;
+    if (
+      !placement.tryRegisterCircle(
+        {
+          id: `fern_${ferns.length}`,
+          layer: 'flora',
+          priority: PLACEMENT_PRIORITY.flora,
+          x: fx,
+          z: fz,
+          radius: 0.56 * sc,
+        },
+        0.12,
+      )
+    ) {
+      continue;
+    }
+    ferns.push({
+      x: fx,
+      y: fy - 0.1,
+      z: fz,
+      scale: sc,
+      rotY: rand() * Math.PI * 2,
+      colorHex: rand() > 0.5 ? 0x3e8940 : 0x5ca44b,
+    });
+  }
+  const fernGeo = trackGeo(createMultiFrondFernGeometry());
+  const fernMat = trackMat(
+    new THREE.MeshToonMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      gradientMap: toonGrad,
+      side: THREE.DoubleSide,
+    }),
+  );
+  applyFoliageWindAndRimShader(fernMat, shaderTime, 0.16, 0xdcf79e, 0.22);
+  const placedFernCount = ferns.length;
+  const fernsInst = new THREE.InstancedMesh(fernGeo, fernMat, Math.max(1, placedFernCount));
+  fernsInst.count = placedFernCount;
+  for (let i = 0; i < placedFernCount; i++) {
+    const f = ferns[i];
+    dummy.position.set(f.x, f.y, f.z);
+    dummy.rotation.set(0, f.rotY, 0);
+    dummy.scale.setScalar(f.scale);
+    dummy.updateMatrix();
+    fernsInst.setMatrixAt(i, dummy.matrix);
+    fernsInst.setColorAt(i, instColor.setHex(f.colorHex));
+  }
+  fernsInst.instanceMatrix.needsUpdate = true;
+  if (fernsInst.instanceColor) fernsInst.instanceColor.needsUpdate = true;
+  fernsInst.computeBoundingSphere();
+  group.add(fernsInst);
 
   // =========================================================================
   // 7. AMPHITHEATER GLOWING MUSHROOMS (36 around outer stone steps)
@@ -3461,6 +4468,8 @@ export function buildUnifiedIsland(
 
     const [nx, ny, nz] = getTerrainNormalTuple(gx, gz);
     if (ny < 0.88) return false;
+
+    if (!placement.canPlaceCircle(gx, gz, 0.26, PLACEMENT_PRIORITY.flora, 0.08)) return false;
 
     const nBiome = valueNoise2D(gx * 0.075 + 11.4, gz * 0.075 - 7.2);
     const nPatch = valueNoise2D(gx * 0.22 - 4.1, gz * 0.22 + 9.6);
@@ -3954,6 +4963,8 @@ export function buildUnifiedIsland(
   }
   group.add(waterfallSprayInst);
 
+  platforms.push(...placement.getSolidColliders());
+
   let lastElapsed = 0;
   scene.add(group);
 
@@ -3970,6 +4981,27 @@ export function buildUnifiedIsland(
       grassInst.count = Math.max(
         0,
         Math.min(placedGrassCount, Math.round(placedGrassCount * density)),
+      );
+      giantLeavesInst.count = Math.max(
+        0,
+        Math.min(placedGiantLeafCount, Math.round(placedGiantLeafCount * Math.max(0.45, density))),
+      );
+      fernsInst.count = Math.max(
+        0,
+        Math.min(placedFernCount, Math.round(placedFernCount * Math.max(0.45, density))),
+      );
+      shrubsInst.count = Math.max(
+        0,
+        Math.min(placedShrubCount, Math.round(placedShrubCount * Math.max(0.5, density))),
+      );
+      flowerStemsInst.count = Math.max(
+        0,
+        Math.min(placedFlowerCount, Math.round(placedFlowerCount * Math.max(0.4, density))),
+      );
+      flowerHeadsInst.count = flowerStemsInst.count;
+      vinesInst.count = Math.max(
+        0,
+        Math.min(placedVineCount, Math.round(placedVineCount * Math.max(0.5, density))),
       );
       butterflyInst.count = Math.max(
         8,
@@ -4047,6 +5079,7 @@ export function buildUnifiedIsland(
     ) => {
       lastElapsed = elapsed;
       shaderTime.value = elapsed;
+      summitTotemRig.update(elapsed, finalBeaconLit);
       if (atmo?.playerPos) {
         playerPosUniform.value.set(atmo.playerPos.x, atmo.playerPos.y, atmo.playerPos.z);
       }
@@ -4413,8 +5446,11 @@ export function buildUnifiedIsland(
       oakCanopiesInst.dispose();
       pineTrunksInst.dispose();
       pineCanopiesInst.dispose();
+      vinesInst.dispose();
       volcanicTrunksInst.dispose();
       volcanicEmbersInst.dispose();
+      giantLeavesInst.dispose();
+      shrubsInst.dispose();
       flowerStemsInst.dispose();
       flowerHeadsInst.dispose();
       fernsInst.dispose();
@@ -4435,6 +5471,31 @@ export function buildUnifiedIsland(
       grassInst.dispose();
       rippleInst.dispose();
       footprintInst.dispose();
+      const disposedGeos = new Set<THREE.BufferGeometry>();
+      const disposedMats = new Set<THREE.Material>();
+      for (const obj of trackedObjectTrees) {
+        obj.traverse((child) => {
+          const mesh = child as THREE.Mesh;
+          if (mesh.isMesh) {
+            if (mesh.geometry && !disposedGeos.has(mesh.geometry)) {
+              disposedGeos.add(mesh.geometry);
+              mesh.geometry.dispose();
+            }
+            const mat = mesh.material;
+            if (Array.isArray(mat)) {
+              for (const m of mat) {
+                if (m && !disposedMats.has(m)) {
+                  disposedMats.add(m);
+                  m.dispose();
+                }
+              }
+            } else if (mat && !disposedMats.has(mat)) {
+              disposedMats.add(mat);
+              mat.dispose();
+            }
+          }
+        });
+      }
       geometries.forEach((g) => g.dispose());
       materials.forEach((m) => m.dispose());
       textures.forEach((t) => t.dispose());

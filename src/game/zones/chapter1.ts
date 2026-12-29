@@ -3,9 +3,11 @@ import type { MaterialLibrary } from '../materials';
 import {
   createAncientLantern,
   createCheckpointStone,
+  createFrogPressurePlate,
   createGlowingBug,
   createStylizedTree,
   createTrampolineMushroom,
+  updateMushroomBounce,
 } from '../props';
 import { stepScaleLift } from '../rules';
 import { CH1_SHIFT, LANDMARKS, getTerrainHeight } from '../terrain';
@@ -300,18 +302,10 @@ export function buildChapter1Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
   const padX = scalePos.x + 2.6;
   const padZ = scalePos.z + 2.4;
   const padBaseY = getTerrainHeight(padX, padZ);
-  const scalePad = new THREE.Mesh(new THREE.CylinderGeometry(2, 2.25, 0.45, 8), mats.stone);
-  scalePad.position.set(padX, padBaseY + 0.25, padZ);
-  scalePad.receiveShadow = true;
-  group.add(scalePad);
-
-  const scaleRing = new THREE.Mesh(
-    new THREE.RingGeometry(1.4, 1.75, 16),
-    new THREE.MeshBasicMaterial({ color: 0xf4c95d, side: THREE.DoubleSide }),
-  );
-  scaleRing.rotation.x = -Math.PI / 2;
-  scaleRing.position.set(padX, padBaseY + 0.5, padZ);
-  group.add(scaleRing);
+  const pressurePlate = createFrogPressurePlate(mats);
+  pressurePlate.group.position.set(padX, padBaseY - 0.12, padZ);
+  pressurePlate.group.scale.setScalar(1.22);
+  group.add(pressurePlate.group);
 
   const logOffX = scalePos.x + 5.2;
   const logOffZ = scalePos.z + 4.4;
@@ -499,9 +493,7 @@ export function buildChapter1Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
     igniteLantern: () => {
       if (lanternLit) return false;
       lanternLit = true;
-      lanternRig.coreMat.color.setHex(0xffe484);
-      lanternRig.coreMat.emissiveIntensity = 2;
-      lanternRig.beamMesh.visible = true;
+      lanternRig.setLit(true);
       shortcutVisual.visible = true;
       shortcutPlatforms.forEach((p) => {
         p.active = true;
@@ -513,12 +505,11 @@ export function buildChapter1Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
       scaleState = stepScaleLift(scaleState, dt);
       const targetLogPos = scaleState.logOnScale ? logOnPadPos : logRestPos;
       heavyLog.position.lerp(targetLogPos, 1 - Math.exp(-8 * dt));
-      scalePad.position.y = THREE.MathUtils.damp(
-        scalePad.position.y,
-        scaleState.logOnScale ? padBaseY + 0.08 : padBaseY + 0.25,
-        8,
-        dt,
-      );
+      pressurePlate.setPressed(scaleState.logOnScale, dt);
+
+      // Update spring squash-and-stretch on trampoline mushrooms
+      updateMushroomBounce(tramp1Mesh, dt);
+      updateMushroomBounce(tramp2Mesh, dt);
 
       const nextTopY = liftMinY + scaleState.liftProgress * liftSpan;
       liftMesh.position.y = nextTopY - 0.24;
@@ -530,9 +521,10 @@ export function buildChapter1Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
       const targetTilt = (0.5 - scaleState.liftProgress) * 0.22;
       beam.rotation.x = THREE.MathUtils.damp(beam.rotation.x, targetTilt, 8, dt);
 
-      const padRopeLen = Math.max(0.5, beamTopY - (scalePad.position.y + 0.22));
+      const padAnchorY = padBaseY + (scaleState.logOnScale ? 0.04 : 0.18);
+      const padRopeLen = Math.max(0.5, beamTopY - padAnchorY);
       padRope.scale.set(1, padRopeLen, 1);
-      padRope.position.set(padX, scalePad.position.y + 0.22 + padRopeLen * 0.5, padZ);
+      padRope.position.set(padX, padAnchorY + padRopeLen * 0.5, padZ);
 
       const liftRopeLen = Math.max(0.5, beamTopY - nextTopY);
       liftRope.scale.set(1, liftRopeLen, 1);
@@ -550,17 +542,14 @@ export function buildChapter1Zone(scene: THREE.Scene, mats: MaterialLibrary): Ch
         playerPos.y += deltaY;
       }
 
-      if (lanternLit) {
-        lanternRig.coreMesh.rotation.y = elapsed * 1.6;
-      }
+      lanternRig.update(elapsed, lanternLit);
     },
     reset: () => {
       scaleState = { logOnScale: false, playerOnScale: false, playerOnLift: false, liftProgress: 1 };
       heavyLog.position.copy(logRestPos);
+      pressurePlate.setPressed(false);
       lanternLit = false;
-      lanternRig.coreMat.color.setHex(0x556452);
-      lanternRig.coreMat.emissiveIntensity = 0.06;
-      lanternRig.beamMesh.visible = false;
+      lanternRig.setLit(false);
       shortcutVisual.visible = false;
       shortcutPlatforms.forEach((p) => {
         p.active = false;

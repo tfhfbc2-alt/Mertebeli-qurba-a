@@ -1,12 +1,28 @@
 import * as THREE from 'three';
 import type { MaterialLibrary } from './materials';
+import { getToonGradientMap } from './interactives';
 
-export interface AncientLanternRig {
-  group: THREE.Group;
-  coreMesh: THREE.Mesh;
-  coreMat: THREE.MeshStandardMaterial;
-  beamMesh: THREE.Mesh;
-}
+export {
+  getToonGradientMap,
+  createAncientLantern,
+  createTrampolineMushroom,
+  triggerMushroomBounce,
+  updateMushroomBounce,
+  createGrappleRing,
+  createGroundedGrappleArch,
+  createFrogPressurePlate,
+  createDiscoveryChest,
+  createSummitFrogTotemBeacon,
+} from './interactives';
+
+export type {
+  AncientLanternRig,
+  TrampolineMushroomUserData,
+  GroundedGrappleArchRig,
+  FrogPressurePlateRig,
+  DiscoveryChestRig,
+  SummitFrogTotemBeaconRig,
+} from './interactives';
 
 export interface CheckpointStoneRig {
   group: THREE.Group;
@@ -103,161 +119,145 @@ function getLavaRuneFaceTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-export function createStylizedTree(mats: MaterialLibrary, scale = 1): THREE.Group {
-  const group = new THREE.Group();
-  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.58, 4.2, 7), mats.bark);
-  trunk.position.y = 2.1;
-  trunk.castShadow = true;
-  trunk.receiveShadow = true;
-  group.add(trunk);
+let cachedTreeBarkMat: THREE.MeshToonMaterial | null = null;
+let cachedTreeCanopyDeepMat: THREE.MeshToonMaterial | null = null;
+let cachedTreeCanopyMidMat: THREE.MeshToonMaterial | null = null;
+let cachedTreeCanopyBrightMat: THREE.MeshToonMaterial | null = null;
+let cachedTreeVineMat: THREE.MeshToonMaterial | null = null;
 
-  for (let i = 0; i < 4; i++) {
-    const a = (i / 4) * Math.PI * 2 + 0.3;
-    const root = new THREE.Mesh(new THREE.ConeGeometry(0.3, 1.3, 5), mats.bark);
-    root.position.set(Math.cos(a) * 0.48, 0.35, Math.sin(a) * 0.48);
-    root.rotation.z = -Math.cos(a) * 0.55;
-    root.rotation.x = Math.sin(a) * 0.55;
+function getStylizedTreeMaterials() {
+  const gradientMap = getToonGradientMap();
+  if (!cachedTreeBarkMat) {
+    cachedTreeBarkMat = new THREE.MeshToonMaterial({ color: 0x6b452a, gradientMap });
+    cachedTreeCanopyDeepMat = new THREE.MeshToonMaterial({ color: 0x3b7a38, gradientMap });
+    cachedTreeCanopyMidMat = new THREE.MeshToonMaterial({ color: 0x569c3e, gradientMap });
+    cachedTreeCanopyBrightMat = new THREE.MeshToonMaterial({ color: 0x7fc448, gradientMap });
+    cachedTreeVineMat = new THREE.MeshToonMaterial({ color: 0x4c8d36, gradientMap });
+  }
+  return {
+    bark: cachedTreeBarkMat,
+    canopyDeep: cachedTreeCanopyDeepMat!,
+    canopyMid: cachedTreeCanopyMidMat!,
+    canopyBright: cachedTreeCanopyBrightMat!,
+    vine: cachedTreeVineMat!,
+  };
+}
+
+/**
+ * Tall (~1.8x) gently curved jungle tree with flared buttress roots, spreading
+ * upper boughs, hanging vine accents, and a high billowing cel-shaded crown
+ * matching the island's towering tropical canopy. Grounded cleanly at y = 0.
+ */
+export function createStylizedTree(_mats: MaterialLibrary, scale = 1): THREE.Group {
+  const group = new THREE.Group();
+  const tm = getStylizedTreeMaterials();
+
+  // Gently curving organic jungle trunk (~7.8m tall vs legacy 4.2m -> ~1.85x)
+  const trunkPoints = [
+    new THREE.Vector3(0, -0.08, 0),
+    new THREE.Vector3(0.14, 1.8, 0.08),
+    new THREE.Vector3(0.38, 3.9, 0.14),
+    new THREE.Vector3(0.24, 6.0, -0.06),
+    new THREE.Vector3(0.06, 7.85, -0.1),
+  ];
+  const trunkCurve = new THREE.CatmullRomCurve3(trunkPoints);
+  const segs = 6;
+  for (let i = 0; i < segs; i++) {
+    const t0 = i / segs;
+    const t1 = (i + 1) / segs;
+    const p0 = trunkCurve.getPoint(t0);
+    const p1 = trunkCurve.getPoint(t1);
+    const segVec = new THREE.Vector3().subVectors(p1, p0);
+    const len = segVec.length();
+    const rBot = THREE.MathUtils.lerp(0.62, 0.28, t0);
+    const rTop = THREE.MathUtils.lerp(0.62, 0.28, t1);
+    const cyl = new THREE.Mesh(
+      new THREE.CylinderGeometry(rTop, rBot, len + 0.14, 8),
+      tm.bark,
+    );
+    cyl.position.copy(p0).lerp(p1, 0.5);
+    cyl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), segVec.normalize());
+    cyl.castShadow = true;
+    cyl.receiveShadow = true;
+    group.add(cyl);
+  }
+
+  // 5 flared buttress roots gripping the ground solidly at y = 0
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2 + 0.25;
+    const rootCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(Math.cos(a) * 0.28, 1.35, Math.sin(a) * 0.28),
+      new THREE.Vector3(Math.cos(a) * 0.72, 0.48, Math.sin(a) * 0.72),
+      new THREE.Vector3(Math.cos(a) * 1.18, -0.06, Math.sin(a) * 1.18),
+    ]);
+    const root = new THREE.Mesh(
+      new THREE.TubeGeometry(rootCurve, 6, 0.19, 6, false),
+      tm.bark,
+    );
+    root.castShadow = true;
+    root.receiveShadow = true;
     group.add(root);
   }
 
-  const canopy1 = new THREE.Mesh(new THREE.IcosahedronGeometry(1.95, 0), mats.leafCanopy);
-  canopy1.position.set(0, 4.6, 0);
-  canopy1.scale.set(1.18, 0.85, 1.18);
-  canopy1.castShadow = true;
-  group.add(canopy1);
+  // 3 spreading upper boughs supporting the high billowing canopy
+  const boughSpecs: ReadonlyArray<[number, number, number, number, number, number]> = [
+    [0.2, 6.35, 0.0, 1.85, 8.15, 0.75],
+    [0.16, 6.65, -0.04, -1.75, 8.45, 0.6],
+    [0.1, 6.95, -0.08, -0.35, 8.85, -1.65],
+  ];
+  for (const [x0, y0, z0, x1, y1, z1] of boughSpecs) {
+    const bCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(x0, y0, z0),
+      new THREE.Vector3((x0 + x1) * 0.52, (y0 + y1) * 0.5 + 0.25, (z0 + z1) * 0.52),
+      new THREE.Vector3(x1, y1, z1),
+    ]);
+    const bough = new THREE.Mesh(
+      new THREE.TubeGeometry(bCurve, 6, 0.18, 6, false),
+      tm.bark,
+    );
+    bough.castShadow = true;
+    group.add(bough);
+  }
 
-  const canopy2 = new THREE.Mesh(new THREE.IcosahedronGeometry(1.42, 0), mats.leafBright);
-  canopy2.position.set(0.7, 5.45, 0.38);
-  canopy2.scale.set(1.05, 0.8, 1.05);
-  canopy2.castShadow = true;
-  group.add(canopy2);
+  // Graceful hanging jungle vine strands draping from upper boughs
+  for (const [vx, vy, vz, len] of [
+    [1.45, 7.65, 0.65, 2.35],
+    [-1.35, 7.85, 0.45, 2.05],
+    [-0.25, 8.15, -1.35, 1.9],
+  ] as const) {
+    const vCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(vx, vy, vz),
+      new THREE.Vector3(vx + 0.12, vy - len * 0.5, vz + 0.08),
+      new THREE.Vector3(vx - 0.04, vy - len, vz + 0.04),
+    ]);
+    const vine = new THREE.Mesh(
+      new THREE.TubeGeometry(vCurve, 6, 0.032, 4, false),
+      tm.vine,
+    );
+    group.add(vine);
+  }
 
-  const canopy3 = new THREE.Mesh(new THREE.IcosahedronGeometry(1.15, 0), mats.leafCanopy);
-  canopy3.position.set(-0.6, 6.0, -0.35);
-  group.add(canopy3);
+  // High, airy billowing cel-shaded multi-lobe foliage crown (y = 7.8 .. 11.7m)
+  const canopyLobes: ReadonlyArray<[number, number, number, number, number, number, THREE.Material]> = [
+    [0.08, 8.6, -0.05, 2.55, 1.65, 2.45, tm.canopyDeep],
+    [1.75, 8.55, 0.72, 1.95, 1.35, 1.9, tm.canopyMid],
+    [-1.65, 8.85, 0.58, 1.9, 1.35, 1.85, tm.canopyMid],
+    [-0.35, 9.15, -1.55, 1.85, 1.3, 1.8, tm.canopyDeep],
+    [0.75, 9.85, 0.45, 1.8, 1.32, 1.75, tm.canopyBright],
+    [-0.85, 10.15, -0.32, 1.65, 1.25, 1.65, tm.canopyBright],
+    [0.05, 10.85, 0.02, 1.38, 1.08, 1.38, tm.canopyBright],
+  ];
+  for (const [cx, cy, cz, rx, ry, rz, mat] of canopyLobes) {
+    const lobe = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 1), mat);
+    lobe.scale.set(rx, ry, rz);
+    lobe.position.set(cx, cy, cz);
+    lobe.castShadow = true;
+    lobe.receiveShadow = true;
+    group.add(lobe);
+  }
 
   group.scale.setScalar(scale);
   return group;
-}
-
-// ============================================================================
-// CONCEPT ART #2: MOSSY PAGODA ANCIENT STONE LANTERN
-// ============================================================================
-export function createAncientLantern(mats: MaterialLibrary): AncientLanternRig {
-  const group = new THREE.Group();
-  const mossMat = mats.leafCanopy;
-
-  // Two-stepped carved mossy square plinth
-  const baseLower = new THREE.Mesh(new THREE.BoxGeometry(2.15, 0.42, 2.15), mats.stone);
-  baseLower.position.y = 0.21;
-  baseLower.receiveShadow = true;
-  baseLower.castShadow = true;
-  group.add(baseLower);
-
-  const baseUpper = new THREE.Mesh(new THREE.BoxGeometry(1.62, 0.36, 1.62), mats.darkStone);
-  baseUpper.position.y = 0.58;
-  baseUpper.castShadow = true;
-  group.add(baseUpper);
-
-  // Carved tapered stone column
-  const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.92, 1.35, 0.92), mats.stone);
-  pillar.position.y = 1.42;
-  pillar.castShadow = true;
-  group.add(pillar);
-
-  // Wide overhanging fire-box platform with corner moss tufts
-  const tray = new THREE.Mesh(new THREE.BoxGeometry(1.68, 0.34, 1.68), mats.stone);
-  tray.position.y = 2.25;
-  tray.castShadow = true;
-  group.add(tray);
-
-  // 4 carved corner mullions forming 4 open flame windows
-  for (let i = 0; i < 4; i++) {
-    const sx = i % 2 === 0 ? -0.58 : 0.58;
-    const sz = i < 2 ? -0.58 : 0.58;
-    const post = new THREE.Mesh(new THREE.BoxGeometry(0.24, 1.12, 0.24), mats.darkStone);
-    post.position.set(sx, 2.96, sz);
-    post.castShadow = true;
-    group.add(post);
-
-    // Moss patches on base & tray corners
-    const moss = new THREE.Mesh(new THREE.DodecahedronGeometry(0.22, 0), mossMat);
-    moss.scale.set(1.2, 0.42, 1.2);
-    moss.position.set(sx * 1.15, 2.42, sz * 1.15);
-    group.add(moss);
-  }
-
-  // Glowing inner lantern flame teardrop & warm glow core
-  const coreMat = new THREE.MeshStandardMaterial({
-    color: 0x5c6858,
-    emissive: 0xffa834,
-    emissiveIntensity: 0.08,
-    roughness: 0.22,
-    metalness: 0.08,
-  });
-  const flameProfile = [
-    new THREE.Vector2(0.01, 0),
-    new THREE.Vector2(0.32, 0.14),
-    new THREE.Vector2(0.38, 0.36),
-    new THREE.Vector2(0.22, 0.68),
-    new THREE.Vector2(0.01, 0.92),
-  ];
-  const coreMesh = new THREE.Mesh(new THREE.LatheGeometry(flameProfile, 10), coreMat);
-  coreMesh.position.y = 2.52;
-  group.add(coreMesh);
-
-  // Sweeping upturned East-Asian pagoda roof eaves
-  const roofLower = new THREE.Mesh(new THREE.CylinderGeometry(1.08, 1.72, 0.42, 4), mats.stone);
-  roofLower.rotation.y = Math.PI / 4;
-  roofLower.position.y = 3.72;
-  roofLower.castShadow = true;
-  group.add(roofLower);
-
-  // 4 upturned pagoda roof corner curls + moss blankets
-  for (let i = 0; i < 4; i++) {
-    const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
-    const eave = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.18, 0.42), mats.stone);
-    eave.position.set(Math.cos(a) * 1.38, 3.68, Math.sin(a) * 1.38);
-    eave.rotation.y = -a;
-    eave.rotation.z = 0.38;
-    group.add(eave);
-
-    const roofMoss = new THREE.Mesh(new THREE.DodecahedronGeometry(0.3, 0), mats.leafBright);
-    roofMoss.scale.set(1.4, 0.32, 0.9);
-    roofMoss.position.set(Math.cos(a) * 0.92, 3.88, Math.sin(a) * 0.92);
-    roofMoss.rotation.y = -a;
-    group.add(roofMoss);
-  }
-
-  const roofUpper = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 1.05, 0.48, 4), mats.darkStone);
-  roofUpper.rotation.y = Math.PI / 4;
-  roofUpper.position.y = 4.14;
-  roofUpper.castShadow = true;
-  group.add(roofUpper);
-
-  // Sculpted lotus finial knob at peak
-  const finialStem = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.34, 0.2, 8), mats.stone);
-  finialStem.position.y = 4.46;
-  group.add(finialStem);
-  const finialOrb = new THREE.Mesh(new THREE.SphereGeometry(0.24, 8, 7), mats.stone);
-  finialOrb.scale.set(1, 1.25, 1);
-  finialOrb.position.y = 4.72;
-  group.add(finialOrb);
-
-  // Skyward beacon light beam when lit
-  const beamMat = new THREE.MeshBasicMaterial({
-    color: 0xffcf6e,
-    transparent: true,
-    opacity: 0.22,
-    depthWrite: false,
-    side: THREE.DoubleSide,
-  });
-  const beamMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.72, 18, 8, 1, true), beamMat);
-  beamMesh.position.y = 13.5;
-  beamMesh.visible = false;
-  group.add(beamMesh);
-
-  return { group, coreMesh, coreMat, beamMesh };
 }
 
 export function createCheckpointStone(mats: MaterialLibrary): CheckpointStoneRig {
@@ -391,151 +391,6 @@ export function createGlowingBug(mats: MaterialLibrary): THREE.Group {
   );
   halo.name = 'halo';
   group.add(halo);
-
-  return group;
-}
-
-// ============================================================================
-// CONCEPT ART #3: GLOWING TURQUOISE BRAIDED-VINE GRAPPLE RING
-// ============================================================================
-export function createGrappleRing(mats: MaterialLibrary): THREE.Group {
-  const group = new THREE.Group();
-
-  const vineWreathMat = new THREE.MeshStandardMaterial({
-    color: 0x3ad6c8,
-    emissive: 0x1aa8b0,
-    emissiveIntensity: 0.95,
-    roughness: 0.32,
-    metalness: 0.1,
-  });
-  const vineDarkMat = new THREE.MeshStandardMaterial({
-    color: 0x2c8c78,
-    emissive: 0x105c5c,
-    emissiveIntensity: 0.55,
-    roughness: 0.45,
-  });
-
-  // Braided turquoise double-strand wreath ring
-  const mainRing = new THREE.Mesh(new THREE.TorusGeometry(0.62, 0.1, 8, 18), vineWreathMat);
-  group.add(mainRing);
-
-  const braidRing = new THREE.Mesh(new THREE.TorusKnotGeometry(0.62, 0.055, 42, 6, 1, 5), vineDarkMat);
-  group.add(braidRing);
-
-  // Soft cyan bioluminescent halo around the vine wreath
-  const aura = new THREE.Mesh(
-    new THREE.RingGeometry(0.58, 0.86, 18),
-    new THREE.MeshBasicMaterial({
-      color: 0x62fff0,
-      transparent: true,
-      opacity: 0.34,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    }),
-  );
-  group.add(aura);
-
-  // Top braided vine knot cuff connecting to the overhanging cliff rope
-  const knot = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.16, 0.34, 7), mats.vine);
-  knot.position.y = 0.72;
-  group.add(knot);
-
-  // Tiny luminous leaves sprouting off the wreath
-  for (let i = 0; i < 5; i++) {
-    const a = (i / 5) * Math.PI * 2 + 0.35;
-    const leaf = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.28, 4), mats.leafBright);
-    leaf.position.set(Math.cos(a) * 0.74, Math.sin(a) * 0.74, (i % 2 === 0 ? 1 : -1) * 0.08);
-    leaf.rotation.z = a - Math.PI / 2;
-    group.add(leaf);
-  }
-
-  return group;
-}
-
-// ============================================================================
-// CONCEPT ART #1: RUFFLED CRIMSON SPOTTED TRAMPOLINE MUSHROOM
-// ============================================================================
-export function createTrampolineMushroom(mats: MaterialLibrary): THREE.Group {
-  const group = new THREE.Group();
-
-  // Bulbous tapered cream stalk using LatheGeometry
-  const stemProfile = [
-    new THREE.Vector2(0.02, 0),
-    new THREE.Vector2(0.72, 0.05),
-    new THREE.Vector2(0.66, 0.35),
-    new THREE.Vector2(0.52, 0.78),
-    new THREE.Vector2(0.46, 1.18),
-    new THREE.Vector2(0.58, 1.24),
-  ];
-  const stem = new THREE.Mesh(new THREE.LatheGeometry(stemProfile, 12), mats.trampolineStem);
-  stem.castShadow = true;
-  stem.receiveShadow = true;
-  group.add(stem);
-
-  // Scalloped cream skirt / collar wrapping upper stalk
-  const skirt = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.5, 0.76, 0.32, 12, 1, true),
-    mats.trampolineStem,
-  );
-  skirt.position.y = 0.94;
-  skirt.castShadow = true;
-  group.add(skirt);
-
-  // Pleated cream underside gills beneath the crimson cap
-  const gillMat = new THREE.MeshStandardMaterial({ color: 0xe6d4ae, roughness: 0.75 });
-  const gills = new THREE.Mesh(new THREE.CylinderGeometry(1.56, 0.62, 0.24, 18), gillMat);
-  gills.position.y = 1.18;
-  group.add(gills);
-
-  // Plump sculpted crimson dome cap
-  const capProfile = [
-    new THREE.Vector2(1.74, 1.16),
-    new THREE.Vector2(1.78, 1.32),
-    new THREE.Vector2(1.62, 1.58),
-    new THREE.Vector2(1.22, 1.88),
-    new THREE.Vector2(0.64, 2.08),
-    new THREE.Vector2(0.01, 2.15),
-  ];
-  const cap = new THREE.Mesh(new THREE.LatheGeometry(capProfile, 16), mats.trampolineCap);
-  cap.castShadow = true;
-  cap.receiveShadow = true;
-  group.add(cap);
-
-  // Organic varied cream spots nestled across the crimson cap
-  const spotSpecs: ReadonlyArray<[number, number, number, number]> = [
-    [0.0, 2.11, 0.0, 0.32],
-    [0.86, 1.86, 0.38, 0.28],
-    [-0.92, 1.82, 0.32, 0.26],
-    [0.24, 1.84, -0.94, 0.3],
-    [-0.44, 1.72, -0.82, 0.22],
-    [0.52, 1.66, 0.96, 0.24],
-    [-0.64, 1.62, 0.88, 0.24],
-    [1.26, 1.54, -0.26, 0.22],
-    [-1.24, 1.56, -0.18, 0.21],
-  ];
-  for (const [sx, sy, sz, sr] of spotSpecs) {
-    const spot = new THREE.Mesh(new THREE.SphereGeometry(sr, 7, 5), mats.trampolineStem);
-    spot.scale.set(1.15, 0.36, 1.05);
-    spot.position.set(sx, sy, sz);
-    spot.lookAt(sx * 2.2, sy + 2.4, sz * 2.2);
-    spot.rotateX(Math.PI / 2);
-    group.add(spot);
-  }
-
-  // Grassy mossy base collar + tiny warm pollen motes
-  const mossBase = new THREE.Mesh(new THREE.CylinderGeometry(1.02, 1.18, 0.16, 10), mats.leafCanopy);
-  mossBase.position.y = 0.08;
-  mossBase.receiveShadow = true;
-  group.add(mossBase);
-
-  for (let i = 0; i < 6; i++) {
-    const a = (i / 6) * Math.PI * 2 + 0.2;
-    const blade = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.42, 4), mats.leafBright);
-    blade.position.set(Math.cos(a) * 0.82, 0.22, Math.sin(a) * 0.82);
-    blade.rotation.z = -Math.cos(a) * 0.35;
-    blade.rotation.x = Math.sin(a) * 0.35;
-    group.add(blade);
-  }
 
   return group;
 }

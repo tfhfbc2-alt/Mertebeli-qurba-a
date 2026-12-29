@@ -1,10 +1,28 @@
 import * as THREE from 'three';
 import {
+  applyCelShadedToonShader,
   applyFresnelRimShader,
+  createToonGradientMap,
   generateSurfaceMaps,
   tileableFbm,
   type ProceduralSurfaceMaps,
 } from './shaders';
+
+export { createToonGradientMap };
+
+/**
+ * Convenience factory for MeshToonMaterial wired to the island's shared
+ * 4-step cel-shaded DataTexture gradient map.
+ */
+export function createCelToonMaterial(
+  params: THREE.MeshToonMaterialParameters,
+  gradientMap?: THREE.DataTexture,
+): THREE.MeshToonMaterial {
+  return new THREE.MeshToonMaterial({
+    gradientMap: gradientMap ?? createToonGradientMap(4),
+    ...params,
+  });
+}
 
 export interface MaterialLibrary {
   mossGround: THREE.MeshStandardMaterial;
@@ -32,6 +50,7 @@ export interface MaterialLibrary {
   thatchRoof: THREE.MeshStandardMaterial;
   ancientMossStone: THREE.MeshStandardMaterial;
   contactShadow: THREE.MeshBasicMaterial;
+  toonGradientMap: THREE.DataTexture;
   barkMaps: ProceduralSurfaceMaps;
   stoneMaps: ProceduralSurfaceMaps;
   volcanoMaps: ProceduralSurfaceMaps;
@@ -321,6 +340,9 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
     return p;
   };
 
+  // Shared 4-band cel-shaded toon gradient map for unified BotW / Short Hike shading
+  const toonGradientMap = trackTex(createToonGradientMap(4));
+
   // Procedural color textures
   const mossTex = trackTex(createMossTexture(maxAniso));
   const stoneTex = trackTex(
@@ -334,11 +356,11 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
   );
   const volcanoTex = trackTex(
     createStoneTexture(
-      '#33292b',
-      'rgba(84, 62, 58, 0.26)',
-      'rgba(16, 11, 13, 0.58)',
+      '#353340',
+      'rgba(104, 102, 122, 0.28)',
+      'rgba(18, 17, 26, 0.62)',
       maxAniso,
-      'rgba(138, 46, 20, 0.24)',
+      'rgba(52, 50, 68, 0.32)',
     ),
   );
   const barkTex = trackTex(createBarkTexture(maxAniso));
@@ -444,16 +466,16 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
     new THREE.MeshStandardMaterial({
       map: mossTex,
       normalMap: mossMaps.normalMap,
-      normalScale: new THREE.Vector2(0.84, 0.84),
+      normalScale: new THREE.Vector2(0.42, 0.42),
       roughnessMap: mossMaps.roughnessMap,
       aoMap: mossMaps.aoMap,
-      aoMapIntensity: 0.62,
+      aoMapIntensity: 0.44,
       color: 0xffffff,
-      roughness: 0.88,
-      metalness: 0.03,
+      roughness: 0.9,
+      metalness: 0.02,
     }),
   );
-  applyFresnelRimShader(mossGround, 0xe8f39e, 0.14, 3.4);
+  applyFresnelRimShader(mossGround, 0xe8f39e, 0.12, 3.4);
 
   const leafCanopy = trackMat(
     new THREE.MeshStandardMaterial({
@@ -540,28 +562,153 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
   );
   applyFresnelRimShader(coldPool, 0xd4fcff, 0.48, 2.5);
 
+  const stone = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: stoneTex,
+      normalMap: stoneMaps.normalMap,
+      normalScale: new THREE.Vector2(0.62, 0.62),
+      roughnessMap: stoneMaps.roughnessMap,
+      aoMap: stoneMaps.aoMap,
+      aoMapIntensity: 0.56,
+      color: 0xffffff,
+      roughness: 0.86,
+      metalness: 0.04,
+    }),
+  );
+  applyCelShadedToonShader(stone, {
+    shadowTintHex: 0xc2d0e6,
+    sunTintHex: 0xfff5de,
+    rimColorHex: 0xe6f0e8,
+    celStrength: 0.58,
+    rimStrength: 0.14,
+  });
+
+  const darkStone = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x45504a,
+      normalMap: stoneMaps.normalMap,
+      normalScale: new THREE.Vector2(0.56, 0.56),
+      roughnessMap: stoneMaps.roughnessMap,
+      aoMap: stoneMaps.aoMap,
+      aoMapIntensity: 0.54,
+      roughness: 0.86,
+      metalness: 0.06,
+    }),
+  );
+  applyCelShadedToonShader(darkStone, {
+    shadowTintHex: 0xb6c5e0,
+    sunTintHex: 0xf7efe0,
+    rimColorHex: 0xd6e6df,
+    celStrength: 0.62,
+    rimStrength: 0.15,
+  });
+
+  const caveStone = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x344354,
+      normalMap: volcanoMaps.normalMap,
+      normalScale: new THREE.Vector2(0.6, 0.6),
+      roughnessMap: volcanoMaps.roughnessMap,
+      aoMap: volcanoMaps.aoMap,
+      aoMapIntensity: 0.58,
+      roughness: 0.84,
+      metalness: 0.08,
+    }),
+  );
+  applyCelShadedToonShader(caveStone, {
+    shadowTintHex: 0xaac2e6,
+    sunTintHex: 0xeaf4ff,
+    rimColorHex: 0x9de6f5,
+    celStrength: 0.62,
+    rimStrength: 0.18,
+  });
+
+  const volcanoRock = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: volcanoTex,
+      normalMap: volcanoMaps.normalMap,
+      normalScale: new THREE.Vector2(0.68, 0.68),
+      roughnessMap: volcanoMaps.roughnessMap,
+      aoMap: volcanoMaps.aoMap,
+      aoMapIntensity: 0.58,
+      color: 0xffffff,
+      roughness: 0.86,
+      metalness: 0.08,
+    }),
+  );
+  applyCelShadedToonShader(volcanoRock, {
+    shadowTintHex: 0xa8b4db,
+    sunTintHex: 0xffeede,
+    rimColorHex: 0xd4d0eb,
+    celStrength: 0.72,
+    rimStrength: 0.2,
+  });
+
+  const redBridgeStone = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x9e4332,
+      emissive: 0x3a1208,
+      emissiveIntensity: 0.28,
+      normalMap: stoneMaps.normalMap,
+      normalScale: new THREE.Vector2(0.56, 0.56),
+      roughnessMap: stoneMaps.roughnessMap,
+      aoMap: stoneMaps.aoMap,
+      aoMapIntensity: 0.54,
+      roughness: 0.74,
+      metalness: 0.1,
+    }),
+  );
+  applyCelShadedToonShader(redBridgeStone, {
+    shadowTintHex: 0xb8a4c4,
+    sunTintHex: 0xfff0d6,
+    rimColorHex: 0xffcfb0,
+    celStrength: 0.58,
+    rimStrength: 0.18,
+  });
+
+  const ancientMossStone = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: stoneTex,
+      color: 0x9aa494,
+      normalMap: stoneMaps.normalMap,
+      normalScale: new THREE.Vector2(0.66, 0.66),
+      roughnessMap: stoneMaps.roughnessMap,
+      aoMap: stoneMaps.aoMap,
+      aoMapIntensity: 0.58,
+      roughness: 0.85,
+      metalness: 0.04,
+    }),
+  );
+  applyCelShadedToonShader(ancientMossStone, {
+    shadowTintHex: 0xbfd0e2,
+    sunTintHex: 0xfff6df,
+    rimColorHex: 0xdcf2c4,
+    celStrength: 0.6,
+    rimStrength: 0.16,
+  });
+
   return {
     mossGround,
     forestPath: trackMat(
       new THREE.MeshStandardMaterial({
         color: 0xc9a36f,
         normalMap: mossMaps.normalMap,
-        normalScale: new THREE.Vector2(0.68, 0.68),
+        normalScale: new THREE.Vector2(0.34, 0.34),
         roughnessMap: mossMaps.roughnessMap,
         aoMap: mossMaps.aoMap,
-        aoMapIntensity: 0.52,
-        roughness: 0.9,
-        metalness: 0.02,
+        aoMapIntensity: 0.38,
+        roughness: 0.92,
+        metalness: 0.01,
       }),
     ),
     bark: trackMat(
       new THREE.MeshStandardMaterial({
         map: barkTex,
         normalMap: barkMaps.normalMap,
-        normalScale: new THREE.Vector2(1.15, 1.15),
+        normalScale: new THREE.Vector2(1.0, 1.0),
         roughnessMap: barkMaps.roughnessMap,
         aoMap: barkMaps.aoMap,
-        aoMapIntensity: 0.72,
+        aoMapIntensity: 0.68,
         color: 0xffffff,
         roughness: 0.88,
         metalness: 0.04,
@@ -569,79 +716,20 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
     ),
     leafCanopy,
     leafBright,
-    stone: trackMat(
-      new THREE.MeshStandardMaterial({
-        map: stoneTex,
-        normalMap: stoneMaps.normalMap,
-        normalScale: new THREE.Vector2(0.98, 0.98),
-        roughnessMap: stoneMaps.roughnessMap,
-        aoMap: stoneMaps.aoMap,
-        aoMapIntensity: 0.68,
-        color: 0xffffff,
-        roughness: 0.84,
-        metalness: 0.06,
-      }),
-    ),
-    darkStone: trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x434e47,
-        normalMap: stoneMaps.normalMap,
-        normalScale: new THREE.Vector2(0.84, 0.84),
-        roughnessMap: stoneMaps.roughnessMap,
-        aoMap: stoneMaps.aoMap,
-        aoMapIntensity: 0.6,
-        roughness: 0.86,
-        metalness: 0.08,
-      }),
-    ),
-    caveStone: trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x313f4f,
-        normalMap: volcanoMaps.normalMap,
-        normalScale: new THREE.Vector2(0.92, 0.92),
-        roughnessMap: volcanoMaps.roughnessMap,
-        aoMap: volcanoMaps.aoMap,
-        aoMapIntensity: 0.68,
-        roughness: 0.84,
-        metalness: 0.12,
-      }),
-    ),
-    volcanoRock: trackMat(
-      new THREE.MeshStandardMaterial({
-        map: volcanoTex,
-        normalMap: volcanoMaps.normalMap,
-        normalScale: new THREE.Vector2(1.18, 1.18),
-        roughnessMap: volcanoMaps.roughnessMap,
-        aoMap: volcanoMaps.aoMap,
-        aoMapIntensity: 0.74,
-        color: 0xffffff,
-        roughness: 0.84,
-        metalness: 0.14,
-      }),
-    ),
-    redBridgeStone: trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x9e4332,
-        emissive: 0x3a1208,
-        emissiveIntensity: 0.3,
-        normalMap: stoneMaps.normalMap,
-        normalScale: new THREE.Vector2(0.78, 0.78),
-        roughnessMap: stoneMaps.roughnessMap,
-        aoMap: stoneMaps.aoMap,
-        aoMapIntensity: 0.58,
-        roughness: 0.7,
-        metalness: 0.16,
-      }),
-    ),
+    stone,
+    darkStone,
+    caveStone,
+    volcanoRock,
+    redBridgeStone,
     wood: trackMat(
       new THREE.MeshStandardMaterial({
         color: 0x8e5c36,
         normalMap: barkMaps.normalMap,
-        normalScale: new THREE.Vector2(0.74, 0.74),
+        normalScale: new THREE.Vector2(0.68, 0.68),
         roughnessMap: barkMaps.roughnessMap,
         aoMap: barkMaps.aoMap,
-        aoMapIntensity: 0.56,
-        roughness: 0.8,
+        aoMapIntensity: 0.52,
+        roughness: 0.82,
         metalness: 0.04,
       }),
     ),
@@ -714,22 +802,11 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer): MaterialLi
         metalness: 0.02,
       }),
     ),
-    ancientMossStone: trackMat(
-      new THREE.MeshStandardMaterial({
-        map: stoneTex,
-        color: 0x9aa494,
-        normalMap: stoneMaps.normalMap,
-        normalScale: new THREE.Vector2(1.05, 1.05),
-        roughnessMap: stoneMaps.roughnessMap,
-        aoMap: stoneMaps.aoMap,
-        aoMapIntensity: 0.7,
-        roughness: 0.84,
-        metalness: 0.05,
-      }),
-    ),
+    ancientMossStone,
     contactShadow: trackMat(
       new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, opacity: 0.5, depthWrite: false }),
     ),
+    toonGradientMap,
     barkMaps,
     stoneMaps,
     volcanoMaps,

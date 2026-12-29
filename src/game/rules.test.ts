@@ -486,3 +486,136 @@ test('achievements unlock incrementally without duplicates and persist cleanly i
   assert.deepEqual(restored.unlockedAchievements, ['first_lantern']);
 });
 
+test('PlacementRegistry enforces priority anti-overlap rules and exports solid colliders', async () => {
+  const { PLACEMENT_PRIORITY, PlacementRegistry } = await import('./placement');
+
+  const reg = new PlacementRegistry();
+  // Priority 1 road segment along z = 50 from x = -10 to x = 10
+  reg.registerSegment({
+    id: 'test_road',
+    layer: 'roads_bridges_interactives',
+    priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+    ax: -10,
+    az: 50,
+    bx: 10,
+    bz: 50,
+    halfWidth: 3.0,
+  });
+
+  // Hut (priority 2) cannot overlap the road segment
+  assert.equal(
+    reg.tryRegisterBox(
+      {
+        id: 'hut_blocked',
+        layer: 'huts_npcs',
+        priority: PLACEMENT_PRIORITY.huts_npcs,
+        minX: -2,
+        maxX: 2,
+        minZ: 48.5,
+        maxZ: 52.5,
+        collider: { minY: 0, maxY: 4 },
+      },
+      0.2,
+    ),
+    false,
+  );
+
+  // Hut (priority 2) clear of road succeeds and exports a solid collider
+  assert.equal(
+    reg.tryRegisterBox(
+      {
+        id: 'hut_ok',
+        layer: 'huts_npcs',
+        priority: PLACEMENT_PRIORITY.huts_npcs,
+        minX: -2,
+        maxX: 2,
+        minZ: 36,
+        maxZ: 40,
+        collider: { minY: 0, maxY: 4, halfX: 1.8, halfZ: 1.8 },
+      },
+      0.2,
+    ),
+    true,
+  );
+
+  // Tree (priority 3) cannot overlap hut (priority 2) within gap
+  assert.equal(
+    reg.canPlaceCircle(0, 38, 1.5, PLACEMENT_PRIORITY.tall_trees, 0.2),
+    false,
+  );
+  // Same-priority flora cannot overlap itself, but higher priority (road) ignores lower priority flora
+  assert.equal(
+    reg.tryRegisterCircle({
+      id: 'flora_1',
+      layer: 'flora',
+      priority: PLACEMENT_PRIORITY.flora,
+      x: 20,
+      z: 20,
+      radius: 1.0,
+    }),
+    true,
+  );
+  assert.equal(
+    reg.canPlaceCircle(20.5, 20, 1.0, PLACEMENT_PRIORITY.flora, 0.1),
+    false,
+  );
+  assert.equal(
+    reg.canPlaceCircle(20.5, 20, 1.0, PLACEMENT_PRIORITY.statues_rocks, 0.1),
+    true,
+  );
+
+  // Solid colliders only emitted for entries defining collider specs
+  const colliders = reg.getSolidColliders();
+  assert.equal(colliders.length, 1);
+  assert.equal(colliders[0].id, 'col_hut_ok');
+  assert.equal(colliders[0].kind, 'solid');
+  assert.equal(colliders[0].active, true);
+});
+
+test('WATERFALL_SPECS are grounded with carved receiving beds and no sourceless flat-grass ribbons', async () => {
+  const { WATERFALL_SPECS, WATER_POOLS, getTerrainHeight } = await import('./terrain');
+
+  assert.ok(WATERFALL_SPECS.length >= 6, 'Expected at least 6 grounded waterfall specs');
+  for (const wf of WATERFALL_SPECS) {
+    assert.ok(wf.sourceY > wf.targetY + 3.0, `Waterfall ${wf.id} must drop downward (${wf.sourceY} -> ${wf.targetY})`);
+    const srcBed = getTerrainHeight(wf.sourceX, wf.sourceZ);
+    const tgtBed = getTerrainHeight(wf.targetX, wf.targetZ);
+    assert.ok(
+      tgtBed < wf.targetY,
+      `Waterfall ${wf.id} target bed (${tgtBed.toFixed(2)}) must sit below targetY (${wf.targetY.toFixed(2)})`,
+    );
+    // Source either sits at a carved rock cleft or within 3.5m of an upper pool rim
+    const nearPool = WATER_POOLS.some(
+      (p) =>
+        Math.hypot(wf.sourceX - p.x, wf.sourceZ - p.z) <= Math.max(p.radiusX, p.radiusZ) + 3.5 &&
+        Math.abs(wf.sourceY - p.surfaceY) <= 1.2,
+    );
+    assert.ok(
+      wf.hasRockCleft || nearPool,
+      `Waterfall ${wf.id} must originate from a carved rock cleft or upper WATER_POOLS rim`,
+    );
+    assert.ok(
+      srcBed <= wf.sourceY + 1.2,
+      `Waterfall ${wf.id} source ground (${srcBed.toFixed(2)}) shouldn't bury sourceY (${wf.sourceY.toFixed(2)})`,
+    );
+  }
+});
+
+test('isInChapter4LavaZone strictly isolates volcanic lava to Chapter 4 bounds', async () => {
+  const { isInChapter4LavaZone, getTerrainHeight } = await import('./terrain');
+
+  // Outside Ch4: Hub, Ch1, Ch2, Ch3 must all return false
+  assert.equal(isInChapter4LavaZone(LANDMARKS.hub.spawn.x, LANDMARKS.hub.spawn.z, LANDMARKS.hub.spawn.y), false);
+  assert.equal(isInChapter4LavaZone(LANDMARKS.chapter1.lantern1.x, LANDMARKS.chapter1.lantern1.z, LANDMARKS.chapter1.lantern1.y), false);
+  assert.equal(isInChapter4LavaZone(LANDMARKS.chapter1.hollowLogTunnel.x, LANDMARKS.chapter1.hollowLogTunnel.z, LANDMARKS.chapter1.hollowLogTunnel.y), false);
+  assert.equal(isInChapter4LavaZone(LANDMARKS.chapter2.lantern2.x, LANDMARKS.chapter2.lantern2.z, LANDMARKS.chapter2.lantern2.y), false);
+  assert.equal(isInChapter4LavaZone(LANDMARKS.chapter3.caveCenter.x, LANDMARKS.chapter3.caveCenter.z, LANDMARKS.chapter3.caveCenter.y), false);
+  assert.equal(isInChapter4LavaZone(0, 50, 12), false);
+
+  // Inside Ch4 high-elevation volcano routes
+  assert.equal(isInChapter4LavaZone(LANDMARKS.chapter4.coldWaterPool.x, LANDMARKS.chapter4.coldWaterPool.z, LANDMARKS.chapter4.coldWaterPool.y), true);
+  assert.equal(isInChapter4LavaZone(LANDMARKS.chapter4.finalBeacon.x, LANDMARKS.chapter4.finalBeacon.z, LANDMARKS.chapter4.finalBeacon.y), true);
+  assert.equal(isInChapter4LavaZone(0, 25.5, getTerrainHeight(0, 25.5)), true);
+});
+
+

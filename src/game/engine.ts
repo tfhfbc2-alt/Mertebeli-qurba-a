@@ -9,6 +9,7 @@ import { EnemySystem } from './enemies';
 import { FrogTowerPlayer } from './frogPlayer';
 import { buildUnifiedIsland, type UnifiedIslandController } from './island';
 import { createMaterialLibrary, type MaterialLibrary } from './materials';
+import { triggerMushroomBounce } from './props';
 import { createAtmosphericSkyMaterial, type AtmosphericSkyUniforms } from './shaders';
 import {
   GOLEM_UNLOCK_DURATION,
@@ -1872,6 +1873,9 @@ export class FrogGameEngine {
         p.onGround = false;
         p.isSlamming = false;
         p.triggerSquashImpulse(slamBonus > 0 ? 6.4 : 5.4);
+        if (supportPlat.mesh instanceof THREE.Group) {
+          triggerMushroomBounce(supportPlat.mesh, slamBonus > 0 ? 1.35 : 1.0);
+        }
         this.audio.playBounce();
         this.spawnParticles(p.position, slamBonus > 0 ? 15 : 10, 0xffe484, 4, 3.4);
         return supportY;

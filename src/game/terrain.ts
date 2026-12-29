@@ -228,6 +228,130 @@ export const WATER_POOLS: ReadonlyArray<WaterPoolSpec> = [
   },
 ];
 
+export interface WaterfallSpec {
+  id: string;
+  sourceX: number;
+  sourceY: number;
+  sourceZ: number;
+  targetX: number;
+  targetY: number;
+  targetZ: number;
+  width: number;
+  hasRockCleft: boolean;
+  splashRadius: number;
+}
+
+/**
+ * Single source of truth for every waterfall & cascading stream on the island.
+ * Every entry originates either directly from an upper pool rim in WATER_POOLS
+ * (`hasRockCleft: false`) or from a sculpted rocky cliff cleft (`hasRockCleft: true`),
+ * flows inside a heightmap-carved rocky channel (never floating over grass), and
+ * splashes with a foam ring into a lower pool or submerged coastal sea bay.
+ */
+export const WATERFALL_SPECS: ReadonlyArray<WaterfallSpec> = [
+  // 1) Volcano Cold Pool NW rim -> Carved NW Basalt Cascade Shelf
+  {
+    id: 'volcano_to_ridge',
+    sourceX: -5.8,
+    sourceY: 45.95,
+    sourceZ: -5.4,
+    targetX: -20.8,
+    targetY: 35.6,
+    targetZ: -17.6,
+    width: 3.4,
+    hasRockCleft: false,
+    splashRadius: 3.2,
+  },
+  // 2) Carved NW Ridge Cliff Cleft -> Chapter 2 Upper Waterfall Grotto Pool
+  {
+    id: 'ridge_to_ch2_grotto',
+    sourceX: -21.2,
+    sourceY: 35.6,
+    sourceZ: -18.0,
+    targetX: -38.2,
+    targetY: 25.82,
+    targetZ: -31.8,
+    width: 3.8,
+    hasRockCleft: true,
+    splashRadius: 3.6,
+  },
+  // 3) Ch2 Upper Grotto Pool SW rim -> Ch2 Middle Cascade Pool
+  {
+    id: 'ch2_upper_to_mid',
+    sourceX: -42.4,
+    sourceY: 25.8,
+    sourceZ: -36.2,
+    targetX: -46.2,
+    targetY: 13.82,
+    targetZ: -41.2,
+    width: 4.6,
+    hasRockCleft: false,
+    splashRadius: 4.4,
+  },
+  // 4) Ch2 Middle Cascade Pool SW rim -> Ch2 Waterwheel Plunge Bay (sea level)
+  {
+    id: 'ch2_mid_to_plunge',
+    sourceX: -48.6,
+    sourceY: 13.8,
+    sourceZ: -44.8,
+    targetX: -51.6,
+    targetY: SEA_LEVEL + 0.08,
+    targetZ: -49.2,
+    width: 5.2,
+    hasRockCleft: false,
+    splashRadius: 5.4,
+  },
+  // 5) Sculpted West Creek Mossy Cliff Cleft -> West Creek Pool (replaces floating grass ribbon)
+  {
+    id: 'west_creek_cleft_falls',
+    sourceX: -30.6,
+    sourceY: 10.6,
+    sourceZ: 52.8,
+    targetX: -28.6,
+    targetY: 5.52,
+    targetZ: 59.8,
+    width: 3.4,
+    hasRockCleft: true,
+    splashRadius: 3.4,
+  },
+  // 6) West Creek Pool south rim -> West Coastal Bay (under Hub West Suspension Bridge)
+  {
+    id: 'west_creek_to_bay',
+    sourceX: -28.5,
+    sourceY: 5.5,
+    sourceZ: 72.6,
+    targetX: -30.8,
+    targetY: SEA_LEVEL + 0.06,
+    targetZ: 81.2,
+    width: 4.0,
+    hasRockCleft: false,
+    splashRadius: 4.0,
+  },
+  // 7) Central Lotus Pond SE rim -> East Turquoise Bay (under Hub East Suspension Bridge)
+  {
+    id: 'lotus_pond_to_east_bay',
+    sourceX: 22.6,
+    sourceY: 6.1,
+    sourceZ: 66.8,
+    targetX: 27.6,
+    targetY: SEA_LEVEL + 0.06,
+    targetZ: 76.8,
+    width: 4.0,
+    hasRockCleft: false,
+    splashRadius: 4.2,
+  },
+];
+
+/**
+ * Strict Chapter 4 volcanic lava domain predicate (shared between terrain logic
+ * and GLSL shader bounds): guarantees zero lava tint or fissures ever leak into
+ * Hub, Chapter 1, Chapter 2, Chapter 3, or the NE Frog Shrine.
+ */
+export function isInChapter4LavaZone(x: number, z: number, y?: number): boolean {
+  if (z >= 46 || Math.hypot(x, z + 6) >= 36) return false;
+  return y === undefined || y >= 22;
+}
+
 // ============================================================================
 // SINGLE SOURCE OF TRUTH FOR SIGNPOSTS, CHECKPOINTS, VISTA LOOKOUTS & KEEP-OUTS
 // ============================================================================
@@ -333,6 +457,15 @@ export const MAP_KEEP_OUT_SEGMENTS: ReadonlyArray<KeepOutSegment> = [
   // Chapter 4 volcanic staircase & switch flanks + east magma chute
   { id: 'ch4_ascent_corridor', ax: 0, az: 54, bx: 0, bz: -22, halfWidth: 12.5 },
   { id: 'ch4_magma_chute', ax: 6, az: -12, bx: 15, bz: 46, halfWidth: 5.5 },
+  // Carved waterfall channels stay clear of random trees & boulders
+  ...WATERFALL_SPECS.map((wf) => ({
+    id: `waterfall_${wf.id}`,
+    ax: wf.sourceX,
+    az: wf.sourceZ,
+    bx: wf.targetX,
+    bz: wf.targetZ,
+    halfWidth: wf.width * 0.65,
+  })),
 ];
 
 export function isInObstacleKeepOut(x: number, z: number, extraMargin = 0): boolean {
@@ -363,6 +496,12 @@ export function isInFloraKeepOut(x: number, z: number): boolean {
     const rz = (z - p.z) / (p.radiusZ + 1.4);
     if (rx * rx + rz * rz < 1) return true;
   }
+  for (let i = 0; i < WATERFALL_SPECS.length; i++) {
+    const wf = WATERFALL_SPECS[i];
+    if (distToSegment2D(x, z, wf.sourceX, wf.sourceZ, wf.targetX, wf.targetZ) < wf.width * 0.72 + 0.8) {
+      return true;
+    }
+  }
   for (let i = 0; i < SIGNPOST_COORDS.length; i++) {
     if (Math.hypot(x - SIGNPOST_COORDS[i].x, z - SIGNPOST_COORDS[i].z) < 2.6) return true;
   }
@@ -378,20 +517,25 @@ export function isInFloraKeepOut(x: number, z: number): boolean {
 // ============================================================================
 // STEPPED DIORAMA PLATEAU HELPERS
 // ============================================================================
+function smootherstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * t * (t * (t * 6 - 15) + 10);
+}
+
 function plateauBlend(dist: number, flatRadius: number, cliffWidth: number): number {
-  return 1 - smoothstep(flatRadius, flatRadius + cliffWidth, dist);
+  return 1 - smootherstep(flatRadius, flatRadius + cliffWidth, dist);
 }
 
 function quantizeDioramaHeight(rawH: number): number {
   // Snaps ambient land elevation into crisp stepped geological terraces (6m, 12m, 18m, 25m)
-  // with steep 50-65° rock risers between tiers instead of mushy low-frequency sine hills.
+  // with C2-smooth flat walkable tops and steep 50-65° rock risers between tiers.
   if (rawH < 2.2) return rawH;
   const step = 6.2;
   const scaled = (rawH - 2.2) / step;
   const idx = Math.floor(scaled);
   const frac = scaled - idx;
-  // Wide flat plateau top (0..0.72), sharp cliff riser (0.72..1.0)
-  const riser = smoothstep(0.7, 0.98, frac);
+  // Wide flat plateau top (0..0.68), smooth-crested steep cliff riser (0.68..0.98)
+  const riser = smootherstep(0.68, 0.98, frac);
   return 2.2 + (idx + riser) * step;
 }
 
@@ -493,12 +637,12 @@ export function getTerrainHeight(x: number, z: number): number {
   const summitFlat = plateauBlend(summitDist, 5.2, 4.2);
   h = lerpScalar(h, 60.5, summitFlat * 0.97);
 
-  // Carve dramatic eastern lava chute down the volcano flank (x = 7..16, z = -14..46)
-  const lavaChuteDist = distToSegment2D(x, z, 6.5, -14, 15.0, 46.0);
-  if (lavaChuteDist < 6.2 && z > -16 && z < 50) {
-    const chT = projectOnSegmentT(x, z, 6.5, -14, 15.0, 46.0);
-    const chuteCut = (1 - smoothstep(1.8, 5.8, lavaChuteDist)) * (1 - chT * 0.35);
-    h -= chuteCut * 4.2;
+  // Carve dramatic eastern lava chute down the volcano flank strictly inside Chapter 4 (z < 45.5)
+  const lavaChuteDist = distToSegment2D(x, z, 6.5, -14, 14.2, 40.0);
+  if (lavaChuteDist < 6.2 && z > -16 && z < 45.5 && Math.hypot(x, z + 6) < 38) {
+    const chT = projectOnSegmentT(x, z, 6.5, -14, 14.2, 40.0);
+    const chuteCut = (1 - smootherstep(1.8, 5.8, lavaChuteDist)) * (1 - chT * 0.35);
+    h -= chuteCut * 4.0;
   }
 
   // Level Red Bridge & Obsidian Seal Portal plaza at (0, 46.5..53.5) -> Level 2 (12.2m)
@@ -719,15 +863,55 @@ export function getTerrainHeight(x: number, z: number): number {
     h = lerpScalar(h, lerpScalar(22.5, 25.5, tNe), (1 - smoothstep(3.0, 6.5, neBridgeDist)) * 0.9);
   }
 
-  // 9. CARVED ELEVATED WATER BASINS (Central Lotus Pond, West Creek Pool, Canyon Cascade Pools)
+  // 9. GROUNDED WATERFALL CLIFF OUTCROPS, ELEVATED WATER BASINS & CARVED CHANNELS
+  //    Sculpt a mossy limestone cliff outcrop behind west_creek_cleft_falls (-30.6, 52.8)
+  //    so the waterfall visibly pours out of a steep rocky cliff cleft instead of flat grass!
+  const westCreekCliff = plateauBlend(Math.hypot(x + 31.6, z - 48.2), 4.2, 3.8);
+  if (westCreekCliff > 0.001) {
+    h = Math.max(h, lerpScalar(h, 14.8, westCreekCliff * 0.96));
+  }
+
+  // Carved elevated water basins (Central Lotus Pond, West Creek Pool, Canyon Cascade Pools)
   for (let i = 0; i < WATER_POOLS.length; i++) {
     const p = WATER_POOLS[i];
     if (p.id === 'volcano_cold_pool' || p.id === 'ch2_plunge_pool') continue;
     const nd = Math.hypot((x - p.x) / p.radiusX, (z - p.z) / p.radiusZ);
     if (nd < 1.38) {
-      const basinMask = 1 - smoothstep(0.68, 1.32, nd);
+      const basinMask = 1 - smootherstep(0.68, 1.32, nd);
       h = lerpScalar(h, p.bedY, basinMask * 0.95);
     }
+  }
+
+  // Carve recessed rocky waterfall spillway notches & channels along every entry in WATERFALL_SPECS
+  for (let i = 0; i < WATERFALL_SPECS.length; i++) {
+    const wf = WATERFALL_SPECS[i];
+    const outerW = wf.width * 1.16;
+    const d = distToSegment2D(x, z, wf.sourceX, wf.sourceZ, wf.targetX, wf.targetZ);
+    if (d < outerW) {
+      const innerW = wf.width * 0.56;
+      const t = projectOnSegmentT(x, z, wf.sourceX, wf.sourceZ, wf.targetX, wf.targetZ);
+      const waterY = lerpScalar(wf.sourceY, wf.targetY, t);
+      const horizLen = Math.hypot(wf.targetX - wf.sourceX, wf.targetZ - wf.sourceZ);
+      const isSteepPlunge = wf.sourceY - wf.targetY > 10.5 && horizLen < 10.5;
+      const bedDepth = isSteepPlunge
+        ? 1.25 + Math.sin(t * Math.PI) * 2.4 + smoothstep(0.75, 1.0, t) * 0.95
+        : 1.05 + Math.sin(t * Math.PI) * 0.5 + smoothstep(0.72, 1.0, t) * 0.72;
+      const bedY = waterY - bedDepth;
+      const chanBlend = 1 - smootherstep(innerW, outerW, d);
+      const carved = lerpScalar(h, bedY, chanBlend * 0.996);
+      // Carve downward through ridges/lips without raising deeper pool beds at splashdown
+      h = t > 0.72 ? Math.min(h, carved) : carved;
+    }
+  }
+
+  // Ensure East & West coastal sea-bay outlets stay cleanly submerged beneath Hub bridges
+  const westOutletChannel = plateauBlend(distToSegment2D(x, z, -30.8, 81.2, -33.5, 98.0), 3.2, 3.6);
+  if (westOutletChannel > 0.001) {
+    h = lerpScalar(h, -1.6, westOutletChannel * 0.96);
+  }
+  const eastOutletChannel = plateauBlend(distToSegment2D(x, z, 27.6, 76.8, 29.5, 98.0), 3.2, 3.6);
+  if (eastOutletChannel > 0.001) {
+    h = lerpScalar(h, -1.6, eastOutletChannel * 0.96);
   }
 
   // 10. SCENIC VISTA LOOKOUT FLAT TERRACE LEDGES
