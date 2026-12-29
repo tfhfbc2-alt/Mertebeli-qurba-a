@@ -64,9 +64,9 @@
 @media (max-width: 960px), (max-height: 520px), (pointer: coarse) {
   .touch-controls-bar {
     display: flex;
-    padding-left: max(2.85rem, calc(env(safe-area-inset-left) + 1.5rem));
-    padding-right: max(2.85rem, calc(env(safe-area-inset-right) + 1.5rem));
-    padding-bottom: max(1.65rem, calc(env(safe-area-inset-bottom) + 0.9rem));
+    padding-left: max(4.25rem, calc(env(safe-area-inset-left) + 2.6rem));
+    padding-right: max(3.5rem, calc(env(safe-area-inset-right) + 2rem));
+    padding-bottom: max(3.25rem, calc(env(safe-area-inset-bottom) + 2.1rem));
   }
 
   .desktop-controls-hint {
@@ -76,18 +76,18 @@
 
 @media (max-height: 360px) {
   .touch-controls-bar {
-    padding-left: max(1.75rem, calc(env(safe-area-inset-left) + 1rem));
-    padding-right: max(1.75rem, calc(env(safe-area-inset-right) + 1rem));
-    padding-bottom: max(0.85rem, calc(env(safe-area-inset-bottom) + 0.45rem));
+    padding-left: max(2.85rem, calc(env(safe-area-inset-left) + 1.8rem));
+    padding-right: max(2.25rem, calc(env(safe-area-inset-right) + 1.4rem));
+    padding-bottom: max(1.6rem, calc(env(safe-area-inset-bottom) + 1rem));
   }
 
   .mobile-action-cluster {
-    transform: scale(0.88);
+    transform: scale(0.92);
     transform-origin: bottom right;
   }
 
   .mobile-joystick {
-    transform: scale(0.9);
+    transform: scale(0.92);
     transform-origin: bottom left;
   }
 }

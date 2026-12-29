@@ -710,7 +710,7 @@ export const GameHud: React.FC<GameHudProps> = ({
             />
           </div>
 
-          <div className="mobile-action-cluster pointer-events-auto relative w-[184px] h-[118px] shrink-0">
+          <div className="mobile-action-cluster pointer-events-auto relative w-[206px] h-[138px] shrink-0">
             <button
               type="button"
               onPointerDown={handleSquashDown}
@@ -719,7 +719,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               onPointerCancel={handleSquashRelease}
               onLostPointerCapture={handleSquashRelease}
               aria-pressed={hud.isSquashed}
-              className={`absolute left-2 bottom-0 touch-none w-[52px] h-[52px] rounded-full border-2 text-[11px] font-bold shadow-[0_5px_16px_rgba(4,12,10,0.52)] active:scale-95 transition-all ${
+              className={`absolute left-0 bottom-2 touch-none w-[58px] h-[58px] rounded-full border-2 text-xs font-bold shadow-[0_5px_16px_rgba(4,12,10,0.52)] active:scale-95 transition-all ${
                 hud.isSquashed
                   ? 'bg-[#54a664] border-[#dcffbe] text-[#0e1f14] ring-2 ring-[#a8eb86]/75 shadow-[0_0_14px_rgba(130,224,116,0.7)] scale-95'
                   : 'bg-[#2a4a38]/90 border-[#75b085] text-[#eef6ec]'
@@ -738,7 +738,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               onPointerMove={(e) => e.stopPropagation()}
               onPointerUp={(e) => e.stopPropagation()}
               onPointerCancel={(e) => e.stopPropagation()}
-              className={`absolute right-[68px] bottom-[38px] touch-none w-[60px] h-[60px] rounded-full border-2 text-xs font-bold shadow-[0_5px_18px_rgba(4,12,10,0.55)] active:scale-95 transition-all ${
+              className={`absolute right-[78px] bottom-[50px] touch-none w-[66px] h-[66px] rounded-full border-2 text-sm font-bold shadow-[0_5px_18px_rgba(4,12,10,0.55)] active:scale-95 transition-all ${
                 hud.targetLabelAz
                   ? 'tongue-lock-pulse bg-[#de4782] border-[#ffe399] text-[#ffffff] ring-2 ring-[#ff9ec4]/85'
                   : 'bg-[#b53f6c]/92 border-[#f79ec0] text-[#fff2f7]'
@@ -748,7 +748,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               {hud.targetLabelAz && (
                 <span
                   aria-hidden="true"
-                  className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-[#ffe399] border-2 border-[#2e1726] shadow-[0_0_8px_rgba(255,227,153,0.95)]"
+                  className="absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-[#ffe399] border-2 border-[#2e1726] shadow-[0_0_8px_rgba(255,227,153,0.95)]"
                 />
               )}
             </button>
@@ -761,7 +761,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               onPointerCancel={handleJumpRelease}
               onLostPointerCapture={handleJumpRelease}
               aria-pressed={hud.isGliding}
-              className={`absolute right-0 bottom-1.5 touch-none w-[68px] h-[68px] rounded-full border-2 text-[11px] leading-tight font-bold shadow-[0_6px_20px_rgba(4,12,10,0.58)] active:scale-95 px-1 transition-all ${
+              className={`absolute right-0 bottom-4 touch-none w-[76px] h-[76px] rounded-full border-2 text-[11px] leading-tight font-bold shadow-[0_6px_20px_rgba(4,12,10,0.58)] active:scale-95 px-1 transition-all ${
                 hud.isGliding
                   ? 'bg-[#f8c94e] border-[#fff7c9] text-[#141f1b] ring-2 ring-[#ffe484]/90 shadow-[0_0_18px_rgba(255,220,115,0.9)] scale-105'
                   : 'bg-[#e09128]/94 border-[#ffe099] text-[#141f1b]'
