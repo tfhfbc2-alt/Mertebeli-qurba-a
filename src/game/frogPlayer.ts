@@ -1,203 +1,662 @@
 import * as THREE from 'three';
-import type { MaterialLibrary } from './materials';
-import { NORMAL_HEIGHT, SQUASH_HEIGHT, stepSpring } from './rules';
-import { applyFresnelRimShader } from './shaders';
-import { HERO_SCALE } from './terrain';
-import type { SpringState, Vec3Like } from './types';
+
+// ============================================================================
+// Üçmərtəbəli Qurbağalar: Meşənin Son Qığılcımı — V6 Hero Player Module
+// 100% Standalone Three.js + TypeScript module (zero external dependencies)
+// ============================================================================
+
+export type FrogCosmeticHat = 'none' | 'leaf' | 'mushroom' | 'crown' | 'glasses';
+export type HeroIdleVariant = 'auto' | 'idle1' | 'idle2' | 'idle3';
+
+export interface BodyStation {
+  y: number;
+  rx: number;
+  rzFront: number;
+  rzBack: number;
+  centerZ?: number;
+}
+
+export interface HatSeatSolution {
+  yHat: number;
+  zHat: number;
+  tiltX: number;
+  frontBrimY: number;
+  eyeClearance: number;
+  embedDepth: number;
+  crownRadius: number;
+}
+
+export interface JawScarfReport {
+  jawPivotY: number;
+  jawOpenMinY: number;
+  scarfFrontCenterY: number;
+  scarfTubeRadius: number;
+  scarfTopY: number;
+  clearance: number;
+}
+
+export interface FrogPlayerMetrics {
+  bottomHeight: number;
+  middleHeight: number;
+  topHeight: number;
+  middleSeatY: number;
+  topSeatY: number;
+  deltaComp1: number;
+  deltaComp2: number;
+  bottomEyeTopY: number;
+  middleEyeTopY: number;
+  topEyeTopY: number;
+  topPupilFrontZ: number;
+  glassesLensZ: number;
+  jawScarf: JawScarfReport;
+  hatSolutions: Record<'none' | 'leaf' | 'mushroom' | 'crown', HatSeatSolution>;
+  groundMinY: number;
+}
+
+export interface FrogPlayerOptions {
+  /** Optional scene to automatically add the player root group to. */
+  scene?: THREE.Scene;
+  /** Initial cosmetic hat (default: 'none' = Acorn cap). */
+  initialHat?: FrogCosmeticHat;
+  /** Max texture anisotropy (default: 4). */
+  maxAnisotropy?: number;
+  /** Start with cave lantern intensity (default: false = day mode). */
+  caveMode?: boolean;
+  /** Idle animation mode (default: 'auto' = Genshin-style 3-clip cycle). */
+  idleVariant?: HeroIdleVariant;
+}
+
+export interface FrogMotionState {
+  /** Horizontal movement speed in units/sec (drives hop-run cadence). */
+  horizontalSpeed?: number;
+  /** Vertical velocity in units/sec (drives jump stretch / fall anticipation). */
+  verticalVelocity?: number;
+  /** Whether player is currently on solid ground. */
+  isGrounded?: boolean;
+  /** Whether leaf parachute / lily parasol gliding is active. */
+  isGliding?: boolean;
+  /** Optional squash charge in [0, 1] (e.g., charging a super-jump). */
+  crouchCharge?: number;
+}
+
+export interface FrogInputState {
+  /** Forward/backward input [-1, 1] along world -Z/+Z (or camera-aligned externally). */
+  moveX: number;
+  moveZ: number;
+  jumpPressed?: boolean;
+  glideHeld?: boolean;
+  crouchHeld?: boolean;
+}
+
+// ----------------------------------------------------------------------------
+// Internal Procedural Math: FrogBodyProfile, Bishop-Frame Limbs & Forward Paws
+// ----------------------------------------------------------------------------
+
+interface SectionMetrics {
+  rx: number;
+  rzFront: number;
+  rzBack: number;
+  rz: number;
+  centerZ: number;
+}
+
+class FrogBodyProfile {
+  public readonly stations: BodyStation[];
+  public readonly topY: number;
+  public readonly dorsalRidge: number;
+
+  constructor(stations: BodyStation[], dorsalRidge = 0) {
+    this.stations = stations.slice().sort((a, b) => a.y - b.y);
+    this.topY = this.stations[this.stations.length - 1].y;
+    this.dorsalRidge = dorsalRidge;
+  }
+
+  public getSectionMetrics(y: number): SectionMetrics {
+    const clamped = THREE.MathUtils.clamp(y, 0, this.topY);
+    const st = this.stations;
+    let i = 0;
+    while (i < st.length - 2 && clamped > st[i + 1].y) i++;
+    const a = st[i];
+    const b = st[i + 1];
+    const span = Math.max(1e-5, b.y - a.y);
+    const t = THREE.MathUtils.clamp((clamped - a.y) / span, 0, 1);
+    const s = t * t * (3 - 2 * t);
+    const rx = THREE.MathUtils.lerp(a.rx, b.rx, s);
+    const rzFront = THREE.MathUtils.lerp(a.rzFront, b.rzFront, s);
+    const rzBack = THREE.MathUtils.lerp(a.rzBack, b.rzBack, s);
+    const centerZ = THREE.MathUtils.lerp(a.centerZ ?? 0, b.centerZ ?? 0, s);
+    return { rx, rzFront, rzBack, rz: (rzFront + rzBack) * 0.5, centerZ };
+  }
+
+  public getRzAt(y: number, theta: number): number {
+    const m = this.getSectionMetrics(y);
+    const w = 0.5 + 0.5 * Math.cos(theta);
+    return m.rzBack + (m.rzFront - m.rzBack) * w;
+  }
+
+  public samplePointRaw(y: number, theta: number, out = new THREE.Vector3()): THREE.Vector3 {
+    const m = this.getSectionMetrics(y);
+    const st = Math.sin(theta);
+    const ct = Math.cos(theta);
+    const rzSide = m.rzBack + (m.rzFront - m.rzBack) * (0.5 + 0.5 * ct);
+    const x = m.rx * st;
+    let z = m.centerZ + rzSide * ct;
+
+    if (this.dorsalRidge > 0 && ct < -0.2) {
+      const yn = y / this.topY;
+      const vMask = Math.sin(THREE.MathUtils.clamp((yn - 0.12) / 0.78, 0, 1) * Math.PI);
+      const backMask = Math.pow((-ct - 0.2) / 0.8, 1.35);
+      const absS = Math.abs(st);
+      const twinLobe = Math.exp(-Math.pow((absS - 0.34) / 0.22, 2));
+      const groove = -0.58 * Math.exp(-Math.pow(absS / 0.16, 2));
+      z -= (twinLobe + groove) * this.dorsalRidge * vMask * backMask;
+    }
+
+    return out.set(x, y, z);
+  }
+
+  public sampleNormal(y: number, theta: number, out = new THREE.Vector3()): THREE.Vector3 {
+    const epsY = 0.012;
+    const epsT = 0.025;
+    const pT1 = this.samplePointRaw(y, theta - epsT);
+    const pT2 = this.samplePointRaw(y, theta + epsT);
+    const pY1 = this.samplePointRaw(Math.max(0.002, y - epsY), theta);
+    const pY2 = this.samplePointRaw(Math.min(this.topY - 0.002, y + epsY), theta);
+    out.crossVectors(pT2.sub(pT1), pY2.sub(pY1));
+    if (out.lengthSq() < 1e-8) {
+      return out.set(Math.sin(theta), y > this.topY * 0.5 ? 1 : -1, Math.cos(theta)).normalize();
+    }
+    return out.normalize();
+  }
+
+  public sampleAtYAngle(y: number, theta: number, normalOffset = 0, out = new THREE.Vector3()): THREE.Vector3 {
+    this.samplePointRaw(y, theta, out);
+    if (normalOffset !== 0) {
+      out.addScaledVector(this.sampleNormal(y, theta), normalOffset);
+    }
+    return out;
+  }
+
+  public surfaceHeightAtXZ(x: number, z: number): { y: number; normal: THREE.Vector3 } {
+    const evalRNorm = (y: number): { rNorm: number; theta: number } => {
+      const m = this.getSectionMetrics(y);
+      const dz = z - m.centerZ;
+      const theta = Math.atan2(x, dz);
+      const rz = this.getRzAt(y, theta);
+      return { rNorm: Math.hypot(x / Math.max(1e-4, m.rx), dz / Math.max(1e-4, rz)), theta };
+    };
+
+    let waistY = this.topY * 0.4;
+    let maxR = -1;
+    for (const st of this.stations) {
+      const rAvg = st.rx + (st.rzFront + st.rzBack) * 0.5;
+      if (rAvg > maxR) {
+        maxR = rAvg;
+        waistY = st.y;
+      }
+    }
+
+    if (evalRNorm(this.topY).rNorm <= 1.0) {
+      return { y: this.topY, normal: new THREE.Vector3(0, 1, 0) };
+    }
+    const atWaist = evalRNorm(waistY);
+    if (atWaist.rNorm >= 1.0) {
+      return { y: waistY, normal: this.sampleNormal(waistY, atWaist.theta) };
+    }
+
+    let lo = waistY;
+    let hi = this.topY;
+    let theta = atWaist.theta;
+    for (let iter = 0; iter < 24; iter++) {
+      const mid = (lo + hi) * 0.5;
+      const res = evalRNorm(mid);
+      theta = res.theta;
+      if (res.rNorm <= 1.0) lo = mid;
+      else hi = mid;
+    }
+    const bestY = (lo + hi) * 0.5;
+    return { y: bestY, normal: this.sampleNormal(bestY, theta) };
+  }
+
+  public createGeometry(radialSegs = 28, heightSegs = 18): THREE.BufferGeometry {
+    const positions: number[] = [];
+    const uvs: number[] = [];
+    const indices: number[] = [];
+
+    for (let iy = 0; iy <= heightSegs; iy++) {
+      const v = iy / heightSegs;
+      const yNorm = 0.5 - 0.5 * Math.cos(v * Math.PI);
+      const y = yNorm * this.topY;
+      for (let ix = 0; ix <= radialSegs; ix++) {
+        const u = ix / radialSegs;
+        const theta = u * Math.PI * 2;
+        const p = this.samplePointRaw(y, theta);
+        if (iy === 0 || iy === heightSegs) {
+          p.set(0, y, this.getSectionMetrics(y).centerZ);
+        }
+        positions.push(p.x, p.y, p.z);
+        uvs.push(u, yNorm);
+      }
+    }
+
+    const stride = radialSegs + 1;
+    for (let iy = 0; iy < heightSegs; iy++) {
+      for (let ix = 0; ix < radialSegs; ix++) {
+        const a = iy * stride + ix;
+        const b = a + 1;
+        const c = a + stride;
+        const d = c + 1;
+        indices.push(a, b, d, a, d, c);
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    return geo;
+  }
+}
+
+function createContinuousLimbGeo(
+  points: THREE.Vector3[],
+  radiusFn: (u: number) => number,
+  tubularSegs = 22,
+  radialSegs = 12,
+  squashXFn?: (u: number) => number,
+  minLocalY?: number
+): THREE.BufferGeometry {
+  const curve = new THREE.CatmullRomCurve3(points, false, 'centripetal', 0.5);
+  const ts: THREE.Vector3[] = [];
+  const ns: THREE.Vector3[] = [];
+  const bs: THREE.Vector3[] = [];
+
+  for (let i = 0; i <= tubularSegs; i++) {
+    ts.push(curve.getTangent(i / tubularSegs).normalize());
+  }
+
+  const ref = Math.abs(ts[0].y) < 0.88 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+  let n = new THREE.Vector3().crossVectors(ts[0], ref).normalize();
+  let b = new THREE.Vector3().crossVectors(ts[0], n).normalize();
+  ns.push(n.clone());
+  bs.push(b.clone());
+
+  const q = new THREE.Quaternion();
+  for (let i = 1; i <= tubularSegs; i++) {
+    q.setFromUnitVectors(ts[i - 1], ts[i]);
+    n = n.clone().applyQuaternion(q);
+    n.addScaledVector(ts[i], -n.dot(ts[i])).normalize();
+    b = new THREE.Vector3().crossVectors(ts[i], n).normalize();
+    ns.push(n);
+    bs.push(b);
+  }
+
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  const capRings = 4;
+  const totalRings = tubularSegs + 1 + capRings * 2;
+
+  const pushRing = (
+    center: THREE.Vector3,
+    N: THREE.Vector3,
+    B: THREE.Vector3,
+    rx: number,
+    ry: number,
+    vCoord: number
+  ) => {
+    for (let j = 0; j <= radialSegs; j++) {
+      const u = j / radialSegs;
+      const phi = u * Math.PI * 2;
+      const cp = Math.cos(phi);
+      const sp = Math.sin(phi);
+      const vx = center.x + N.x * (cp * rx) + B.x * (sp * ry);
+      let vy = center.y + N.y * (cp * rx) + B.y * (sp * ry);
+      const vz = center.z + N.z * (cp * rx) + B.z * (sp * ry);
+      if (minLocalY !== undefined && vy < minLocalY) vy = minLocalY;
+      positions.push(vx, vy, vz);
+      uvs.push(u, vCoord);
+    }
+  };
+
+  const pStart = curve.getPoint(0);
+  const rStart = radiusFn(0);
+  const sStart = squashXFn ? squashXFn(0) : 1.0;
+  for (let c = capRings; c >= 1; c--) {
+    const ang = (c / capRings) * (Math.PI * 0.5);
+    const scale = Math.max(0, Math.cos(ang));
+    const ctr = pStart.clone().addScaledVector(ts[0], -Math.sin(ang) * rStart * 0.85);
+    pushRing(ctr, ns[0], bs[0], rStart * scale * sStart, rStart * scale, 0);
+  }
+
+  for (let i = 0; i <= tubularSegs; i++) {
+    const u = i / tubularSegs;
+    const r = radiusFn(u);
+    const sx = squashXFn ? squashXFn(u) : 1.0;
+    pushRing(curve.getPoint(u), ns[i], bs[i], r * sx, r, u);
+  }
+
+  const pEnd = curve.getPoint(1);
+  const rEnd = radiusFn(1);
+  const sEnd = squashXFn ? squashXFn(1) : 1.0;
+  for (let c = 1; c <= capRings; c++) {
+    const ang = (c / capRings) * (Math.PI * 0.5);
+    const scale = Math.max(0, Math.cos(ang));
+    const ctr = pEnd.clone().addScaledVector(ts[tubularSegs], Math.sin(ang) * rEnd * 0.85);
+    pushRing(ctr, ns[tubularSegs], bs[tubularSegs], rEnd * scale * sEnd, rEnd * scale, 1);
+  }
+
+  const stride = radialSegs + 1;
+  for (let i = 0; i < totalRings - 1; i++) {
+    for (let j = 0; j < radialSegs; j++) {
+      const a = i * stride + j;
+      const bIdx = (i + 1) * stride + j;
+      indices.push(a, a + 1, bIdx + 1, a, bIdx + 1, bIdx);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Unified 3-toe webbed frog paw pointing forward (+Z) with bottom exact at y = 0.000.
+ */
+function createUnifiedWebbedPawGeo(scale = 1.0, toeCurveDown = 0): THREE.BufferGeometry {
+  const shape = new THREE.Shape();
+  shape.moveTo(-0.072, -0.058);
+  shape.quadraticCurveTo(-0.112, 0.012, -0.142, 0.088);
+  shape.quadraticCurveTo(-0.194, 0.142, -0.162, 0.218);
+  shape.quadraticCurveTo(-0.132, 0.258, -0.092, 0.222);
+  shape.quadraticCurveTo(-0.064, 0.148, -0.042, 0.172);
+  shape.quadraticCurveTo(-0.036, 0.278, 0, 0.300);
+  shape.quadraticCurveTo(0.036, 0.278, 0.042, 0.172);
+  shape.quadraticCurveTo(0.064, 0.148, 0.092, 0.222);
+  shape.quadraticCurveTo(0.132, 0.258, 0.162, 0.218);
+  shape.quadraticCurveTo(0.194, 0.142, 0.142, 0.088);
+  shape.quadraticCurveTo(0.112, 0.012, 0.072, -0.058);
+  shape.quadraticCurveTo(0, -0.112, -0.072, -0.058);
+
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: 0.030,
+    bevelEnabled: true,
+    bevelThickness: 0.015,
+    bevelSize: 0.013,
+    bevelSegments: 3,
+    curveSegments: 8,
+  });
+  // +PI/2 rotates +Y toes forward to +Z and -Y heel under the wrist/ankle at -Z
+  geo.rotateX(Math.PI / 2);
+
+  if (toeCurveDown > 0) {
+    const pos = geo.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const z = pos.getZ(i);
+      if (z > 0.04) {
+        pos.setY(i, pos.getY(i) - Math.pow(z - 0.04, 1.55) * toeCurveDown * 1.35);
+      }
+    }
+  }
+
+  geo.scale(scale, scale, scale);
+  geo.computeBoundingBox();
+  const minY = geo.boundingBox ? geo.boundingBox.min.y : 0;
+  geo.translate(0, -minY, 0);
+  geo.computeBoundingBox();
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function solveHatSeat(
+  profile: FrogBodyProfile,
+  eyeTopY: number,
+  brimRadius: number,
+  tiltAbsRad: number,
+  desiredEmbed = 0.050
+): HatSeatSolution {
+  const embedDepth = THREE.MathUtils.clamp(desiredEmbed, 0.035, 0.065);
+  const sinTilt = Math.sin(Math.abs(tiltAbsRad));
+  const minYHatForEyes = eyeTopY + 0.012 - brimRadius * sinTilt;
+  const targetYHat = profile.topY - embedDepth - 0.016;
+  const yHat = Math.max(targetYHat, minYHatForEyes);
+  const actualEmbed = THREE.MathUtils.clamp(profile.topY - yHat, 0.035, 0.065);
+  const sec = profile.getSectionMetrics(Math.min(profile.topY - 0.01, yHat));
+  const crownRadius = Math.max(sec.rx, sec.rz);
+  const zHat = sec.centerZ - 0.038;
+  const frontBrimY = yHat + brimRadius * sinTilt;
+  return {
+    yHat,
+    zHat,
+    tiltX: -Math.abs(tiltAbsRad),
+    frontBrimY,
+    eyeClearance: frontBrimY - eyeTopY,
+    embedDepth: actualEmbed,
+    crownRadius,
+  };
+}
+
+function enforceGroundContact(root: THREE.Object3D): number {
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(root);
+  if (Number.isFinite(box.min.y) && Math.abs(box.min.y) > 1e-6) {
+    root.position.y -= box.min.y;
+    root.updateMatrixWorld(true);
+  }
+  return new THREE.Box3().setFromObject(root).min.y;
+}
+
+// ----------------------------------------------------------------------------
+// Internal Painterly CanvasTextures & Warm Fresnel Rim Material (Zero Outlines)
+// ----------------------------------------------------------------------------
 
 function makeRng(seed: number): () => number {
-  let s = seed;
+  let s = seed % 2147483647;
+  if (s <= 0) s += 2147483646;
   return () => {
     s = (s * 16807) % 2147483647;
     return (s - 1) / 2147483646;
   };
 }
 
-function makeColorTexture(
-  canvas: HTMLCanvasElement,
-  repeatX = 1,
-  repeatY = 1,
-): THREE.CanvasTexture {
+function createCanvas2D(w: number, h: number): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  return ctx ? { canvas, ctx } : null;
+}
+
+function finalizeTexture(canvas: HTMLCanvasElement, rx = 1, ry = 1, maxAniso = 4): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(repeatX, repeatY);
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  if (rx !== 1 || ry !== 1) tex.repeat.set(rx, ry);
+  tex.anisotropy = maxAniso;
   tex.needsUpdate = true;
   return tex;
 }
 
-function createBottomSkinTexture(): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 256;
-  const ctx = c.getContext('2d')!;
-  const grad = ctx.createLinearGradient(0, 0, 0, 256);
-  grad.addColorStop(0, '#3a5d2c');
-  grad.addColorStop(0.45, '#547b3f');
-  grad.addColorStop(0.78, '#7a9957');
-  grad.addColorStop(1, '#a6ba7b');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 256, 256);
-  const rand = makeRng(101);
-  for (let i = 0; i < 65; i++) {
-    const x = rand() * 256;
-    const y = rand() * 195;
-    const r = 3 + rand() * 10;
-    ctx.fillStyle = i % 3 === 0 ? 'rgba(34, 58, 25, 0.24)' : 'rgba(130, 165, 92, 0.16)';
+function createPainterlyFrogSkin(
+  cfg: {
+    topHex: string;
+    midHex: string;
+    bellyHex: string;
+    spotHex: string;
+    stripeHex: string;
+    speckleHex?: string;
+    seed: number;
+  },
+  maxAniso: number
+): THREE.CanvasTexture | null {
+  const pair = createCanvas2D(512, 512);
+  if (!pair) return null;
+  const { canvas, ctx } = pair;
+
+  const vg = ctx.createLinearGradient(0, 0, 0, 512);
+  vg.addColorStop(0.0, cfg.topHex);
+  vg.addColorStop(0.48, cfg.midHex);
+  vg.addColorStop(0.84, cfg.midHex);
+  vg.addColorStop(1.0, cfg.bellyHex);
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, 512, 512);
+
+  const drawBelly = (cx: number) => {
+    const bg = ctx.createRadialGradient(cx, 344, 24, cx, 336, 178);
+    bg.addColorStop(0.0, cfg.bellyHex);
+    bg.addColorStop(0.62, cfg.bellyHex);
+    bg.addColorStop(1.0, 'rgba(255,255,255,0)');
+    ctx.fillStyle = bg;
+    ctx.globalAlpha = 0.9;
     ctx.beginPath();
-    ctx.ellipse(x, y, r * 1.25, r * 0.85, rand() * Math.PI, 0, Math.PI * 2);
+    ctx.ellipse(cx, 334, 146, 168, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1.0;
+
+    const chinAO = ctx.createRadialGradient(cx, 210, 10, cx, 210, 110);
+    chinAO.addColorStop(0.0, 'rgba(12, 26, 16, 0.22)');
+    chinAO.addColorStop(1.0, 'rgba(12, 26, 16, 0)');
+    ctx.fillStyle = chinAO;
+    ctx.beginPath();
+    ctx.ellipse(cx, 210, 110, 34, 0, 0, Math.PI * 2);
+    ctx.fill();
+  };
+  drawBelly(0);
+  drawBelly(512);
+
+  const spineGrad = ctx.createLinearGradient(220, 0, 292, 0);
+  spineGrad.addColorStop(0.0, 'rgba(0,0,0,0)');
+  spineGrad.addColorStop(0.5, cfg.stripeHex);
+  spineGrad.addColorStop(1.0, 'rgba(0,0,0,0)');
+  ctx.fillStyle = spineGrad;
+  ctx.fillRect(220, 28, 72, 412);
+
+  const rand = makeRng(cfg.seed);
+  ctx.fillStyle = cfg.spotHex;
+  for (let i = 0; i < 7; i++) {
+    const dx = 34 + rand() * 72;
+    const sy = 104 + rand() * 256;
+    const rx = 14 + rand() * 20;
+    const ry = 10 + rand() * 16;
+    const rot = -0.32 + rand() * 0.64;
+    ctx.beginPath();
+    ctx.ellipse(256 - dx, sy, rx, ry, rot, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(256 + dx, sy, rx, ry, -rot, 0, Math.PI * 2);
     ctx.fill();
   }
-  for (let i = 0; i < 110; i++) {
-    const x = rand() * 256;
-    const y = rand() * 230;
-    ctx.fillStyle = 'rgba(28, 46, 20, 0.18)';
+
+  ctx.fillStyle = cfg.speckleHex ?? 'rgba(255, 250, 224, 0.16)';
+  for (let i = 0; i < 54; i++) {
     ctx.beginPath();
-    ctx.arc(x, y, 1.2 + rand() * 2.2, 0, Math.PI * 2);
+    ctx.arc(96 + rand() * 320, 76 + rand() * 330, 2.0 + rand() * 4.2, 0, Math.PI * 2);
     ctx.fill();
   }
-  return makeColorTexture(c);
-}
 
-function createLeafCloakTexture(): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 256;
-  const ctx = c.getContext('2d')!;
-  const grad = ctx.createLinearGradient(0, 0, 0, 256);
-  grad.addColorStop(0, '#3e6c2b');
-  grad.addColorStop(0.55, '#53863b');
-  grad.addColorStop(1, '#2e5220');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 256, 256);
-
-  const rad = ctx.createRadialGradient(128, 128, 40, 128, 128, 155);
-  rad.addColorStop(0, 'rgba(135, 184, 88, 0.15)');
-  rad.addColorStop(1, 'rgba(24, 46, 16, 0.35)');
-  ctx.fillStyle = rad;
-  ctx.fillRect(0, 0, 256, 256);
-
-  ctx.strokeStyle = 'rgba(146, 198, 98, 0.62)';
-  ctx.lineWidth = 4;
+  ctx.strokeStyle = 'rgba(255, 252, 230, 0.18)';
+  ctx.lineWidth = 5;
   ctx.beginPath();
-  ctx.moveTo(128, 10);
-  ctx.lineTo(128, 246);
+  ctx.moveTo(222, 82);
+  ctx.quadraticCurveTo(200, 256, 218, 408);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(290, 82);
+  ctx.quadraticCurveTo(312, 256, 294, 408);
   ctx.stroke();
 
-  ctx.strokeStyle = 'rgba(134, 186, 86, 0.48)';
-  ctx.lineWidth = 2.2;
-  for (let y = 34; y <= 222; y += 28) {
+  for (const jx of [118, 394]) {
+    const jAO = ctx.createRadialGradient(jx, 370, 8, jx, 370, 68);
+    jAO.addColorStop(0.0, 'rgba(10, 22, 14, 0.28)');
+    jAO.addColorStop(1.0, 'rgba(10, 22, 14, 0)');
+    ctx.fillStyle = jAO;
     ctx.beginPath();
-    ctx.moveTo(128, y);
-    ctx.quadraticCurveTo(86, y + 10, 32, y + 26);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(128, y);
-    ctx.quadraticCurveTo(170, y + 10, 224, y + 26);
-    ctx.stroke();
+    ctx.arc(jx, 370, 68, 0, Math.PI * 2);
+    ctx.fill();
   }
-  return makeColorTexture(c);
+
+  const botAO = ctx.createLinearGradient(0, 424, 0, 512);
+  botAO.addColorStop(0, 'rgba(10, 22, 12, 0)');
+  botAO.addColorStop(1, 'rgba(10, 22, 12, 0.36)');
+  ctx.fillStyle = botAO;
+  ctx.fillRect(0, 424, 512, 88);
+
+  return finalizeTexture(canvas, 1, 1, maxAniso);
 }
 
-function createMiddleSkinTexture(): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 256;
-  const ctx = c.getContext('2d')!;
-  const grad = ctx.createLinearGradient(0, 0, 0, 256);
-  grad.addColorStop(0, '#1e7f84');
-  grad.addColorStop(0.46, '#32a69d');
-  grad.addColorStop(0.76, '#96c99b');
-  grad.addColorStop(1, '#e3d997');
-  ctx.fillStyle = grad;
+function createLeafTex(maxAniso: number): THREE.CanvasTexture | null {
+  const pair = createCanvas2D(256, 256);
+  if (!pair) return null;
+  const { canvas, ctx } = pair;
+  const g = ctx.createLinearGradient(0, 0, 0, 256);
+  g.addColorStop(0, '#3c6e29');
+  g.addColorStop(0.55, '#528f3a');
+  g.addColorStop(1, '#274b1b');
+  ctx.fillStyle = g;
   ctx.fillRect(0, 0, 256, 256);
-  const rand = makeRng(202);
-  for (let i = 0; i < 42; i++) {
-    const x = rand() * 256;
-    const y = rand() * 145;
-    const r = 4 + rand() * 9;
-    ctx.fillStyle = 'rgba(19, 86, 94, 0.34)';
+  ctx.strokeStyle = 'rgba(176, 228, 126, 0.62)';
+  ctx.lineWidth = 4.5;
+  ctx.beginPath();
+  ctx.moveTo(128, 6);
+  ctx.lineTo(128, 250);
+  ctx.stroke();
+  ctx.lineWidth = 2.2;
+  for (let y = 32; y <= 222; y += 26) {
     ctx.beginPath();
-    ctx.ellipse(x, y, r * 1.2, r * 0.85, rand() * Math.PI, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  for (let i = 0; i < 38; i++) {
-    const x = rand() * 256;
-    const y = 135 + rand() * 105;
-    ctx.fillStyle = 'rgba(244, 225, 148, 0.28)';
+    ctx.moveTo(128, y);
+    ctx.quadraticCurveTo(84, y + 10, 20, y + 30);
+    ctx.stroke();
     ctx.beginPath();
-    ctx.arc(x, y, 2 + rand() * 4, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.moveTo(128, y);
+    ctx.quadraticCurveTo(172, y + 10, 236, y + 30);
+    ctx.stroke();
   }
-  return makeColorTexture(c);
+  return finalizeTexture(canvas, 1, 1, maxAniso);
 }
 
-function createScarfTexture(): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = 128;
-  c.height = 128;
-  const ctx = c.getContext('2d')!;
-  ctx.fillStyle = '#c86228';
+function createScarfTex(maxAniso: number): THREE.CanvasTexture | null {
+  const pair = createCanvas2D(128, 128);
+  if (!pair) return null;
+  const { canvas, ctx } = pair;
+  ctx.fillStyle = '#cc6024';
   ctx.fillRect(0, 0, 128, 128);
   for (let y = 0; y < 128; y += 8) {
-    ctx.fillStyle = y % 16 === 0 ? 'rgba(146, 56, 16, 0.42)' : 'rgba(235, 142, 72, 0.25)';
+    ctx.fillStyle = y % 16 === 0 ? 'rgba(128, 42, 10, 0.42)' : 'rgba(248, 166, 92, 0.28)';
     ctx.fillRect(0, y, 128, 3);
   }
-  ctx.strokeStyle = 'rgba(122, 44, 12, 0.35)';
-  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = 'rgba(104, 34, 8, 0.36)';
+  ctx.lineWidth = 1.6;
   for (let y = 4; y < 128; y += 8) {
-    for (let x = 0; x < 128; x += 8) {
+    for (let x = 0; x < 128; x += 10) {
       ctx.beginPath();
       ctx.moveTo(x + 1, y - 2);
-      ctx.lineTo(x + 4, y + 2);
-      ctx.lineTo(x + 7, y - 2);
+      ctx.lineTo(x + 5, y + 2);
+      ctx.lineTo(x + 9, y - 2);
       ctx.stroke();
     }
   }
-  return makeColorTexture(c, 2, 2);
+  return finalizeTexture(canvas, 3, 1, maxAniso);
 }
 
-function createTopSkinTexture(): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 256;
-  const ctx = c.getContext('2d')!;
-  const grad = ctx.createLinearGradient(0, 0, 0, 256);
-  grad.addColorStop(0, '#fbf6ea');
-  grad.addColorStop(0.55, '#f5ebd6');
-  grad.addColorStop(0.84, '#edd6b2');
-  grad.addColorStop(1, '#e8c4a4');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 256, 256);
-  const rand = makeRng(303);
-  for (let i = 0; i < 45; i++) {
-    const x = rand() * 256;
-    const y = 70 + rand() * 170;
-    const r = 4 + rand() * 10;
-    ctx.fillStyle = 'rgba(226, 178, 128, 0.16)';
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  return makeColorTexture(c);
-}
-
-function createAcornCapTexture(): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = 128;
-  c.height = 128;
-  const ctx = c.getContext('2d')!;
-  const grad = ctx.createLinearGradient(0, 0, 0, 128);
-  grad.addColorStop(0, '#6a3e1f');
-  grad.addColorStop(0.5, '#8a5932');
-  grad.addColorStop(1, '#5c351a');
-  ctx.fillStyle = grad;
+function createAcornTex(maxAniso: number): THREE.CanvasTexture | null {
+  const pair = createCanvas2D(128, 128);
+  if (!pair) return null;
+  const { canvas, ctx } = pair;
+  const g = ctx.createLinearGradient(0, 0, 0, 128);
+  g.addColorStop(0, '#724322');
+  g.addColorStop(0.55, '#966038');
+  g.addColorStop(1, '#542f16');
+  ctx.fillStyle = g;
   ctx.fillRect(0, 0, 128, 128);
-
-  ctx.strokeStyle = 'rgba(56, 30, 12, 0.62)';
-  ctx.lineWidth = 2;
-  for (let i = -128; i < 256; i += 12) {
+  ctx.strokeStyle = 'rgba(44, 22, 8, 0.62)';
+  ctx.lineWidth = 2.1;
+  for (let i = -128; i < 256; i += 14) {
     ctx.beginPath();
     ctx.moveTo(i, 0);
     ctx.lineTo(i + 128, 128);
@@ -207,59 +666,1623 @@ function createAcornCapTexture(): THREE.CanvasTexture {
     ctx.lineTo(i, 128);
     ctx.stroke();
   }
-  ctx.fillStyle = 'rgba(196, 142, 92, 0.34)';
-  for (let y = 6; y < 128; y += 12) {
-    for (let x = 6; x < 128; x += 12) {
-      ctx.beginPath();
-      ctx.arc(x, y, 2, 0, Math.PI * 2);
-      ctx.fill();
+  return finalizeTexture(canvas, 2, 1, maxAniso);
+}
+
+function createStylizedMat(
+  hex: number,
+  opts?: {
+    map?: THREE.Texture | null;
+    roughness?: number;
+    metalness?: number;
+    emissive?: number;
+    emissiveIntensity?: number;
+    doubleSide?: boolean;
+    transparent?: boolean;
+    opacity?: number;
+    rim?: boolean;
+    rimColor?: number;
+    rimStrength?: number;
+    rimPower?: number;
+  }
+): THREE.MeshStandardMaterial {
+  const o = opts ?? {};
+  const mat = new THREE.MeshStandardMaterial({
+    color: o.map ? 0xffffff : hex,
+    map: o.map ?? null,
+    roughness: o.roughness ?? 0.62,
+    metalness: o.metalness ?? 0.04,
+    emissive: o.emissive ?? 0x000000,
+    emissiveIntensity: o.emissiveIntensity ?? 0,
+    side: o.doubleSide ? THREE.DoubleSide : THREE.FrontSide,
+    transparent: Boolean(o.transparent),
+    opacity: o.opacity ?? 1.0,
+  });
+
+  if (o.rim !== false && !o.transparent) {
+    const rimHex = o.rimColor ?? 0xffeec0;
+    const strength = o.rimStrength ?? 0.25;
+    const power = o.rimPower ?? 3.0;
+    const rimCol = new THREE.Color(rimHex);
+    mat.customProgramCacheKey = () => `frog-hero-rim-v6-${rimHex}-${strength.toFixed(2)}-${power.toFixed(1)}`;
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uRimColor = { value: rimCol };
+      shader.uniforms.uRimStrength = { value: strength };
+      shader.uniforms.uRimPower = { value: power };
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           uniform vec3 uRimColor;
+           uniform float uRimStrength;
+           uniform float uRimPower;`
+        )
+        .replace(
+          '#include <dithering_fragment>',
+          `vec3 rimN = normalize(normal);
+           vec3 rimV = normalize(vViewPosition);
+           float rimF = pow(1.0 - clamp(abs(dot(rimN, rimV)), 0.0, 1.0), uRimPower);
+           gl_FragColor.rgb += uRimColor * rimF * uRimStrength;
+           #include <dithering_fragment>`
+        );
+    };
+  }
+  return mat;
+}
+
+// ----------------------------------------------------------------------------
+// Pure Animation Evaluators (Smooth C1 Hop, Natural Blink, 3 Genshin Idles)
+// ----------------------------------------------------------------------------
+
+function smoothstep(e0: number, e1: number, x: number): number {
+  const t = THREE.MathUtils.clamp((x - e0) / Math.max(1e-6, e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function windowEnv(u: number, start: number, end: number, ramp = 0.14): number {
+  if (u <= start || u >= end) return 0;
+  const r = Math.min(ramp, (end - start) * 0.45);
+  return smoothstep(start, start + r, u) * (1 - smoothstep(end - r, end, u));
+}
+
+function evaluateBlink(t: number, phaseOffset: number): number {
+  const period = 4.2;
+  const u = (((t + phaseOffset) % period) + period) % period;
+  const b1 = Math.exp(-Math.pow((u - 0.18) / 0.055, 2));
+  const cyc = Math.floor((t + phaseOffset) / period);
+  const b2 = cyc % 2 === 0 ? Math.exp(-Math.pow((u - 0.40) / 0.052, 2)) : 0;
+  return 1 - THREE.MathUtils.clamp(Math.max(b1, b2), 0, 1) * 0.88;
+}
+
+// ----------------------------------------------------------------------------
+// Rig Construction Helpers
+// ----------------------------------------------------------------------------
+
+interface HindLegCfg {
+  hipY: number;
+  hipTheta: number;
+  hipSink: number;
+  kneeLift: number;
+  kneeOut: number;
+  kneeFwd: number;
+  ankleY: number;
+  ankleFwd: number;
+  ankleOut: number;
+  thighR: number;
+  kneeR: number;
+  calfR: number;
+  footScale: number;
+  footYaw: number;
+  lowerSeat?: { profile: FrogBodyProfile; seatY: number };
+}
+
+interface FrontArmCfg {
+  shoulderY: number;
+  shoulderTheta: number;
+  shoulderSink: number;
+  elbowOut: number;
+  elbowDrop: number;
+  elbowFwd: number;
+  handY: number;
+  handOut: number;
+  handFwd: number;
+  upperR: number;
+  wristR: number;
+  handScale: number;
+  handYaw: number;
+  lowerSeat?: { profile: FrogBodyProfile; seatY: number };
+}
+
+function buildHindLeg(
+  parent: THREE.Object3D,
+  profile: FrogBodyProfile,
+  side: -1 | 1,
+  skinMat: THREE.Material,
+  c: HindLegCfg
+): THREE.Group {
+  const hipAnchor = profile.sampleAtYAngle(c.hipY, side * c.hipTheta, THREE.MathUtils.clamp(c.hipSink, -0.095, -0.055));
+  const g = new THREE.Group();
+  g.position.copy(hipAnchor);
+
+  let targetAnkleY = c.ankleY;
+  let pawY = -hipAnchor.y;
+  let pawPitch = 0;
+  let pawRoll = 0;
+  let toeCurve = 0;
+
+  if (c.lowerSeat) {
+    const surf = c.lowerSeat.profile.surfaceHeightAtXZ(
+      hipAnchor.x + side * (c.ankleOut + 0.02 * c.footScale),
+      hipAnchor.z + c.ankleFwd + 0.06 * c.footScale
+    );
+    const localSeatY = surf.y - c.lowerSeat.seatY;
+    targetAnkleY = localSeatY + 0.036 * c.footScale;
+    pawY = localSeatY - hipAnchor.y - 0.008;
+    pawPitch = Math.atan2(surf.normal.z, Math.max(0.25, surf.normal.y)) * 0.55;
+    pawRoll = -Math.atan2(surf.normal.x, Math.max(0.25, surf.normal.y)) * 0.55;
+    toeCurve = 0.28;
+  }
+
+  const p0 = new THREE.Vector3(0, 0, 0);
+  const p1 = new THREE.Vector3(side * (c.kneeOut * 0.72), c.kneeLift * 0.58, c.kneeFwd * 0.52);
+  const p2 = new THREE.Vector3(side * c.kneeOut, c.kneeLift, c.kneeFwd);
+  const p3 = new THREE.Vector3(
+    side * (c.ankleOut * 1.04),
+    (targetAnkleY - hipAnchor.y) * 0.45 + c.kneeLift * 0.30,
+    (c.kneeFwd + c.ankleFwd) * 0.46
+  );
+  const p4 = new THREE.Vector3(side * c.ankleOut, targetAnkleY - hipAnchor.y, c.ankleFwd);
+
+  const limbMesh = new THREE.Mesh(
+    createContinuousLimbGeo(
+      [p0, p1, p2, p3, p4],
+      (u) => {
+        if (u < 0.46) return THREE.MathUtils.lerp(c.thighR * 0.94, c.thighR * 1.12, Math.sin((u / 0.46) * Math.PI * 0.78));
+        if (u < 0.62) return THREE.MathUtils.lerp(c.thighR * 1.02, c.kneeR, (u - 0.46) / 0.16);
+        return THREE.MathUtils.lerp(c.kneeR, c.calfR, Math.pow((u - 0.62) / 0.38, 0.85));
+      },
+      24,
+      12,
+      (u) => (u < 0.52 ? 1.12 : 1.0),
+      c.lowerSeat ? undefined : -hipAnchor.y + 0.003
+    ),
+    skinMat
+  );
+  limbMesh.castShadow = true;
+  limbMesh.receiveShadow = true;
+  g.add(limbMesh);
+
+  const paw = new THREE.Mesh(createUnifiedWebbedPawGeo(c.footScale, toeCurve), skinMat);
+  paw.position.set(p4.x + side * 0.02 * c.footScale, pawY, p4.z + 0.06 * c.footScale);
+  paw.rotation.set(pawPitch, side * c.footYaw, pawRoll);
+  paw.castShadow = true;
+  paw.receiveShadow = true;
+  g.add(paw);
+
+  parent.add(g);
+  return g;
+}
+
+function buildFrontArm(
+  parent: THREE.Object3D,
+  profile: FrogBodyProfile,
+  side: -1 | 1,
+  skinMat: THREE.Material,
+  c: FrontArmCfg
+): THREE.Group {
+  const shAnchor = profile.sampleAtYAngle(
+    c.shoulderY,
+    side * c.shoulderTheta,
+    THREE.MathUtils.clamp(c.shoulderSink, -0.095, -0.055)
+  );
+  const g = new THREE.Group();
+  g.position.copy(shAnchor);
+
+  let targetHandY = c.handY;
+  let pawY = -shAnchor.y;
+  let pawPitch = 0;
+  let pawRoll = 0;
+  let toeCurve = 0;
+
+  if (c.lowerSeat) {
+    const surf = c.lowerSeat.profile.surfaceHeightAtXZ(
+      shAnchor.x + side * c.handOut,
+      shAnchor.z + c.handFwd + 0.03 * c.handScale
+    );
+    const localSeatY = surf.y - c.lowerSeat.seatY;
+    targetHandY = localSeatY + 0.030 * c.handScale;
+    pawY = localSeatY - shAnchor.y - 0.008;
+    pawPitch = Math.atan2(surf.normal.z, Math.max(0.25, surf.normal.y)) * 0.55;
+    pawRoll = -Math.atan2(surf.normal.x, Math.max(0.25, surf.normal.y)) * 0.55;
+    toeCurve = 0.30;
+  }
+
+  const p0 = new THREE.Vector3(0, 0, 0);
+  const p1 = new THREE.Vector3(side * c.elbowOut, -c.elbowDrop, c.elbowFwd);
+  const p2 = new THREE.Vector3(side * c.handOut, targetHandY - shAnchor.y, c.handFwd);
+
+  const armMesh = new THREE.Mesh(
+    createContinuousLimbGeo(
+      [p0, p1, p2],
+      (u) => THREE.MathUtils.lerp(c.upperR, c.wristR, u) * (1 + 0.08 * Math.sin(u * Math.PI)),
+      16,
+      10,
+      undefined,
+      c.lowerSeat ? undefined : -shAnchor.y + 0.003
+    ),
+    skinMat
+  );
+  armMesh.castShadow = true;
+  armMesh.receiveShadow = true;
+  g.add(armMesh);
+
+  const paw = new THREE.Mesh(createUnifiedWebbedPawGeo(c.handScale, toeCurve), skinMat);
+  paw.position.set(p2.x, pawY, p2.z + 0.03 * c.handScale);
+  paw.rotation.set(pawPitch, side * c.handYaw, pawRoll);
+  paw.castShadow = true;
+  paw.receiveShadow = true;
+  g.add(paw);
+
+  parent.add(g);
+  return g;
+}
+
+function addCuteEyes(
+  parent: THREE.Object3D,
+  profile: FrogBodyProfile,
+  skinMat: THREE.Material,
+  irisHex: number,
+  y: number,
+  theta: number,
+  radius: number,
+  clearance = 0.018
+): { eyeGroups: THREE.Group[]; eyeTopY: number; pupilFrontZ: number } {
+  const scleraMat = new THREE.MeshStandardMaterial({ color: 0xfdfaf2, roughness: 0.22, metalness: 0.02 });
+  const irisMat = new THREE.MeshStandardMaterial({
+    color: irisHex,
+    emissive: irisHex,
+    emissiveIntensity: 0.14,
+    roughness: 0.20,
+    metalness: 0.04,
+  });
+  const pupilMat = new THREE.MeshStandardMaterial({ color: 0x151a22, roughness: 0.06, metalness: 0.06 });
+  const glintMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+
+  const eyeGroups: THREE.Group[] = [];
+  let maxPupilFrontZ = -Infinity;
+  const clear = THREE.MathUtils.clamp(clearance, 0.014, 0.030);
+
+  for (const side of [-1, 1] as const) {
+    const p = profile.sampleAtYAngle(y, side * theta, clear);
+    const g = new THREE.Group();
+    g.position.copy(p);
+    g.rotation.y = side * theta * 0.28;
+
+    const socket = new THREE.Mesh(new THREE.SphereGeometry(radius * 1.15, 14, 10), skinMat);
+    socket.scale.set(1.06, 1.02, 0.90);
+    socket.position.set(0, 0.008, -radius * 0.22);
+    socket.castShadow = true;
+    g.add(socket);
+
+    const blinkGroup = new THREE.Group();
+    g.add(blinkGroup);
+
+    const sclera = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.92, 14, 10), scleraMat);
+    sclera.position.set(0, 0, radius * 0.08);
+    blinkGroup.add(sclera);
+
+    const iris = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.76, 12, 10), irisMat);
+    iris.scale.set(0.96, 0.92, 0.46);
+    iris.position.set(0, -radius * 0.13, radius * 0.56);
+    blinkGroup.add(iris);
+
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.73, 14, 10), pupilMat);
+    pupil.scale.set(0.98, 1.03, 0.52);
+    pupil.position.set(0, radius * 0.02, radius * 0.62);
+    blinkGroup.add(pupil);
+
+    const glintBig = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.24, 8, 6), glintMat);
+    glintBig.scale.set(1.08, 1.14, 0.45);
+    glintBig.position.set(-radius * 0.23, radius * 0.24, radius * 0.95);
+    blinkGroup.add(glintBig);
+
+    const glintTiny = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.11, 6, 5), glintMat);
+    glintTiny.scale.set(1.0, 1.0, 0.45);
+    glintTiny.position.set(radius * 0.22, -radius * 0.19, radius * 0.93);
+    blinkGroup.add(glintTiny);
+
+    parent.add(g);
+    eyeGroups.push(blinkGroup);
+
+    const localFront = new THREE.Vector3(0, 0, radius * 1.06).applyEuler(g.rotation).add(p);
+    maxPupilFrontZ = Math.max(maxPupilFrontZ, localFront.z);
+  }
+
+  return { eyeGroups, eyeTopY: y + 1.16 * radius, pupilFrontZ: maxPupilFrontZ };
+}
+
+function addFlushSmile(
+  parent: THREE.Object3D,
+  profile: FrogBodyProfile,
+  y: number,
+  halfAngle: number,
+  dipY: number,
+  thickness: number,
+  colorHex: number
+): void {
+  const pts: THREE.Vector3[] = [];
+  for (let i = 0; i <= 10; i++) {
+    const u = (i / 10) * 2 - 1;
+    pts.push(profile.sampleAtYAngle(y - (1 - u * u) * dipY, u * halfAngle, 0.016));
+  }
+  const mesh = new THREE.Mesh(
+    new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 16, thickness, 6, false),
+    createStylizedMat(colorHex, { roughness: 0.78, rim: false })
+  );
+  parent.add(mesh);
+}
+
+function addFlushNostrils(
+  parent: THREE.Object3D,
+  profile: FrogBodyProfile,
+  y: number,
+  theta: number,
+  radius: number,
+  colorHex: number
+): void {
+  const mat = createStylizedMat(colorHex, { roughness: 0.85, rim: false });
+  for (const side of [-1, 1] as const) {
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(radius, 8, 6), mat);
+    dot.scale.set(1.2, 0.85, 0.7);
+    dot.position.copy(profile.sampleAtYAngle(y, side * theta, 0.016));
+    parent.add(dot);
+  }
+}
+
+function addRosyCheeks(
+  parent: THREE.Object3D,
+  profile: FrogBodyProfile,
+  y: number,
+  theta: number,
+  radius: number,
+  colorHex: number,
+  opacity: number
+): void {
+  const mat = createStylizedMat(colorHex, { roughness: 0.85, transparent: true, opacity, rim: false });
+  for (const side of [-1, 1] as const) {
+    const blush = new THREE.Mesh(new THREE.SphereGeometry(radius, 10, 8), mat);
+    blush.scale.set(1.38, 0.72, 0.45);
+    blush.position.copy(profile.sampleAtYAngle(y, side * theta, 0.015));
+    blush.rotation.y = side * theta * 0.78;
+    parent.add(blush);
+  }
+}
+
+function disposeObject3D(root: THREE.Object3D): void {
+  const geos = new Set<THREE.BufferGeometry>();
+  const mats = new Set<THREE.Material>();
+  const texs = new Set<THREE.Texture>();
+  root.traverse((obj) => {
+    const m = obj as THREE.Mesh;
+    if (m.geometry && !geos.has(m.geometry)) {
+      geos.add(m.geometry);
+      m.geometry.dispose();
+    }
+    const list = Array.isArray(m.material) ? m.material : m.material ? [m.material] : [];
+    for (const mat of list) {
+      if (!mats.has(mat)) {
+        mats.add(mat);
+        const std = mat as THREE.MeshStandardMaterial;
+        for (const tex of [std.map, std.normalMap, std.roughnessMap, std.metalnessMap, std.emissiveMap, std.aoMap]) {
+          if (tex && !texs.has(tex)) {
+            texs.add(tex);
+            tex.dispose();
+          }
+        }
+        mat.dispose();
+      }
+    }
+  });
+}
+
+// ============================================================================
+// FrogPlayer — Game-Ready 3-Tier Frog Controller, Animation & Kinematics
+// ============================================================================
+
+export class FrogPlayer {
+  public readonly root = new THREE.Group();
+  public readonly towerPivot = new THREE.Group();
+  public readonly bottomFrog = new THREE.Group();
+  public readonly middleFrog = new THREE.Group();
+  public readonly topFrog = new THREE.Group();
+  public readonly bottomThighs: THREE.Group[] = [];
+  public readonly scarfTailPivot = new THREE.Group();
+  public readonly lanternSwingGroup = new THREE.Group();
+  public readonly lanternLight: THREE.PointLight;
+  public readonly middleJawPivot = new THREE.Group();
+  public readonly mouthAnchor = new THREE.Object3D();
+  public readonly hatGroups: Record<FrogCosmeticHat, THREE.Group>;
+  public readonly leafParachute = new THREE.Group();
+  public readonly lilyParasolGroup = new THREE.Group();
+  public readonly lilyCanopyPivot = new THREE.Group();
+  public readonly metrics: FrogPlayerMetrics;
+
+  // Physics & locomotion state (can be used directly OR driven by external physics)
+  public readonly position = this.root.position;
+  public readonly velocity = new THREE.Vector3();
+  public isGrounded = true;
+  public isGliding = false;
+  public facingYaw = 0;
+
+  private readonly eyeGroups: THREE.Group[][];
+  private readonly lanternCore: THREE.Mesh;
+  private readonly lanternHalo: THREE.Mesh;
+  private readonly middleMouthCavity: THREE.Object3D;
+  private readonly middleInnerTongue: THREE.Object3D;
+  private readonly tongueBeam: THREE.Mesh;
+  private readonly tongueTip: THREE.Mesh;
+  private readonly restTopY: number;
+  private readonly restLanternY: number;
+
+  private elapsed = 0;
+  private idleTimer = 0;
+  private hopPhase = 0;
+  private idleVariant: HeroIdleVariant;
+  private activeHat: FrogCosmeticHat;
+  private forceJawOpen = false;
+  private jawAngle = 0;
+  private landSquash = 0;
+  private landSquashVel = 0;
+
+  private readonly tongue = {
+    active: false,
+    timer: 0,
+    duration: 0.42,
+    worldTarget: new THREE.Vector3(),
+  };
+
+  private readonly _tmpStart = new THREE.Vector3();
+  private readonly _tmpTip = new THREE.Vector3();
+  private readonly _tmpDir = new THREE.Vector3();
+  private readonly _tmpUp = new THREE.Vector3(0, 1, 0);
+
+  constructor(options?: FrogPlayerOptions) {
+    const maxAniso = options?.maxAnisotropy ?? 4;
+    this.idleVariant = options?.idleVariant ?? 'auto';
+    this.activeHat = options?.initialHat ?? 'none';
+
+    this.root.name = 'FrogPlayerV6';
+    this.root.add(this.towerPivot);
+
+    // ------------------------------------------------------------------------
+    // 1. BOTTOM FROG — Olive-Emerald Tank + Leaf Cape Collar
+    // ------------------------------------------------------------------------
+    const bottomP = new FrogBodyProfile(
+      [
+        { y: 0.00, rx: 0.34, rzFront: 0.32, rzBack: 0.34, centerZ: -0.02 },
+        { y: 0.14, rx: 0.61, rzFront: 0.54, rzBack: 0.56, centerZ: -0.04 },
+        { y: 0.34, rx: 0.69, rzFront: 0.57, rzBack: 0.61, centerZ: -0.05 },
+        { y: 0.56, rx: 0.64, rzFront: 0.56, rzBack: 0.52, centerZ: 0.00 },
+        { y: 0.76, rx: 0.54, rzFront: 0.52, rzBack: 0.43, centerZ: 0.04 },
+        { y: 0.90, rx: 0.40, rzFront: 0.38, rzBack: 0.33, centerZ: 0.05 },
+        { y: 0.98, rx: 0.01, rzFront: 0.01, rzBack: 0.01, centerZ: 0.04 },
+      ],
+      0.038
+    );
+
+    const bSkinTex = createPainterlyFrogSkin(
+      {
+        topHex: '#4f8b37',
+        midHex: '#63a646',
+        bellyHex: '#d2e29c',
+        spotHex: 'rgba(28, 62, 22, 0.38)',
+        stripeHex: 'rgba(22, 50, 18, 0.42)',
+        seed: 101,
+      },
+      maxAniso
+    );
+    const bSkinMat = createStylizedMat(0x5b9b40, { map: bSkinTex, roughness: 0.62 });
+    const bLimbMat = createStylizedMat(0x528f3a, { roughness: 0.64 });
+
+    const bBody = new THREE.Mesh(bottomP.createGeometry(30, 18), bSkinMat);
+    bBody.castShadow = true;
+    bBody.receiveShadow = true;
+    this.bottomFrog.add(bBody);
+
+    const bEyes = addCuteEyes(this.bottomFrog, bottomP, bLimbMat, 0xffd158, 0.73, 0.56, 0.145, 0.020);
+    addFlushSmile(this.bottomFrog, bottomP, 0.58, 0.48, 0.055, 0.014, 0x22401b);
+    addFlushNostrils(this.bottomFrog, bottomP, 0.68, 0.16, 0.016, 0x284b20);
+    addRosyCheeks(this.bottomFrog, bottomP, 0.61, 0.72, 0.052, 0xf28d88, 0.52);
+
+    // Leaf collar + rear cape (d_clear = +0.022)
+    const leafTex = createLeafTex(maxAniso);
+    const leafMat = createStylizedMat(0x3b7629, { map: leafTex, roughness: 0.56, doubleSide: true });
+    const collarPts: THREE.Vector3[] = [];
+    for (let i = 0; i < 26; i++) {
+      const th = (i / 26) * Math.PI * 2;
+      collarPts.push(bottomP.sampleAtYAngle(0.54 + 0.03 * Math.cos(th), th, 0.022));
+    }
+    const collar = new THREE.Mesh(
+      new THREE.TubeGeometry(new THREE.CatmullRomCurve3(collarPts, true), 34, 0.032, 8, true),
+      leafMat
+    );
+    collar.castShadow = true;
+    this.bottomFrog.add(collar);
+
+    const clasp = new THREE.Mesh(new THREE.OctahedronGeometry(0.044, 0), createStylizedMat(0x28561d, { roughness: 0.48 }));
+    clasp.position.copy(bottomP.sampleAtYAngle(0.55, 0, 0.032));
+    this.bottomFrog.add(clasp);
+
+    const capeShape = new THREE.Shape();
+    capeShape.moveTo(0, 0);
+    capeShape.bezierCurveTo(-0.34, -0.06, -0.44, -0.44, 0, -0.76);
+    capeShape.bezierCurveTo(0.44, -0.44, 0.34, -0.06, 0, 0);
+    const capeGeo = new THREE.ShapeGeometry(capeShape, 14);
+    const capePos = capeGeo.attributes.position;
+    for (let i = 0; i < capePos.count; i++) {
+      const cx = capePos.getX(i);
+      const cy = capePos.getY(i);
+      capePos.setZ(i, -(cx * cx) * 0.48 + (cy * cy) * 0.20);
+    }
+    capeGeo.computeVertexNormals();
+    const cape = new THREE.Mesh(capeGeo, leafMat);
+    cape.position.copy(bottomP.sampleAtYAngle(0.56, Math.PI, 0.026));
+    cape.rotation.x = 0.56;
+    cape.castShadow = true;
+    this.bottomFrog.add(cape);
+
+    for (const side of [-1, 1] as const) {
+      this.bottomThighs.push(
+        buildHindLeg(this.bottomFrog, bottomP, side, bLimbMat, {
+          hipY: 0.25,
+          hipTheta: 2.02,
+          hipSink: -0.082,
+          kneeLift: 0.095,
+          kneeOut: 0.145,
+          kneeFwd: 0.235,
+          ankleY: 0.046,
+          ankleFwd: 0.030,
+          ankleOut: 0.130,
+          thighR: 0.146,
+          kneeR: 0.100,
+          calfR: 0.064,
+          footScale: 1.08,
+          footYaw: 0.40,
+        })
+      );
+      buildFrontArm(this.bottomFrog, bottomP, side, bLimbMat, {
+        shoulderY: 0.34,
+        shoulderTheta: 0.72,
+        shoulderSink: -0.064,
+        elbowOut: 0.085,
+        elbowDrop: 0.13,
+        elbowFwd: 0.065,
+        handY: 0.044,
+        handOut: 0.035,
+        handFwd: 0.145,
+        upperR: 0.084,
+        wristR: 0.058,
+        handScale: 0.90,
+        handYaw: 0.18,
+      });
+    }
+    const groundMinY = enforceGroundContact(this.bottomFrog);
+    this.towerPivot.add(this.bottomFrog);
+
+    // ------------------------------------------------------------------------
+    // 2. MIDDLE FROG — Teal Acrobat, Articulated Jaw, mouthAnchor, Scarf & Lantern
+    // ------------------------------------------------------------------------
+    const deltaComp1 = 0.036;
+    const middleSeatY = bottomP.topY - deltaComp1;
+    this.middleFrog.position.set(0, middleSeatY, 0.02);
+
+    const midP = new FrogBodyProfile(
+      [
+        { y: 0.00, rx: 0.26, rzFront: 0.24, rzBack: 0.26, centerZ: -0.01 },
+        { y: 0.14, rx: 0.44, rzFront: 0.38, rzBack: 0.40, centerZ: -0.02 },
+        { y: 0.34, rx: 0.49, rzFront: 0.42, rzBack: 0.44, centerZ: -0.02 },
+        { y: 0.56, rx: 0.43, rzFront: 0.40, rzBack: 0.36, centerZ: 0.02 },
+        { y: 0.72, rx: 0.33, rzFront: 0.32, rzBack: 0.27, centerZ: 0.03 },
+        { y: 0.80, rx: 0.01, rzFront: 0.01, rzBack: 0.01, centerZ: 0.02 },
+      ],
+      0.026
+    );
+
+    const mSkinTex = createPainterlyFrogSkin(
+      {
+        topHex: '#1f948c',
+        midHex: '#33b3a6',
+        bellyHex: '#e2efbf',
+        spotHex: 'rgba(15, 76, 74, 0.36)',
+        stripeHex: 'rgba(12, 62, 62, 0.40)',
+        seed: 202,
+      },
+      maxAniso
+    );
+    const mSkinMat = createStylizedMat(0x2ea69b, { map: mSkinTex, roughness: 0.56 });
+    const mLimbMat = createStylizedMat(0x269288, { roughness: 0.58 });
+
+    const mBody = new THREE.Mesh(midP.createGeometry(28, 16), mSkinMat);
+    mBody.castShadow = true;
+    mBody.receiveShadow = true;
+    this.middleFrog.add(mBody);
+
+    const mEyes = addCuteEyes(this.middleFrog, midP, mLimbMat, 0xffd359, 0.61, 0.55, 0.120, 0.018);
+    addFlushNostrils(this.middleFrog, midP, 0.56, 0.17, 0.013, 0x134a46);
+    addRosyCheeks(this.middleFrog, midP, 0.51, 0.74, 0.044, 0xf28c88, 0.56);
+
+    // Articulated Jaw + mouthAnchor strictly on middleFrog
+    const jawPivotY = 0.486;
+    const jawForwardReach = 0.112;
+    const jawHalfThickness = 0.026;
+    const maxJawAngle = 0.72;
+    const mouthSurface = midP.sampleAtYAngle(jawPivotY, 0, 0.018);
+
+    const cavityMat = createStylizedMat(0x471024, { roughness: 0.85, rim: false });
+    this.middleMouthCavity = new THREE.Mesh(new THREE.SphereGeometry(0.115, 12, 10), cavityMat);
+    this.middleMouthCavity.scale.set(1.55, 0.56, 0.48);
+    this.middleMouthCavity.position.set(0, jawPivotY - 0.008, mouthSurface.z - 0.048);
+    this.middleMouthCavity.visible = false;
+    this.middleFrog.add(this.middleMouthCavity);
+
+    const innerTongueMat = createStylizedMat(0xf26391, {
+      emissive: 0x61132e,
+      emissiveIntensity: 0.20,
+      roughness: 0.38,
+      rim: false,
+    });
+    this.middleInnerTongue = new THREE.Mesh(new THREE.SphereGeometry(0.068, 10, 8), innerTongueMat);
+    this.middleInnerTongue.scale.set(1.20, 0.48, 1.10);
+    this.middleInnerTongue.position.set(0, jawPivotY - 0.020, mouthSurface.z - 0.026);
+    this.middleInnerTongue.visible = false;
+    this.middleFrog.add(this.middleInnerTongue);
+
+    const upperLipPts: THREE.Vector3[] = [];
+    for (let i = 0; i <= 10; i++) {
+      const u = (i / 10) * 2 - 1;
+      upperLipPts.push(midP.sampleAtYAngle(jawPivotY + 0.004 - (1 - u * u) * 0.014, u * 0.46, 0.017));
+    }
+    this.middleFrog.add(
+      new THREE.Mesh(
+        new THREE.TubeGeometry(new THREE.CatmullRomCurve3(upperLipPts), 14, 0.012, 6, false),
+        createStylizedMat(0x164c48, { roughness: 0.72, rim: false })
+      )
+    );
+
+    this.middleJawPivot.position.set(0, jawPivotY, mouthSurface.z - 0.095);
+    const jawPlate = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.145, 0.125, jawHalfThickness * 2, 12, 1, false, -Math.PI * 0.44, Math.PI * 0.88),
+      createStylizedMat(0xd6e6b0, { roughness: 0.60, rimStrength: 0.20 })
+    );
+    jawPlate.scale.set(1.16, 1.0, 0.84);
+    jawPlate.position.set(0, -0.008, 0.032);
+    this.middleJawPivot.add(jawPlate);
+
+    const jawRim = new THREE.Mesh(
+      new THREE.TorusGeometry(0.132, 0.012, 6, 14, Math.PI * 0.80),
+      createStylizedMat(0x195752, { roughness: 0.72, rim: false })
+    );
+    jawRim.rotation.x = Math.PI / 2;
+    jawRim.rotation.z = Math.PI * 0.10;
+    jawRim.position.set(0, 0.004, 0.030);
+    this.middleJawPivot.add(jawRim);
+    this.middleFrog.add(this.middleJawPivot);
+
+    this.mouthAnchor.name = 'mouthAnchor';
+    this.mouthAnchor.position.set(0, jawPivotY - 0.010, mouthSurface.z + 0.010);
+    this.middleFrog.add(this.mouthAnchor);
+
+    // Knitted Scarf (strictly cleared below open jaw)
+    const scarfTex = createScarfTex(maxAniso);
+    const scarfMat = createStylizedMat(0xd66424, { map: scarfTex, roughness: 0.76, rimStrength: 0.22 });
+    const scarfFrontCenterY = 0.272;
+    const scarfTubeRadius = 0.044;
+    const scarfPts: THREE.Vector3[] = [];
+    for (let i = 0; i < 28; i++) {
+      const th = (i / 28) * Math.PI * 2;
+      const sy = scarfFrontCenterY + 0.068 * Math.pow(Math.sin(th * 0.5), 2);
+      scarfPts.push(midP.sampleAtYAngle(sy, th, 0.024));
+    }
+    const scarfMesh = new THREE.Mesh(
+      new THREE.TubeGeometry(new THREE.CatmullRomCurve3(scarfPts, true), 36, scarfTubeRadius, 10, true),
+      scarfMat
+    );
+    scarfMesh.castShadow = true;
+    this.middleFrog.add(scarfMesh);
+
+    const jawOpenMinY =
+      jawPivotY - (jawForwardReach * Math.sin(maxJawAngle) + jawHalfThickness * Math.cos(maxJawAngle));
+    const scarfTopY = scarfFrontCenterY + scarfTubeRadius;
+    const jawScarf: JawScarfReport = {
+      jawPivotY,
+      jawOpenMinY,
+      scarfFrontCenterY,
+      scarfTubeRadius,
+      scarfTopY,
+      clearance: jawOpenMinY - scarfTopY,
+    };
+
+    // Flowing Rear Scarf Tail
+    const knotPos = midP.sampleAtYAngle(0.34, Math.PI, 0.032);
+    const scarfKnot = new THREE.Mesh(new THREE.SphereGeometry(0.064, 10, 8), scarfMat);
+    scarfKnot.scale.set(1.25, 0.90, 0.85);
+    scarfKnot.position.copy(knotPos);
+    this.middleFrog.add(scarfKnot);
+
+    this.scarfTailPivot.position.copy(knotPos);
+    const tailGeo = createContinuousLimbGeo(
+      [
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(-0.04, -0.14, -0.12),
+        new THREE.Vector3(-0.06, -0.32, -0.22),
+      ],
+      (u) => THREE.MathUtils.lerp(0.042, 0.056, u),
+      12,
+      8,
+      () => 1.55
+    );
+    const tailMesh = new THREE.Mesh(tailGeo, scarfMat);
+    tailMesh.castShadow = true;
+    this.scarfTailPivot.add(tailMesh);
+    this.middleFrog.add(this.scarfTailPivot);
+
+    // Middle Limbs gripping curved bottom frog skull
+    const midSeatRef = { profile: bottomP, seatY: middleSeatY };
+    for (const side of [-1, 1] as const) {
+      buildHindLeg(this.middleFrog, midP, side, mLimbMat, {
+        hipY: 0.18,
+        hipTheta: 1.98,
+        hipSink: -0.072,
+        kneeLift: 0.068,
+        kneeOut: 0.095,
+        kneeFwd: 0.155,
+        ankleY: 0.035,
+        ankleFwd: 0.015,
+        ankleOut: 0.075,
+        thighR: 0.096,
+        kneeR: 0.068,
+        calfR: 0.046,
+        footScale: 0.70,
+        footYaw: 0.42,
+        lowerSeat: midSeatRef,
+      });
+    }
+    buildFrontArm(this.middleFrog, midP, -1, mLimbMat, {
+      shoulderY: 0.26,
+      shoulderTheta: 0.86,
+      shoulderSink: -0.060,
+      elbowOut: 0.075,
+      elbowDrop: 0.09,
+      elbowFwd: 0.050,
+      handY: 0.035,
+      handOut: 0.035,
+      handFwd: 0.090,
+      upperR: 0.062,
+      wristR: 0.046,
+      handScale: 0.62,
+      handYaw: 0.18,
+      lowerSeat: midSeatRef,
+    });
+
+    // Right arm holding brass lantern pole
+    const rArmAnchor = midP.sampleAtYAngle(0.32, 1.05, -0.060);
+    const rArm = new THREE.Mesh(
+      createContinuousLimbGeo(
+        [new THREE.Vector3(0, 0, 0), new THREE.Vector3(0.14, 0.05, 0.08), new THREE.Vector3(0.28, 0.14, 0.12)],
+        (u) => THREE.MathUtils.lerp(0.056, 0.044, u),
+        12,
+        8
+      ),
+      mLimbMat
+    );
+    rArm.position.copy(rArmAnchor);
+    rArm.castShadow = true;
+    this.middleFrog.add(rArm);
+
+    const poleMat = createStylizedMat(0x704624, { roughness: 0.80, rimStrength: 0.18 });
+    const brassMat = createStylizedMat(0xc99c3c, { roughness: 0.34, metalness: 0.58, rimStrength: 0.24 });
+    const frameMat = createStylizedMat(0x8c622b, { roughness: 0.44, metalness: 0.45, rimStrength: 0.22 });
+    const flameMat = createStylizedMat(0xfff1ae, {
+      emissive: 0xffba42,
+      emissiveIntensity: 1.45,
+      roughness: 0.25,
+      rim: false,
+    });
+
+    const handPos = rArmAnchor.clone().add(new THREE.Vector3(0.28, 0.14, 0.12));
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.020, 0.024, 0.30, 6), poleMat);
+    pole.rotation.z = Math.PI / 2 - 0.12;
+    pole.position.set(handPos.x + 0.08, handPos.y + 0.02, handPos.z);
+    this.middleFrog.add(pole);
+
+    this.lanternSwingGroup.position.set(handPos.x + 0.19, handPos.y + 0.01, handPos.z);
+    const hook = new THREE.Mesh(new THREE.TorusGeometry(0.038, 0.010, 6, 12), brassMat);
+    hook.position.y = -0.035;
+    this.lanternSwingGroup.add(hook);
+
+    const lCap = new THREE.Mesh(new THREE.ConeGeometry(0.138, 0.098, 6), frameMat);
+    lCap.position.y = -0.115;
+    this.lanternSwingGroup.add(lCap);
+
+    const lGlass = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.085, 0.078, 0.165, 8),
+      createStylizedMat(0xffe896, {
+        emissive: 0xffa630,
+        emissiveIntensity: 0.65,
+        transparent: true,
+        opacity: 0.45,
+        rim: false,
+      })
+    );
+    lGlass.position.y = -0.24;
+    this.lanternSwingGroup.add(lGlass);
+
+    const lBase = new THREE.Mesh(new THREE.CylinderGeometry(0.105, 0.115, 0.048, 6), frameMat);
+    lBase.position.y = -0.335;
+    this.lanternSwingGroup.add(lBase);
+
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
+      const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.009, 0.009, 0.19, 4), brassMat);
+      bar.position.set(Math.cos(a) * 0.092, -0.24, Math.sin(a) * 0.092);
+      this.lanternSwingGroup.add(bar);
+    }
+
+    this.lanternCore = new THREE.Mesh(new THREE.OctahedronGeometry(0.068, 0), flameMat);
+    this.lanternCore.position.y = -0.24;
+    this.lanternSwingGroup.add(this.lanternCore);
+
+    this.lanternHalo = new THREE.Mesh(
+      new THREE.SphereGeometry(0.24, 12, 10),
+      new THREE.MeshBasicMaterial({
+        color: 0xffca68,
+        transparent: true,
+        opacity: 0.14,
+        depthWrite: false,
+      })
+    );
+    this.lanternHalo.position.y = -0.24;
+    this.lanternSwingGroup.add(this.lanternHalo);
+
+    this.lanternLight = new THREE.PointLight(0xffcb78, 2.5, 15, 1.5);
+    this.lanternLight.position.y = -0.24;
+    this.lanternSwingGroup.add(this.lanternLight);
+
+    this.middleFrog.add(this.lanternSwingGroup);
+    this.towerPivot.add(this.middleFrog);
+
+    // ------------------------------------------------------------------------
+    // 3. TOP FROG — Cream Baby, Cute Blush, Mathematically Seated Hats & Parasols
+    // ------------------------------------------------------------------------
+    const deltaComp2 = 0.030;
+    const topSeatY = middleSeatY + midP.topY - deltaComp2;
+    this.topFrog.position.set(0, topSeatY, 0.04);
+
+    const topP = new FrogBodyProfile(
+      [
+        { y: 0.00, rx: 0.20, rzFront: 0.18, rzBack: 0.20, centerZ: 0.00 },
+        { y: 0.12, rx: 0.34, rzFront: 0.31, rzBack: 0.32, centerZ: -0.01 },
+        { y: 0.28, rx: 0.36, rzFront: 0.33, rzBack: 0.33, centerZ: -0.01 },
+        { y: 0.45, rx: 0.31, rzFront: 0.29, rzBack: 0.26, centerZ: 0.01 },
+        { y: 0.58, rx: 0.22, rzFront: 0.21, rzBack: 0.19, centerZ: 0.01 },
+        { y: 0.64, rx: 0.01, rzFront: 0.01, rzBack: 0.01, centerZ: 0.00 },
+      ],
+      0.018
+    );
+
+    const tSkinTex = createPainterlyFrogSkin(
+      {
+        topHex: '#f1e4c6',
+        midHex: '#faf2dd',
+        bellyHex: '#fff9eb',
+        spotHex: 'rgba(176, 148, 106, 0.24)',
+        stripeHex: 'rgba(164, 134, 92, 0.28)',
+        speckleHex: 'rgba(255, 255, 255, 0.30)',
+        seed: 303,
+      },
+      maxAniso
+    );
+    const tSkinMat = createStylizedMat(0xf5ebd2, { map: tSkinTex, roughness: 0.54, rimStrength: 0.22 });
+    const tLimbMat = createStylizedMat(0xecdec0, { roughness: 0.58, rimStrength: 0.22 });
+
+    const tBody = new THREE.Mesh(topP.createGeometry(26, 15), tSkinMat);
+    tBody.castShadow = true;
+    tBody.receiveShadow = true;
+    this.topFrog.add(tBody);
+
+    const tEyes = addCuteEyes(this.topFrog, topP, tLimbMat, 0xffd260, 0.48, 0.54, 0.098, 0.018);
+    addFlushSmile(this.topFrog, topP, 0.37, 0.46, 0.036, 0.011, 0x8f6b54);
+    addFlushNostrils(this.topFrog, topP, 0.44, 0.16, 0.010, 0x9c7b62);
+    addRosyCheeks(this.topFrog, topP, 0.37, 0.74, 0.044, 0xf28d88, 0.65);
+
+    const topSeatRef = { profile: midP, seatY: midP.topY - deltaComp2 };
+    for (const side of [-1, 1] as const) {
+      buildHindLeg(this.topFrog, topP, side, tLimbMat, {
+        hipY: 0.14,
+        hipTheta: 1.96,
+        hipSink: -0.062,
+        kneeLift: 0.052,
+        kneeOut: 0.078,
+        kneeFwd: 0.118,
+        ankleY: 0.028,
+        ankleFwd: 0.012,
+        ankleOut: 0.060,
+        thighR: 0.074,
+        kneeR: 0.052,
+        calfR: 0.036,
+        footScale: 0.50,
+        footYaw: 0.42,
+        lowerSeat: topSeatRef,
+      });
+      buildFrontArm(this.topFrog, topP, side, tLimbMat, {
+        shoulderY: 0.21,
+        shoulderTheta: 0.88,
+        shoulderSink: -0.058,
+        elbowOut: 0.062,
+        elbowDrop: 0.068,
+        elbowFwd: 0.042,
+        handY: 0.032,
+        handOut: 0.028,
+        handFwd: 0.068,
+        upperR: 0.048,
+        wristR: 0.036,
+        handScale: 0.44,
+        handYaw: 0.16,
+        lowerSeat: topSeatRef,
+      });
+    }
+
+    // Mathematically seated Hats + Glasses
+    const acornSol = solveHatSeat(topP, tEyes.eyeTopY, 0.26, 0.22, 0.048);
+    const leafSol = solveHatSeat(topP, tEyes.eyeTopY, 0.30, 0.20, 0.048);
+    const mushSol = solveHatSeat(topP, tEyes.eyeTopY, 0.34, 0.20, 0.048);
+    const crownSol = solveHatSeat(topP, tEyes.eyeTopY, 0.20, 0.18, 0.046);
+
+    const hatAcorn = new THREE.Group();
+    hatAcorn.position.set(0, acornSol.yHat, acornSol.zHat);
+    hatAcorn.rotation.x = acornSol.tiltX;
+    const acornMat = createStylizedMat(0x7c4b26, { map: createAcornTex(maxAniso), roughness: 0.78 });
+    const acornCap = new THREE.Mesh(new THREE.SphereGeometry(0.26, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.56), acornMat);
+    acornCap.scale.set(1.06, 0.82, 1.06);
+    acornCap.position.y = -0.015;
+    acornCap.castShadow = true;
+    hatAcorn.add(acornCap);
+    const acornRim = new THREE.Mesh(
+      new THREE.TorusGeometry(0.245, 0.030, 8, 20),
+      createStylizedMat(0x5c3315, { roughness: 0.82 })
+    );
+    acornRim.rotation.x = Math.PI / 2;
+    acornRim.position.y = 0.002;
+    hatAcorn.add(acornRim);
+    const acornStem = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.016, 0.028, 0.11, 6),
+      createStylizedMat(0x4b2810, { roughness: 0.86 })
+    );
+    acornStem.position.set(0, 0.225, -0.01);
+    acornStem.rotation.z = 0.18;
+    hatAcorn.add(acornStem);
+    this.topFrog.add(hatAcorn);
+
+    const hatLeaf = new THREE.Group();
+    hatLeaf.position.set(0, leafSol.yHat, leafSol.zHat);
+    hatLeaf.rotation.x = leafSol.tiltX;
+    const beret = new THREE.Mesh(
+      new THREE.SphereGeometry(0.30, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.54),
+      createStylizedMat(0x3f8431, { map: leafTex, roughness: 0.56 })
+    );
+    beret.scale.set(1.16, 0.58, 1.14);
+    beret.position.y = -0.01;
+    hatLeaf.add(beret);
+    const beretBand = new THREE.Mesh(
+      new THREE.TorusGeometry(0.245, 0.028, 8, 20),
+      createStylizedMat(0x285a20, { roughness: 0.68 })
+    );
+    beretBand.rotation.x = Math.PI / 2;
+    hatLeaf.add(beretBand);
+    const sprout = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.014, 0.022, 0.10, 6),
+      createStylizedMat(0x2a5c1d, { roughness: 0.7 })
+    );
+    sprout.position.set(0, 0.18, 0);
+    sprout.rotation.z = -0.22;
+    hatLeaf.add(sprout);
+    this.topFrog.add(hatLeaf);
+
+    const hatMush = new THREE.Group();
+    hatMush.position.set(0, mushSol.yHat, mushSol.zHat);
+    hatMush.rotation.x = mushSol.tiltX;
+    const mCap = new THREE.Mesh(
+      new THREE.SphereGeometry(0.34, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.56),
+      createStylizedMat(0xc83930, { roughness: 0.48 })
+    );
+    mCap.scale.set(1.06, 0.76, 1.06);
+    mCap.position.y = -0.01;
+    hatMush.add(mCap);
+    const mGill = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.24, 0.25, 0.048, 14),
+      createStylizedMat(0xf4e8c4, { roughness: 0.78 })
+    );
+    mGill.position.y = 0.004;
+    hatMush.add(mGill);
+    const spotMat = createStylizedMat(0xfff5e0, { roughness: 0.65 });
+    [
+      [0, 0.23, 0.03, 0.062],
+      [0.21, 0.14, 0.14, 0.048],
+      [-0.21, 0.14, 0.14, 0.048],
+      [0.18, 0.15, -0.16, 0.048],
+      [-0.18, 0.15, -0.16, 0.048],
+    ].forEach(([sx, sy, sz, sr]) => {
+      const sp = new THREE.Mesh(new THREE.SphereGeometry(sr, 8, 6), spotMat);
+      sp.scale.set(1, 0.48, 1);
+      sp.position.set(sx, sy, sz);
+      hatMush.add(sp);
+    });
+    this.topFrog.add(hatMush);
+
+    const hatCrown = new THREE.Group();
+    hatCrown.position.set(0, crownSol.yHat, crownSol.zHat);
+    hatCrown.rotation.x = crownSol.tiltX;
+    const goldMat = createStylizedMat(0xf2c230, {
+      roughness: 0.28,
+      metalness: 0.66,
+      emissive: 0x3b2400,
+      emissiveIntensity: 0.18,
+    });
+    const cBand = new THREE.Mesh(new THREE.CylinderGeometry(0.21, 0.225, 0.095, 16), goldMat);
+    cBand.position.y = 0.038;
+    hatCrown.add(cBand);
+    const gemMat = createStylizedMat(0xe63646, { emissive: 0x5c0c14, emissiveIntensity: 0.45, roughness: 0.22 });
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * Math.PI * 2;
+      const spike = new THREE.Mesh(new THREE.ConeGeometry(0.052, 0.125, 5), goldMat);
+      spike.position.set(Math.sin(a) * 0.185, 0.135, Math.cos(a) * 0.185);
+      hatCrown.add(spike);
+      const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.025, 0), gemMat);
+      gem.position.set(Math.sin(a) * 0.222, 0.045, Math.cos(a) * 0.222);
+      hatCrown.add(gem);
+    }
+    this.topFrog.add(hatCrown);
+
+    const hatGlasses = new THREE.Group();
+    const glassesLensZ = tEyes.pupilFrontZ + 0.038;
+    const gFrameMat = createStylizedMat(0x283230, { roughness: 0.34, metalness: 0.48 });
+    const gLensMat = createStylizedMat(0x4dd6f0, {
+      transparent: true,
+      opacity: 0.42,
+      roughness: 0.14,
+      metalness: 0.25,
+      rim: false,
+    });
+    const leftEyePos = topP.sampleAtYAngle(0.48, -0.54, 0.018);
+    const rightEyePos = topP.sampleAtYAngle(0.48, 0.54, 0.018);
+    const lensHalfX = (Math.abs(leftEyePos.x) + Math.abs(rightEyePos.x)) * 0.5;
+    for (const side of [-1, 1] as const) {
+      const lx = side * lensHalfX;
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.098, 0.015, 8, 18), gFrameMat);
+      ring.position.set(lx, 0.48, glassesLensZ);
+      hatGlasses.add(ring);
+      const lens = new THREE.Mesh(new THREE.CircleGeometry(0.088, 14), gLensMat);
+      lens.position.set(lx, 0.48, glassesLensZ);
+      hatGlasses.add(lens);
+      const temple = new THREE.Mesh(
+        createContinuousLimbGeo(
+          [
+            new THREE.Vector3(lx + side * 0.095, 0.48, glassesLensZ - 0.005),
+            new THREE.Vector3(lx + side * 0.105, 0.48, glassesLensZ - 0.14),
+            new THREE.Vector3(side * 0.28, 0.45, -0.02),
+          ],
+          () => 0.011,
+          8,
+          6
+        ),
+        gFrameMat
+      );
+      hatGlasses.add(temple);
+    }
+    const bridge = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, lensHalfX * 0.9, 6), gFrameMat);
+    bridge.rotation.z = Math.PI / 2;
+    bridge.position.set(0, 0.495, glassesLensZ);
+    hatGlasses.add(bridge);
+    this.topFrog.add(hatGlasses);
+
+    this.hatGroups = {
+      none: hatAcorn,
+      leaf: hatLeaf,
+      mushroom: hatMush,
+      crown: hatCrown,
+      glasses: hatGlasses,
+    };
+
+    // Gliding Leaf Parachute + Offset Lily Parasol (hidden during idle!)
+    this.leafParachute.position.set(0, 0.86, 0);
+    const paraMat = createStylizedMat(0x469238, { map: leafTex, roughness: 0.56, doubleSide: true });
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
+      const leaf = new THREE.Mesh(new THREE.CircleGeometry(0.46, 10), paraMat);
+      leaf.scale.set(1.2, 0.72, 1);
+      leaf.rotation.x = -Math.PI / 2 + 0.24;
+      leaf.rotation.z = a;
+      leaf.position.set(Math.cos(a) * 0.26, 0.10, Math.sin(a) * 0.26);
+      this.leafParachute.add(leaf);
+    }
+    this.leafParachute.visible = false;
+    this.topFrog.add(this.leafParachute);
+
+    this.lilyParasolGroup.position.set(0.32, 0.22, -0.34);
+    const stemCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(0.06, 0.44, -0.05),
+      new THREE.Vector3(-0.08, 0.82, 0.02),
+    ]);
+    this.lilyParasolGroup.add(
+      new THREE.Mesh(
+        new THREE.TubeGeometry(stemCurve, 12, 0.018, 6, false),
+        createStylizedMat(0x2c6824, { roughness: 0.65 })
+      )
+    );
+    this.lilyCanopyPivot.position.set(-0.08, 0.84, 0.02);
+    const canopy = new THREE.Mesh(new THREE.CircleGeometry(0.48, 16, 0.22, Math.PI * 1.88), paraMat);
+    canopy.rotation.x = -Math.PI / 2;
+    this.lilyCanopyPivot.add(canopy);
+    this.lilyParasolGroup.add(this.lilyCanopyPivot);
+    this.lilyParasolGroup.visible = false;
+    this.topFrog.add(this.lilyParasolGroup);
+
+    this.towerPivot.add(this.topFrog);
+
+    // Tongue beam & tip (world space under root parent, anchored to middleFrog.mouthAnchor)
+    const tongueMat = createStylizedMat(0xf05c8c, {
+      emissive: 0x6b1434,
+      emissiveIntensity: 0.25,
+      roughness: 0.34,
+      rim: false,
+    });
+    this.tongueBeam = new THREE.Mesh(new THREE.CylinderGeometry(0.044, 0.058, 1, 10), tongueMat);
+    this.tongueBeam.visible = false;
+    this.tongueTip = new THREE.Mesh(new THREE.SphereGeometry(0.098, 10, 8), tongueMat);
+    this.tongueTip.visible = false;
+
+    this.eyeGroups = [bEyes.eyeGroups, mEyes.eyeGroups, tEyes.eyeGroups];
+    this.restTopY = this.topFrog.position.y;
+    this.restLanternY = this.lanternSwingGroup.position.y;
+
+    this.metrics = {
+      bottomHeight: bottomP.topY,
+      middleHeight: midP.topY,
+      topHeight: topP.topY,
+      middleSeatY,
+      topSeatY,
+      deltaComp1,
+      deltaComp2,
+      bottomEyeTopY: bEyes.eyeTopY,
+      middleEyeTopY: mEyes.eyeTopY,
+      topEyeTopY: tEyes.eyeTopY,
+      topPupilFrontZ: tEyes.pupilFrontZ,
+      glassesLensZ,
+      jawScarf,
+      hatSolutions: { none: acornSol, leaf: leafSol, mushroom: mushSol, crown: crownSol },
+      groundMinY,
+    };
+
+    this.setHat(this.activeHat);
+    this.setCaveMode(Boolean(options?.caveMode));
+
+    if (options?.scene) {
+      options.scene.add(this.root);
+      options.scene.add(this.tongueBeam);
+      options.scene.add(this.tongueTip);
     }
   }
-  return makeColorTexture(c, 2, 1);
+
+  /** Attach tongue meshes into a scene if scene was not supplied to constructor. */
+  public attachToScene(scene: THREE.Scene): void {
+    if (!this.root.parent) scene.add(this.root);
+    if (!this.tongueBeam.parent) scene.add(this.tongueBeam);
+    if (!this.tongueTip.parent) scene.add(this.tongueTip);
+  }
+
+  /** Switch top frog cosmetic hat or glasses. */
+  public setHat(hat: FrogCosmeticHat): void {
+    this.activeHat = hat;
+    (Object.keys(this.hatGroups) as FrogCosmeticHat[]).forEach((k) => {
+      this.hatGroups[k].visible = k === hat;
+    });
+  }
+
+  /** Day lantern: soft (2.5 / 15m). Cave lantern: strong (14 / 28m). */
+  public setCaveMode(enabled: boolean): void {
+    this.lanternLight.intensity = enabled ? 14.0 : 2.5;
+    this.lanternLight.distance = enabled ? 28.0 : 15.0;
+    (this.lanternHalo.material as THREE.MeshBasicMaterial).opacity = enabled ? 0.34 : 0.14;
+  }
+
+  public setIdleVariant(variant: HeroIdleVariant): void {
+    this.idleVariant = variant;
+  }
+
+  public setJawOpen(open: boolean): void {
+    this.forceJawOpen = open;
+  }
+
+  public setGliding(gliding: boolean): void {
+    this.isGliding = gliding;
+  }
+
+  /** Trigger cushioned spring landing squash (strength in [0.1, 1.0]). */
+  public triggerLandSquash(strength = 0.65): void {
+    this.landSquash = Math.max(this.landSquash, THREE.MathUtils.clamp(strength, 0.1, 1.0));
+  }
+
+  /** Returns the world-space origin of the middle frog's mouth for tongue launching. */
+  public getMouthWorldPosition(out = new THREE.Vector3()): THREE.Vector3 {
+    this.root.updateMatrixWorld(true);
+    return this.mouthAnchor.getWorldPosition(out);
+  }
+
+  /** Launch the tongue strictly from the middle (teal) frog's articulated mouth. */
+  public launchTongue(worldTarget: THREE.Vector3, duration = 0.44): void {
+    this.tongue.active = true;
+    this.tongue.timer = 0;
+    this.tongue.duration = Math.max(0.18, duration);
+    this.tongue.worldTarget.copy(worldTarget);
+  }
+
+  /**
+   * Optional built-in kinematic platformer step for quick integration or standalone testing.
+   * For custom physics engines, set `velocity`/`isGrounded` externally and call `update(dt, state)`.
+   */
+  public stepPhysics(dt: number, input: FrogInputState, groundY = 0): void {
+    const safeDt = Math.min(dt, 0.05);
+    const moveSpeed = 6.2;
+    const gravity = this.isGliding && this.velocity.y < 0 ? -5.8 : -24.0;
+
+    const len = Math.hypot(input.moveX, input.moveZ);
+    const nx = len > 1e-4 ? input.moveX / Math.max(1, len) : 0;
+    const nz = len > 1e-4 ? input.moveZ / Math.max(1, len) : 0;
+
+    const accel = this.isGrounded ? 18 : 9;
+    this.velocity.x = THREE.MathUtils.lerp(this.velocity.x, nx * moveSpeed, Math.min(1, safeDt * accel));
+    this.velocity.z = THREE.MathUtils.lerp(this.velocity.z, nz * moveSpeed, Math.min(1, safeDt * accel));
+
+    if (len > 0.08) {
+      const targetYaw = Math.atan2(nx, nz);
+      let diff = targetYaw - this.facingYaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      this.facingYaw += diff * Math.min(1, safeDt * 12);
+      this.root.rotation.y = this.facingYaw;
+    }
+
+    if (input.jumpPressed && this.isGrounded) {
+      this.velocity.y = 9.4;
+      this.isGrounded = false;
+    }
+
+    this.isGliding = Boolean(input.glideHeld) && !this.isGrounded && this.velocity.y < 0.2;
+    this.velocity.y += gravity * safeDt;
+    if (this.isGliding && this.velocity.y < -2.6) {
+      this.velocity.y = -2.6;
+    }
+
+    this.root.position.addScaledVector(this.velocity, safeDt);
+
+    if (this.root.position.y <= groundY) {
+      if (!this.isGrounded && this.velocity.y < -2.5) {
+        this.triggerLandSquash(THREE.MathUtils.clamp(-this.velocity.y / 14, 0.25, 0.9));
+      }
+      this.root.position.y = groundY;
+      this.velocity.y = 0;
+      this.isGrounded = true;
+      this.isGliding = false;
+    }
+
+    this.update(safeDt, {
+      horizontalSpeed: Math.hypot(this.velocity.x, this.velocity.z),
+      verticalVelocity: this.velocity.y,
+      isGrounded: this.isGrounded,
+      isGliding: this.isGliding,
+      crouchCharge: input.crouchHeld && this.isGrounded ? 1.0 : 0.0,
+    });
+  }
+
+  /**
+   * Per-frame animation update:
+   * - Smooth C1 squash/stretch during hops, jumps & landings
+   * - 3 Genshin-style idle animations + natural double blinking when standing still
+   * - Articulated middle jaw & tongue projectile
+   * - Swaying scarf, brass lantern & gliding canopy
+   */
+  public update(dt: number, state?: FrogMotionState): void {
+    const safeDt = Math.min(Math.max(dt, 0), 0.05);
+    this.elapsed += safeDt;
+    const t = this.elapsed;
+
+    const hSpeed = state?.horizontalSpeed ?? Math.hypot(this.velocity.x, this.velocity.z);
+    const vVel = state?.verticalVelocity ?? this.velocity.y;
+    const grounded = state?.isGrounded ?? this.isGrounded;
+    const gliding = state?.isGliding ?? this.isGliding;
+    const crouch = THREE.MathUtils.clamp(state?.crouchCharge ?? 0, 0, 1);
+
+    // Spring-damper decay on landing impact squash
+    if (this.landSquash > 0.001 || Math.abs(this.landSquashVel) > 0.001) {
+      const springF = -140 * this.landSquash - 18 * this.landSquashVel;
+      this.landSquashVel += springF * safeDt;
+      this.landSquash += this.landSquashVel * safeDt;
+      if (Math.abs(this.landSquash) < 0.002 && Math.abs(this.landSquashVel) < 0.002) {
+        this.landSquash = 0;
+        this.landSquashVel = 0;
+      }
+    }
+
+    // Reset per-frame pose cleanly
+    this.towerPivot.position.set(0, 0, 0);
+    this.towerPivot.rotation.set(0, 0, 0);
+    this.towerPivot.scale.set(1, 1, 1);
+    this.bottomFrog.rotation.set(0, 0, 0);
+    this.middleFrog.rotation.set(0, 0, 0);
+    this.topFrog.rotation.set(0, 0, 0);
+    this.topFrog.position.y = this.restTopY;
+    this.lanternSwingGroup.position.y = this.restLanternY;
+    this.bottomThighs.forEach((lg) => (lg.rotation.x = 0));
+
+    this.leafParachute.visible = gliding;
+    this.lilyParasolGroup.visible = gliding;
+
+    let idleJawBonus = 0;
+    let bEyeY = evaluateBlink(t, 0.3);
+    let mEyeY = evaluateBlink(t, 1.5);
+    let tEyeY = evaluateBlink(t, 2.7);
+
+    if (gliding) {
+      this.idleTimer = 0;
+      this.towerPivot.position.y = Math.sin(t * 2.8) * 0.06;
+      this.towerPivot.rotation.z = Math.sin(t * 2.4) * 0.08;
+      this.leafParachute.rotation.y = Math.sin(t * 2.0) * 0.20;
+      this.lilyCanopyPivot.rotation.z = Math.sin(t * 2.6) * 0.10;
+      this.scarfTailPivot.rotation.x = 0.56 + Math.sin(t * 7.2) * 0.18;
+      this.lanternSwingGroup.rotation.z = -this.towerPivot.rotation.z * 0.8 + Math.sin(t * 2.8) * 0.10;
+    } else if (!grounded) {
+      // Airborne jump / fall pose with smooth vertical stretch & hind-leg tuck/kick
+      this.idleTimer = 0;
+      const stretch = THREE.MathUtils.clamp(1 + vVel * 0.022, 0.88, 1.20);
+      const inv = 1 / Math.sqrt(stretch);
+      this.towerPivot.scale.set(inv, stretch, inv);
+      this.bottomThighs.forEach((lg) => (lg.rotation.x = THREE.MathUtils.clamp(vVel * 0.06, -0.25, 0.52)));
+      this.middleFrog.rotation.x = THREE.MathUtils.clamp(-vVel * 0.015, -0.14, 0.14);
+      this.topFrog.rotation.x = THREE.MathUtils.clamp(-vVel * 0.025, -0.20, 0.20);
+      this.scarfTailPivot.rotation.x = 0.42 + THREE.MathUtils.clamp(-vVel * 0.05, -0.15, 0.45);
+      this.lanternSwingGroup.rotation.z = Math.sin(t * 5.0) * 0.18;
+    } else if (crouch > 0.02) {
+      // Anticipation charge squash
+      this.idleTimer = 0;
+      const sy = 1 - 0.28 * crouch;
+      const sxz = 1 / Math.sqrt(sy);
+      this.towerPivot.scale.set(sxz, sy, sxz);
+      this.scarfTailPivot.rotation.x = 0.06;
+      this.lanternSwingGroup.rotation.z = Math.sin(t * 14) * 0.04 * crouch;
+    } else if (hSpeed > 0.25) {
+      // Smooth C1-continuous running hop-hop cadence
+      this.idleTimer = 0;
+      this.hopPhase = (this.hopPhase + safeDt * (1.25 + hSpeed * 0.14)) % 1;
+      const p = this.hopPhase;
+      let lift = 0;
+      let sy = 1.0;
+      let legKick = 0;
+      let topBounce = 0;
+
+      if (p < 0.22) {
+        const dip = Math.sin((p / 0.22) * Math.PI);
+        sy = 1.0 - 0.18 * dip;
+        legKick = -0.14 * dip;
+        topBounce = -0.02 * dip;
+      } else if (p < 0.78) {
+        const u = (p - 0.22) / 0.56;
+        lift = 4 * u * (1 - u) * THREE.MathUtils.clamp(0.28 + hSpeed * 0.04, 0.25, 0.62);
+        const launch = Math.sin(smoothstep(0, 0.34, u) * Math.PI) * 0.14;
+        const preLand = Math.sin(smoothstep(0.68, 1.0, u) * Math.PI) * 0.09;
+        sy = 1.0 + launch + preLand;
+        legKick = Math.sin(u * Math.PI) * 0.44;
+        topBounce = Math.sin(THREE.MathUtils.clamp((u - 0.08) / 0.92, 0, 1) * Math.PI) * 0.045;
+      } else {
+        const u = (p - 0.78) / 0.22;
+        const sq = Math.sin(u * Math.PI) * (1 - 0.25 * u);
+        sy = 1.0 - 0.19 * sq;
+        legKick = -0.10 * sq;
+        topBounce = -0.025 * sq;
+      }
+
+      const inv = 1 / Math.sqrt(THREE.MathUtils.clamp(sy, 0.72, 1.28));
+      const ang = p * Math.PI * 2;
+      this.towerPivot.position.y = lift;
+      this.towerPivot.scale.set(inv, sy, inv);
+      this.middleFrog.rotation.z = Math.sin(ang - 0.45) * 0.045;
+      this.topFrog.rotation.z = Math.sin(ang - 0.95) * 0.072;
+      this.topFrog.position.y = this.restTopY + topBounce;
+      this.bottomThighs.forEach((lg) => (lg.rotation.x = legKick));
+      this.scarfTailPivot.rotation.x = 0.24 + lift * 0.6 + Math.sin(ang - 0.6) * 0.14;
+      this.lanternSwingGroup.rotation.z = Math.sin(ang - 0.5) * 0.24;
+    } else {
+      // Standing still — 3 Genshin-style Idle Animations + breathing & double blinks
+      this.idleTimer += safeDt;
+      const it = this.idleTimer;
+      const breathe = Math.sin(t * 2.2) * 0.022;
+      let sy = 1 + breathe;
+      let bPitch = 0;
+      let bYaw = 0;
+      let mPitch = 0;
+      let mYaw = 0;
+      let mRoll = Math.sin(t * 1.45) * 0.014;
+      let tPitch = 0;
+      let tYaw = 0;
+      let tRoll = Math.sin(t * 1.45 + 0.55) * 0.020;
+      let tBounce = 0;
+      let scarfX = 0.08 + Math.sin(t * 2.9) * 0.08;
+      let lanternZ = Math.sin(t * 2.1) * 0.07;
+      let lanternLift = 0;
+
+      let w1 = 0, u1 = 0, w2 = 0, u2 = 0, w3 = 0, u3 = 0;
+      if (this.idleVariant === 'idle1') {
+        w1 = 1;
+        u1 = (it % 4.4) / 4.4;
+      } else if (this.idleVariant === 'idle2') {
+        w2 = 1;
+        u2 = (it % 4.8) / 4.8;
+      } else if (this.idleVariant === 'idle3') {
+        w3 = 1;
+        u3 = (it % 4.0) / 4.0;
+      } else {
+        const cyc = it % 16.5;
+        if (cyc >= 1.5 && cyc < 5.9) {
+          u1 = (cyc - 1.5) / 4.4;
+          w1 = windowEnv(u1, 0, 1, 0.14);
+        } else if (cyc >= 7.1 && cyc < 11.9) {
+          u2 = (cyc - 7.1) / 4.8;
+          w2 = windowEnv(u2, 0, 1, 0.14);
+        } else if (cyc >= 12.6 && cyc < 16.2) {
+          u3 = (cyc - 12.6) / 3.6;
+          w3 = windowEnv(u3, 0, 1, 0.14);
+        }
+      }
+
+      if (w1 > 0.001) {
+        const env = windowEnv(u1, 0, 1, 0.16) * w1;
+        const sweep = Math.sin(u1 * Math.PI * 2);
+        tYaw += sweep * 0.44 * env;
+        tPitch += (-0.08 + Math.sin(u1 * Math.PI * 4) * 0.06) * env;
+        tRoll += -sweep * 0.10 * env;
+        mYaw += sweep * 0.20 * env;
+        lanternZ += (0.22 + sweep * 0.18) * env;
+        lanternLift += 0.05 * Math.sin(u1 * Math.PI) * env;
+        bYaw += sweep * 0.07 * env;
+        scarfX += 0.10 * Math.abs(sweep) * env;
+      }
+      if (w2 > 0.001) {
+        const drowsy = windowEnv(u2, 0.04, 0.68, 0.18) * w2;
+        const startle = windowEnv(u2, 0.66, 0.94, 0.12) * w2;
+        const nod = Math.sin(THREE.MathUtils.clamp((u2 - 0.06) / 0.60, 0, 1) * Math.PI);
+        tPitch += 0.30 * nod * drowsy;
+        tRoll += Math.sin(u2 * Math.PI * 3) * 0.12 * drowsy;
+        mPitch += 0.08 * nod * drowsy;
+        tEyeY = Math.min(tEyeY, 1 - 0.78 * nod * drowsy);
+        const pop = Math.sin(THREE.MathUtils.clamp((u2 - 0.66) / 0.28, 0, 1) * Math.PI);
+        tBounce += 0.13 * pop * startle;
+        tPitch += -0.14 * pop * startle;
+        mRoll += Math.sin((u2 - 0.66) * Math.PI * 9) * 0.08 * startle;
+        sy += -0.06 * Math.sin(THREE.MathUtils.clamp((u2 - 0.78) / 0.16, 0, 1) * Math.PI) * startle;
+        lanternZ += Math.sin((u2 - 0.66) * Math.PI * 8) * 0.22 * startle;
+        if (startle > 0.2) tEyeY = Math.max(tEyeY, 1 + 0.08 * pop);
+      }
+      if (w3 > 0.001) {
+        const env = windowEnv(u3, 0, 1, 0.15) * w3;
+        const beat1 = Math.max(0, Math.sin(u3 * Math.PI * 4));
+        const beat2 = Math.max(0, Math.sin((u3 - 0.08) * Math.PI * 4));
+        const beat3 = Math.max(0, Math.sin((u3 - 0.16) * Math.PI * 4));
+        sy += (beat1 * 0.075 - 0.03) * env;
+        bPitch += -0.05 * beat1 * env;
+        mRoll += Math.sin(u3 * Math.PI * 4) * 0.095 * env;
+        tBounce += beat3 * 0.14 * env;
+        tRoll += -Math.sin(u3 * Math.PI * 4) * 0.14 * env;
+        lanternZ += (0.26 * Math.sin(u3 * Math.PI * 4) + 0.12) * env;
+        lanternLift += 0.08 * beat2 * env;
+        scarfX += (0.34 * beat2 + 0.14) * env;
+        idleJawBonus += 0.24 * beat2 * env;
+      }
+
+      const inv = 1 / Math.sqrt(THREE.MathUtils.clamp(sy, 0.78, 1.24));
+      this.towerPivot.scale.set(inv, sy, inv);
+      this.bottomFrog.rotation.set(bPitch, bYaw, 0);
+      this.middleFrog.rotation.set(mPitch, mYaw, mRoll);
+      this.topFrog.rotation.set(tPitch, tYaw, tRoll);
+      this.topFrog.position.y = this.restTopY + tBounce;
+      this.scarfTailPivot.rotation.x = scarfX;
+      this.lanternSwingGroup.rotation.z = lanternZ;
+      this.lanternSwingGroup.position.y = this.restLanternY + lanternLift;
+    }
+
+    // Apply landing spring squash cleanly on top
+    if (Math.abs(this.landSquash) > 0.002) {
+      const syMul = THREE.MathUtils.clamp(1 - this.landSquash * 0.26, 0.72, 1.18);
+      const sxzMul = 1 / Math.sqrt(syMul);
+      this.towerPivot.scale.multiply(new THREE.Vector3(sxzMul, syMul, sxzMul));
+    }
+
+    // Apply eye blinking on all 3 tiers
+    this.eyeGroups[0].forEach((eg) => (eg.scale.y = THREE.MathUtils.clamp(bEyeY, 0.12, 1.12)));
+    this.eyeGroups[1].forEach((eg) => (eg.scale.y = THREE.MathUtils.clamp(mEyeY, 0.12, 1.12)));
+    this.eyeGroups[2].forEach((eg) => (eg.scale.y = THREE.MathUtils.clamp(tEyeY, 0.12, 1.12)));
+
+    // Lantern flame flicker
+    this.lanternCore.scale.setScalar(1 + Math.sin(t * 9.0) * 0.08);
+
+    // Middle frog articulated jaw + tongue launch
+    let targetJaw = this.forceJawOpen ? 0.72 : idleJawBonus;
+    if (this.tongue.active) {
+      this.tongue.timer += safeDt;
+      const u = this.tongue.timer / this.tongue.duration;
+      if (u >= 1) {
+        this.tongue.active = false;
+        this.tongueBeam.visible = false;
+        this.tongueTip.visible = false;
+      } else {
+        let ext = 0;
+        if (u < 0.25) {
+          targetJaw = Math.max(targetJaw, (u / 0.25) * 0.72);
+        } else if (u < 0.60) {
+          targetJaw = 0.72;
+          ext = Math.sin(((u - 0.25) / 0.35) * (Math.PI / 2));
+        } else {
+          const r = (u - 0.60) / 0.40;
+          ext = Math.cos(r * (Math.PI / 2));
+          targetJaw = 0.72 * (1 - r * 0.85);
+        }
+
+        if (ext > 0.02) {
+          this.root.updateMatrixWorld(true);
+          this.mouthAnchor.getWorldPosition(this._tmpStart);
+          this._tmpTip.lerpVectors(this._tmpStart, this.tongue.worldTarget, ext);
+          this._tmpDir.subVectors(this._tmpTip, this._tmpStart);
+          const dist = Math.max(0.01, this._tmpDir.length());
+          this.tongueBeam.visible = true;
+          this.tongueTip.visible = true;
+          this.tongueBeam.position.copy(this._tmpStart).addScaledVector(this._tmpDir, 0.5);
+          this.tongueBeam.scale.set(1, dist, 1);
+          this.tongueBeam.quaternion.setFromUnitVectors(this._tmpUp, this._tmpDir.normalize());
+          this.tongueTip.position.copy(this._tmpTip);
+        } else {
+          this.tongueBeam.visible = false;
+          this.tongueTip.visible = false;
+        }
+      }
+    }
+
+    this.jawAngle = THREE.MathUtils.lerp(this.jawAngle, targetJaw, Math.min(1, safeDt * 18));
+    this.middleJawPivot.rotation.x = this.jawAngle;
+    const mouthVisible = this.jawAngle > 0.05;
+    this.middleMouthCavity.visible = mouthVisible;
+    this.middleInnerTongue.visible = mouthVisible;
+  }
+
+  /** Cleanly dispose all geometries, materials, and procedural CanvasTextures. */
+  public dispose(): void {
+    this.root.parent?.remove(this.root);
+    this.tongueBeam.parent?.remove(this.tongueBeam);
+    this.tongueTip.parent?.remove(this.tongueTip);
+    disposeObject3D(this.root);
+    disposeObject3D(this.tongueBeam);
+    disposeObject3D(this.tongueTip);
+  }
 }
 
-function createAutumnLeafTexture(variant: 0 | 1 | 2): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = 128;
-  c.height = 128;
-  const ctx = c.getContext('2d')!;
-  const grad = ctx.createLinearGradient(0, 0, 0, 128);
-  if (variant === 0) {
-    grad.addColorStop(0, '#9e2a1a');
-    grad.addColorStop(0.55, '#cb4b24');
-    grad.addColorStop(1, '#e58e2f');
-  } else if (variant === 1) {
-    grad.addColorStop(0, '#c2461c');
-    grad.addColorStop(0.55, '#e07a28');
-    grad.addColorStop(1, '#f0be4a');
-  } else {
-    grad.addColorStop(0, '#c86622');
-    grad.addColorStop(0.55, '#e39e32');
-    grad.addColorStop(1, '#f5d263');
-  }
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 128, 128);
-
-  ctx.strokeStyle = 'rgba(104, 34, 14, 0.45)';
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  ctx.moveTo(64, 6);
-  ctx.lineTo(64, 122);
-  ctx.stroke();
-
-  ctx.lineWidth = 1.4;
-  for (let y = 24; y <= 108; y += 20) {
-    ctx.beginPath();
-    ctx.moveTo(64, y);
-    ctx.lineTo(18, y + 18);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(64, y);
-    ctx.lineTo(110, y + 18);
-    ctx.stroke();
-  }
-  return makeColorTexture(c);
+export function createFrogPlayerV6(options?: FrogPlayerOptions): FrogPlayer {
+  return new FrogPlayer(options);
 }
+
+// ============================================================================
+// Compatibility Adapter: FrogTowerPlayer (wraps V6 FrogPlayer for engine.ts)
+// ============================================================================
+
+import type { MaterialLibrary } from './materials';
+import type { Vec3Like } from './types';
 
 export interface FrogAbilities {
   longTongue: boolean;
@@ -267,9 +2290,13 @@ export interface FrogAbilities {
   heatResist: boolean;
 }
 
-export type CosmeticHatId = 'none' | 'leaf' | 'mushroom' | 'crown' | 'glasses';
+export type CosmeticHatId = FrogCosmeticHat;
+
+const V6_NORMAL_HEIGHT = 2.65;
+const V6_SQUASH_HEIGHT = 1.48;
 
 export class FrogTowerPlayer {
+  public readonly v6: FrogPlayer;
   public readonly root = new THREE.Group();
   public readonly position = new THREE.Vector3(0, 0, 8.5);
   public readonly velocity = new THREE.Vector3();
@@ -304,1099 +2331,70 @@ export class FrogTowerPlayer {
     grappleTimer: 0,
   };
 
-  private readonly towerPivot = new THREE.Group();
-  private readonly bottomFrog = new THREE.Group();
-  private readonly middleFrog = new THREE.Group();
-  private readonly topFrog = new THREE.Group();
-  private readonly topHeadGroup = new THREE.Group();
-  private readonly defaultAcornHatGroup = new THREE.Group();
-  private readonly cosmeticHatGroup = new THREE.Group();
-  private readonly cosmeticHatMeshes: Record<Exclude<CosmeticHatId, 'none'>, THREE.Group> = {
-    leaf: new THREE.Group(),
-    mushroom: new THREE.Group(),
-    crown: new THREE.Group(),
-    glasses: new THREE.Group(),
-  };
-  private readonly leafParachute = new THREE.Group();
-  private readonly lilyParasolGroup = new THREE.Group();
+  private coolingShieldRemaining = 0;
   private readonly coolingAuraGroup = new THREE.Group();
   private readonly coolingRingMain: THREE.Mesh;
-  private readonly coolingRingSecondary: THREE.Mesh;
-  private readonly coolingDroplets: THREE.Mesh[] = [];
-  private readonly anchorHost = new THREE.Group();
-  private readonly anchorShadow: THREE.Mesh;
-  private bottomDetached = false;
-  private coolingShieldRemaining = 0;
-  private lilyParasolSpring: SpringState = { offset: 0, velocity: 0 };
-
-  private readonly scarfTailPivot: THREE.Group;
-  private readonly lanternSwingGroup: THREE.Group;
-  private readonly lanternMesh: THREE.Mesh;
-  private readonly lanternHalo: THREE.Mesh;
-  private readonly lanternLight: THREE.PointLight;
   private readonly contactShadow: THREE.Mesh;
-  private readonly tongueMesh: THREE.Mesh;
-  private readonly tongueTip: THREE.Mesh;
-
-  private readonly frogBodyMats: THREE.MeshStandardMaterial[] = [];
-  private readonly frogEyeGroups: [THREE.Group[], THREE.Group[], THREE.Group[]] = [[], [], []];
-  private readonly bottomThighs: THREE.Mesh[] = [];
-
-  private midWobbleX: SpringState = { offset: 0, velocity: 0 };
-  private midWobbleZ: SpringState = { offset: 0, velocity: 0 };
-  private topWobbleX: SpringState = { offset: 0, velocity: 0 };
-  private topWobbleZ: SpringState = { offset: 0, velocity: 0 };
-  private squashY: SpringState = { offset: 1, velocity: 0 };
-  private chuteSpring: SpringState = { offset: 0, velocity: 0 };
-  private lanternSwingX: SpringState = { offset: 0, velocity: 0 };
-  private lanternSwingZ: SpringState = { offset: 0, velocity: 0 };
-
-  private bottomLeanX = 0;
-  private bottomLeanZ = 0;
-  private bottomLoadCompress = 0;
-  private prevVelX = 0;
-  private prevVelZ = 0;
-  private prevYaw = Math.PI;
-  private glideUnfurl = 0;
-  private hugBlend = 0;
-  private breathBlend = 1;
-  private hopBlend = 0;
-  private topHeadLookYaw = 0;
-  private topHeadTiltZ = 0;
-  private readonly blinkWait: [number, number, number] = [2.4, 3.6, 4.7];
-  private readonly blinkProg: [number, number, number] = [-1, -1, -1];
-
-  private readonly _mouthWorld = new THREE.Vector3();
-  private readonly _midPoint = new THREE.Vector3();
-  private readonly _dir = new THREE.Vector3();
+  private readonly anchorRing: THREE.Mesh;
   private readonly _up = new THREE.Vector3(0, 1, 0);
+  private readonly _targetVec = new THREE.Vector3();
+  private readonly _tongueColorSaved = new THREE.Vector3();
 
-  constructor(scene: THREE.Scene, mats: MaterialLibrary) {
-    this.root.add(this.towerPivot);
-
-    const bottomSkin = createBottomSkinTexture();
-    const leafCloak = createLeafCloakTexture();
-    const middleSkin = createMiddleSkinTexture();
-    const scarfTex = createScarfTexture();
-    const topSkin = createTopSkinTexture();
-    const acornTex = createAcornCapTexture();
-    const autumnLeafTex = [
-      createAutumnLeafTexture(0),
-      createAutumnLeafTexture(1),
-      createAutumnLeafTexture(2),
-    ];
-
-    this.buildBottomFrog(bottomSkin, leafCloak);
-    this.towerPivot.add(this.bottomFrog);
-
-    const midRefs = this.buildMiddleFrog(middleSkin, scarfTex);
-    this.scarfTailPivot = midRefs.scarfTailPivot;
-    this.lanternSwingGroup = midRefs.lanternSwingGroup;
-    this.lanternMesh = midRefs.lanternCore;
-    this.lanternHalo = midRefs.lanternHalo;
-    this.middleFrog.position.y = 1.08;
-    this.towerPivot.add(this.middleFrog);
-
-    this.buildTopFrog(topSkin, acornTex, autumnLeafTex);
-    this.topFrog.position.y = 1.88;
-    this.towerPivot.add(this.topFrog);
-
-    // Build stylized 3D cosmetic hats & unlocked lilypad parasol on top frog head
-    this.buildCosmeticHats();
-    this.buildLilyParasol();
-
-    // Warm sunlit Fresnel rim glow on all three frogs so the tower pops cleanly in every biome
-    for (const frogMat of this.frogBodyMats) {
-      applyFresnelRimShader(frogMat, 0xfff0be, 0.3, 2.9);
-    }
-
-    this.lanternLight = new THREE.PointLight(0xffc35c, 4.6, 17, 1.45);
-    this.lanternLight.position.set(0, -0.24, 0);
-    this.lanternSwingGroup.add(this.lanternLight);
-
-    // Water-cool aura ring for Chapter 4 Cold Water Basin cooling shield
-    const coolRingMat = new THREE.MeshBasicMaterial({
-      color: 0x4ee8ff,
-      transparent: true,
-      opacity: 0.72,
-      depthWrite: false,
+  constructor(scene: THREE.Scene, _mats: MaterialLibrary) {
+    this.v6 = new FrogPlayer({
+      maxAnisotropy: 4,
+      initialHat: 'none',
+      idleVariant: 'auto',
     });
-    const coolRingSubMat = new THREE.MeshBasicMaterial({
-      color: 0xaef6ff,
-      transparent: true,
-      opacity: 0.45,
-      depthWrite: false,
-    });
-    const dropletMat = new THREE.MeshStandardMaterial({
-      color: 0x8ef5ff,
-      emissive: 0x2ec8f0,
-      emissiveIntensity: 0.9,
-      roughness: 0.15,
-      metalness: 0.05,
-      transparent: true,
-      opacity: 0.88,
-    });
-    this.coolingRingMain = new THREE.Mesh(new THREE.TorusGeometry(0.95, 0.055, 8, 28), coolRingMat);
+    this.v6.root.scale.setScalar(1.0);
+    this.root.name = 'FrogTowerPlayerAdapter';
+    this.root.add(this.v6.root);
+
+    // Subtle grounded contact shadow beneath the 3-frog tower
+    this.contactShadow = new THREE.Mesh(
+      new THREE.CircleGeometry(0.88, 18),
+      new THREE.MeshBasicMaterial({
+        color: 0x0d1b12,
+        transparent: true,
+        opacity: 0.36,
+        depthWrite: false,
+      }),
+    );
+    this.contactShadow.rotation.x = -Math.PI / 2;
+    scene.add(this.contactShadow);
+
+    // Subtle cooling shield aura ring (active when Ch4 sluice / cooling shield is on)
+    this.coolingRingMain = new THREE.Mesh(
+      new THREE.TorusGeometry(1.18, 0.08, 8, 28),
+      new THREE.MeshBasicMaterial({
+        color: 0x7df6ff,
+        transparent: true,
+        opacity: 0.62,
+        depthWrite: false,
+      }),
+    );
     this.coolingRingMain.rotation.x = Math.PI / 2;
-    this.coolingRingMain.position.y = 0.42;
+    this.coolingRingMain.position.y = 0.85;
     this.coolingAuraGroup.add(this.coolingRingMain);
-
-    this.coolingRingSecondary = new THREE.Mesh(new THREE.TorusGeometry(0.84, 0.032, 6, 24), coolRingSubMat);
-    this.coolingRingSecondary.rotation.x = Math.PI / 2 + 0.24;
-    this.coolingRingSecondary.position.y = 1.05;
-    this.coolingAuraGroup.add(this.coolingRingSecondary);
-
-    const dropletGeo = new THREE.SphereGeometry(0.072, 8, 6);
-    for (let i = 0; i < 6; i++) {
-      const drop = new THREE.Mesh(dropletGeo, dropletMat);
-      this.coolingAuraGroup.add(drop);
-      this.coolingDroplets.push(drop);
-    }
     this.coolingAuraGroup.visible = false;
     this.root.add(this.coolingAuraGroup);
 
-    // Anchor host for Chapter 3 bottom-frog pressure-plate split mechanic
-    this.anchorHost.scale.setScalar(HERO_SCALE);
-    this.anchorHost.visible = false;
-    scene.add(this.anchorHost);
+    // Anchor marker ring when bottom frog holds Ch3 pressure plate
+    this.anchorRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.82, 0.09, 8, 20),
+      new THREE.MeshBasicMaterial({
+        color: 0x7be8a8,
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+      }),
+    );
+    this.anchorRing.rotation.x = Math.PI / 2;
+    this.anchorRing.visible = false;
+    scene.add(this.anchorRing);
 
-    this.anchorShadow = new THREE.Mesh(new THREE.CircleGeometry(0.92 * HERO_SCALE, 16), mats.contactShadow);
-    this.anchorShadow.rotation.x = -Math.PI / 2;
-    this.anchorShadow.visible = false;
-    scene.add(this.anchorShadow);
-
-    this.contactShadow = new THREE.Mesh(new THREE.CircleGeometry(0.92 * HERO_SCALE, 16), mats.contactShadow);
-    this.contactShadow.rotation.x = -Math.PI / 2;
-    this.contactShadow.position.y = 0.02;
-    scene.add(this.contactShadow);
-
-    const tongueMat = new THREE.MeshStandardMaterial({
-      color: 0xf06e9b,
-      emissive: 0x6b1838,
-      emissiveIntensity: 0.3,
-      roughness: 0.32,
-      metalness: 0.05,
-    });
-    this.tongueMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.066, 1, 8), tongueMat);
-    this.tongueMesh.visible = false;
-    scene.add(this.tongueMesh);
-
-    this.tongueTip = new THREE.Mesh(new THREE.SphereGeometry(0.115, 10, 8), tongueMat);
-    this.tongueTip.visible = false;
-    scene.add(this.tongueTip);
-
-    this.root.scale.setScalar(HERO_SCALE);
-    this.root.position.copy(this.position);
-    this.root.rotation.y = this.yaw;
     scene.add(this.root);
-  }
-
-  private createFrogEyes(
-    parent: THREE.Group,
-    frogIdx: 0 | 1 | 2,
-    skinMat: THREE.MeshStandardMaterial,
-    irisHex: number,
-    offsetX: number,
-    offsetY: number,
-    offsetZ: number,
-    radius: number,
-  ): void {
-    const irisMat = new THREE.MeshStandardMaterial({ color: irisHex, roughness: 0.24, metalness: 0.08 });
-    const pupilMat = new THREE.MeshStandardMaterial({ color: 0x0e1312, roughness: 0.1, metalness: 0.1 });
-    const rimMat = new THREE.MeshStandardMaterial({ color: 0x1e2820, roughness: 0.85 });
-    const glintMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-
-    for (const side of [-1, 1]) {
-      const eyeGroup = new THREE.Group();
-      eyeGroup.position.set(side * offsetX, offsetY, offsetZ);
-      eyeGroup.rotation.y = side * 0.24;
-
-      const lid = new THREE.Mesh(new THREE.SphereGeometry(radius * 1.18, 10, 8), skinMat);
-      lid.scale.set(1.04, 0.96, 0.92);
-      lid.position.set(0, radius * 0.12, -radius * 0.16);
-      eyeGroup.add(lid);
-
-      const rim = new THREE.Mesh(new THREE.TorusGeometry(radius * 0.86, radius * 0.09, 5, 12), rimMat);
-      rim.position.set(0, 0.01, radius * 0.16);
-      eyeGroup.add(rim);
-
-      const iris = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.86, 10, 8), irisMat);
-      iris.position.set(0, 0, radius * 0.14);
-      eyeGroup.add(iris);
-
-      const pupil = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.64, 9, 8), pupilMat);
-      pupil.scale.set(1, 1, 0.72);
-      pupil.position.set(0, 0.005, radius * 0.56);
-      eyeGroup.add(pupil);
-
-      const glint = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.17, 6, 5), glintMat);
-      glint.position.set(-radius * 0.18, radius * 0.22, radius * 0.94);
-      eyeGroup.add(glint);
-
-      parent.add(eyeGroup);
-      this.frogEyeGroups[frogIdx].push(eyeGroup);
-    }
-  }
-
-  private addSmile(parent: THREE.Group, y: number, z: number, radius: number, colorHex: number): void {
-    const mat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.85 });
-    const smile = new THREE.Mesh(new THREE.TorusGeometry(radius, 0.015, 5, 12, Math.PI * 0.72), mat);
-    smile.rotation.x = Math.PI * 0.92;
-    smile.rotation.z = Math.PI * 0.14;
-    smile.position.set(0, y, z);
-    parent.add(smile);
-  }
-
-  private addNostrils(
-    parent: THREE.Group,
-    dx: number,
-    y: number,
-    z: number,
-    r: number,
-    colorHex: number,
-  ): void {
-    const mat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.9 });
-    const geo = new THREE.SphereGeometry(r, 6, 5);
-    for (const side of [-1, 1]) {
-      const m = new THREE.Mesh(geo, mat);
-      m.scale.set(1.15, 0.75, 0.65);
-      m.position.set(side * dx, y, z);
-      parent.add(m);
-    }
-  }
-
-  private addWebbedToes(
-    parent: THREE.Group,
-    x: number,
-    y: number,
-    z: number,
-    rotY: number,
-    rotX: number,
-    scale: number,
-    toeMat: THREE.MeshStandardMaterial,
-    webMat: THREE.MeshStandardMaterial,
-  ): void {
-    const g = new THREE.Group();
-    g.position.set(x, y, z);
-    g.rotation.order = 'YXZ';
-    g.rotation.y = rotY;
-    g.rotation.x = rotX;
-
-    const toeGeo = new THREE.SphereGeometry(0.036 * scale, 6, 5);
-    const tipGeo = new THREE.SphereGeometry(0.03 * scale, 5, 4);
-    const angles = [-0.46, 0, 0.46];
-    const lengths = [1.85, 2.25, 1.85];
-
-    for (let i = 0; i < 3; i++) {
-      const a = angles[i];
-      const l = lengths[i];
-      const toe = new THREE.Mesh(toeGeo, toeMat);
-      toe.scale.set(0.72, 0.56, l);
-      toe.rotation.y = a;
-      toe.position.set(Math.sin(a) * 0.068 * scale, 0, Math.cos(a) * 0.072 * scale);
-      g.add(toe);
-
-      const tip = new THREE.Mesh(tipGeo, toeMat);
-      tip.scale.set(0.95, 0.62, 0.95);
-      tip.position.set(
-        Math.sin(a) * 0.128 * scale,
-        -0.002 * scale,
-        Math.cos(a) * (0.092 + l * 0.022) * scale,
-      );
-      g.add(tip);
-    }
-
-    const web = new THREE.Mesh(new THREE.CylinderGeometry(0.095 * scale, 0.045 * scale, 0.012 * scale, 3), webMat);
-    web.rotation.y = Math.PI;
-    web.scale.set(1.22, 1, 0.95);
-    web.position.set(0, -0.006 * scale, 0.068 * scale);
-    g.add(web);
-
-    parent.add(g);
-  }
-
-  private buildBottomFrog(skinTex: THREE.CanvasTexture, cloakTex: THREE.CanvasTexture): void {
-    const skinMat = new THREE.MeshStandardMaterial({
-      map: skinTex,
-      color: 0xffffff,
-      roughness: 0.58,
-      metalness: 0.03,
-    });
-    const limbMat = new THREE.MeshStandardMaterial({
-      map: skinTex,
-      color: 0xc2d0a8,
-      roughness: 0.64,
-      metalness: 0.03,
-    });
-    const bellyMat = new THREE.MeshStandardMaterial({ color: 0xa6ba7b, roughness: 0.66, metalness: 0.02 });
-    const cloakMat = new THREE.MeshStandardMaterial({
-      map: cloakTex,
-      color: 0xffffff,
-      roughness: 0.85,
-      metalness: 0.02,
-      side: THREE.DoubleSide,
-    });
-    const knotMat = new THREE.MeshStandardMaterial({ color: 0x2f5321, roughness: 0.88 });
-    this.frogBodyMats.push(skinMat);
-
-    const torso = new THREE.Mesh(new THREE.SphereGeometry(0.58, 14, 10), skinMat);
-    torso.scale.set(1.16, 0.76, 1.04);
-    torso.position.set(0, 0.44, -0.02);
-    torso.castShadow = true;
-    torso.receiveShadow = true;
-    this.bottomFrog.add(torso);
-
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.46, 14, 10), skinMat);
-    head.scale.set(1.2, 0.76, 0.98);
-    head.position.set(0, 0.78, 0.1);
-    head.castShadow = true;
-    head.receiveShadow = true;
-    this.bottomFrog.add(head);
-
-    const belly = new THREE.Mesh(new THREE.SphereGeometry(0.45, 12, 8), bellyMat);
-    belly.scale.set(0.94, 0.7, 0.62);
-    belly.position.set(0, 0.37, 0.28);
-    belly.receiveShadow = true;
-    this.bottomFrog.add(belly);
-
-    for (const side of [-1, 1]) {
-      const cheek = new THREE.Mesh(new THREE.SphereGeometry(0.18, 9, 7), skinMat);
-      cheek.scale.set(1.12, 0.78, 0.92);
-      cheek.position.set(side * 0.36, 0.73, 0.3);
-      this.bottomFrog.add(cheek);
-    }
-
-    const chin = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 7), bellyMat);
-    chin.scale.set(1.24, 0.44, 0.82);
-    chin.position.set(0, 0.68, 0.33);
-    this.bottomFrog.add(chin);
-
-    this.addSmile(this.bottomFrog, 0.78, 0.5, 0.34, 0x263b1c);
-    this.addNostrils(this.bottomFrog, 0.085, 0.89, 0.51, 0.017, 0x213619);
-
-    const cloakBack = new THREE.Mesh(
-      new THREE.SphereGeometry(0.62, 14, 10, Math.PI * 0.2, Math.PI * 0.6, Math.PI * 0.2, Math.PI * 0.45),
-      cloakMat,
-    );
-    cloakBack.rotation.y = Math.PI;
-    cloakBack.scale.set(1.14, 0.84, 0.96);
-    cloakBack.position.set(0, 0.6, -0.07);
-    cloakBack.castShadow = true;
-    cloakBack.receiveShadow = true;
-    this.bottomFrog.add(cloakBack);
-
-    const lowerPetals: ReadonlyArray<[number, number, number, number, number, number, number]> = [
-      [0, 0.48, -0.62, -0.46, Math.PI, 0, 0.37],
-      [-0.44, 0.5, -0.42, -0.4, Math.PI - 0.58, 0.44, 0.32],
-      [0.44, 0.5, -0.42, -0.4, Math.PI + 0.58, -0.44, 0.32],
-      [-0.63, 0.54, -0.06, 0.14, -0.34, -0.94, 0.3],
-      [0.63, 0.54, -0.06, 0.14, 0.34, 0.94, 0.3],
-    ];
-    for (const [px, py, pz, rx, ry, rz, rad] of lowerPetals) {
-      const leaf = new THREE.Mesh(new THREE.ConeGeometry(rad, 0.6, 5), cloakMat);
-      leaf.scale.set(1.06, 1, 0.2);
-      leaf.position.set(px, py, pz);
-      leaf.rotation.set(rx, ry, rz);
-      leaf.castShadow = true;
-      leaf.receiveShadow = true;
-      this.bottomFrog.add(leaf);
-    }
-
-    const upperPetals: ReadonlyArray<[number, number, number, number, number, number, number]> = [
-      [0, 0.62, -0.58, -0.62, Math.PI, 0, 0.31],
-      [-0.36, 0.63, -0.44, -0.54, Math.PI - 0.52, 0.38, 0.26],
-      [0.36, 0.63, -0.44, -0.54, Math.PI + 0.52, -0.38, 0.26],
-    ];
-    for (const [px, py, pz, rx, ry, rz, rad] of upperPetals) {
-      const leaf = new THREE.Mesh(new THREE.ConeGeometry(rad, 0.46, 5), cloakMat);
-      leaf.scale.set(1.04, 1, 0.18);
-      leaf.position.set(px, py, pz);
-      leaf.rotation.set(rx, ry, rz);
-      leaf.castShadow = true;
-      leaf.receiveShadow = true;
-      this.bottomFrog.add(leaf);
-    }
-
-    const collar = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.064, 8, 18), cloakMat);
-    collar.rotation.x = Math.PI / 2.15;
-    collar.position.set(0, 0.64, 0.06);
-    collar.scale.set(1.16, 1, 1.12);
-    this.bottomFrog.add(collar);
-
-    const knot = new THREE.Mesh(new THREE.IcosahedronGeometry(0.072, 0), knotMat);
-    knot.position.set(0, 0.52, 0.63);
-    this.bottomFrog.add(knot);
-
-    for (const side of [-1, 1]) {
-      const tie = new THREE.Mesh(new THREE.ConeGeometry(0.068, 0.2, 5), cloakMat);
-      tie.scale.set(1, 1, 0.32);
-      tie.position.set(side * 0.08, 0.42, 0.66);
-      tie.rotation.set(0.24, side * 0.18, side * 0.46 + Math.PI);
-      this.bottomFrog.add(tie);
-    }
-
-    for (const side of [-1, 1]) {
-      const thigh = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 8), limbMat);
-      thigh.scale.set(0.82, 0.95, 1.18);
-      thigh.position.set(side * 0.58, 0.28, -0.06);
-      thigh.rotation.z = side * 0.24;
-      thigh.castShadow = true;
-      this.bottomFrog.add(thigh);
-      this.bottomThighs.push(thigh);
-
-      const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, 0.42, 7), skinMat);
-      arm.position.set(side * 0.36, 0.26, 0.3);
-      arm.rotation.z = side * 0.18;
-      arm.rotation.x = 0.18;
-      arm.castShadow = true;
-      this.bottomFrog.add(arm);
-
-      const hand = new THREE.Mesh(new THREE.SphereGeometry(0.17, 8, 6), limbMat);
-      hand.scale.set(1.12, 0.42, 1.16);
-      hand.position.set(side * 0.41, 0.065, 0.38);
-      hand.rotation.y = side * 0.22;
-      hand.castShadow = true;
-      this.bottomFrog.add(hand);
-
-      this.addWebbedToes(this.bottomFrog, side * 0.43, 0.045, 0.49, side * 0.22, 0, 1.18, skinMat, knotMat);
-      this.addWebbedToes(this.bottomFrog, side * 0.66, 0.045, 0.06, side * 0.92, 0, 1.24, limbMat, knotMat);
-    }
-
-    this.createFrogEyes(this.bottomFrog, 0, skinMat, 0xb89c56, 0.33, 1.03, 0.28, 0.125);
-  }
-
-  private buildMiddleFrog(
-    skinTex: THREE.CanvasTexture,
-    scarfTex: THREE.CanvasTexture,
-  ): {
-    scarfTailPivot: THREE.Group;
-    lanternSwingGroup: THREE.Group;
-    lanternCore: THREE.Mesh;
-    lanternHalo: THREE.Mesh;
-  } {
-    const skinMat = new THREE.MeshStandardMaterial({
-      map: skinTex,
-      color: 0xffffff,
-      roughness: 0.56,
-      metalness: 0.04,
-    });
-    const limbMat = new THREE.MeshStandardMaterial({ map: skinTex, color: 0xd0e6df, roughness: 0.62 });
-    const bellyMat = new THREE.MeshStandardMaterial({ color: 0xe0da94, roughness: 0.64 });
-    const scarfMat = new THREE.MeshStandardMaterial({
-      map: scarfTex,
-      color: 0xffffff,
-      roughness: 0.88,
-      metalness: 0.01,
-    });
-    const scarfStripeMat = new THREE.MeshStandardMaterial({ map: scarfTex, color: 0xd8a888, roughness: 0.9 });
-    const poleMat = new THREE.MeshStandardMaterial({ color: 0x6b4224, roughness: 0.86 });
-    const lanternFrameMat = new THREE.MeshStandardMaterial({ color: 0x875c2f, roughness: 0.42, metalness: 0.48 });
-    const brassMat = new THREE.MeshStandardMaterial({ color: 0xc99c52, roughness: 0.28, metalness: 0.72 });
-    const glassMat = new THREE.MeshStandardMaterial({
-      color: 0xffea98,
-      emissive: 0xffa630,
-      emissiveIntensity: 0.85,
-      transparent: true,
-      opacity: 0.48,
-      roughness: 0.14,
-      metalness: 0.08,
-      depthWrite: false,
-    });
-    const flameMat = new THREE.MeshStandardMaterial({
-      color: 0xfff7b8,
-      emissive: 0xffb338,
-      emissiveIntensity: 2.7,
-      roughness: 0.12,
-    });
-    const haloMat = new THREE.MeshBasicMaterial({
-      color: 0xffd27a,
-      transparent: true,
-      opacity: 0.34,
-      depthWrite: false,
-    });
-    const webMat = new THREE.MeshStandardMaterial({ color: 0x20706f, roughness: 0.75 });
-    this.frogBodyMats.push(skinMat);
-
-    const shadowDisc = new THREE.Mesh(
-      new THREE.CircleGeometry(0.28, 12),
-      new THREE.MeshBasicMaterial({ color: 0x162417, transparent: true, opacity: 0.26, depthWrite: false }),
-    );
-    shadowDisc.rotation.x = -Math.PI / 2;
-    shadowDisc.position.set(0, 0.055, 0.02);
-    this.middleFrog.add(shadowDisc);
-
-    const torso = new THREE.Mesh(new THREE.SphereGeometry(0.4, 12, 10), skinMat);
-    torso.scale.set(1.02, 0.8, 0.96);
-    torso.position.y = 0.31;
-    torso.castShadow = true;
-    torso.receiveShadow = true;
-    this.middleFrog.add(torso);
-
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.37, 12, 10), skinMat);
-    head.scale.set(1.16, 0.74, 0.96);
-    head.position.set(0, 0.58, 0.06);
-    head.castShadow = true;
-    head.receiveShadow = true;
-    this.middleFrog.add(head);
-
-    const belly = new THREE.Mesh(new THREE.SphereGeometry(0.31, 10, 8), bellyMat);
-    belly.scale.set(0.9, 0.72, 0.62);
-    belly.position.set(0, 0.28, 0.18);
-    this.middleFrog.add(belly);
-
-    for (const side of [-1, 1]) {
-      const cheek = new THREE.Mesh(new THREE.SphereGeometry(0.13, 8, 7), bellyMat);
-      cheek.scale.set(1.08, 0.74, 0.88);
-      cheek.position.set(side * 0.27, 0.54, 0.24);
-      this.middleFrog.add(cheek);
-    }
-
-    const chin = new THREE.Mesh(new THREE.SphereGeometry(0.21, 9, 6), bellyMat);
-    chin.scale.set(1.2, 0.42, 0.76);
-    chin.position.set(0, 0.51, 0.26);
-    this.middleFrog.add(chin);
-
-    this.addSmile(this.middleFrog, 0.56, 0.38, 0.25, 0x184f50);
-    this.addNostrils(this.middleFrog, 0.068, 0.66, 0.39, 0.013, 0x144446);
-
-    const scarfLower = new THREE.Mesh(new THREE.TorusGeometry(0.38, 0.076, 8, 18), scarfMat);
-    scarfLower.rotation.x = Math.PI / 2.08;
-    scarfLower.position.set(0, 0.42, 0.05);
-    scarfLower.scale.set(1.1, 1, 1.08);
-    scarfLower.castShadow = true;
-    this.middleFrog.add(scarfLower);
-
-    const scarfUpper = new THREE.Mesh(new THREE.TorusGeometry(0.38, 0.064, 7, 18), scarfStripeMat);
-    scarfUpper.rotation.x = Math.PI / 2.16;
-    scarfUpper.position.set(0, 0.48, 0.05);
-    scarfUpper.scale.set(1.08, 0.98, 1.06);
-    this.middleFrog.add(scarfUpper);
-
-    const scarfTailPivot = new THREE.Group();
-    scarfTailPivot.position.set(0.18, 0.41, 0.43);
-
-    const scarfTail = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.23, 0.052), scarfMat);
-    scarfTail.position.set(0, -0.11, 0.025);
-    scarfTail.rotation.x = -0.1;
-    scarfTail.rotation.z = 0.08;
-    scarfTail.castShadow = true;
-    scarfTailPivot.add(scarfTail);
-
-    const scarfStripe = new THREE.Mesh(new THREE.BoxGeometry(0.146, 0.038, 0.058), scarfStripeMat);
-    scarfStripe.position.set(0.01, -0.18, 0.035);
-    scarfTailPivot.add(scarfStripe);
-
-    for (let i = -1; i <= 1; i++) {
-      const tassel = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.01, 0.068, 4), scarfStripeMat);
-      tassel.position.set(0.01 + i * 0.042, -0.25, 0.038);
-      scarfTailPivot.add(tassel);
-    }
-    this.middleFrog.add(scarfTailPivot);
-
-    for (const side of [-1, 1]) {
-      const leg = new THREE.Mesh(new THREE.SphereGeometry(0.19, 8, 7), limbMat);
-      leg.scale.set(0.86, 0.74, 1.15);
-      leg.position.set(side * 0.39, 0.19, -0.02);
-      leg.rotation.z = side * 0.34;
-      this.middleFrog.add(leg);
-      this.addWebbedToes(this.middleFrog, side * 0.43, 0.09, 0.09, side * 0.65, 0.18, 0.78, limbMat, webMat);
-    }
-
-    const leftArm = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.072, 0.32, 6), limbMat);
-    leftArm.position.set(-0.31, 0.24, 0.21);
-    leftArm.rotation.z = -0.32;
-    leftArm.rotation.x = 0.34;
-    this.middleFrog.add(leftArm);
-    this.addWebbedToes(this.middleFrog, -0.24, 0.11, 0.31, 0.16, 0.24, 0.7, limbMat, webMat);
-
-    const rightArm = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.07, 0.34, 6), limbMat);
-    rightArm.position.set(0.45, 0.43, 0.14);
-    rightArm.rotation.z = -1.08;
-    rightArm.rotation.x = 0.2;
-    this.middleFrog.add(rightArm);
-
-    const rightHand = new THREE.Mesh(new THREE.SphereGeometry(0.072, 7, 6), limbMat);
-    rightHand.position.set(0.6, 0.51, 0.18);
-    this.middleFrog.add(rightHand);
-
-    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.021, 0.025, 0.28, 5), poleMat);
-    pole.rotation.z = Math.PI / 2 - 0.08;
-    pole.position.set(0.64, 0.53, 0.18);
-    this.middleFrog.add(pole);
-
-    const lanternSwingGroup = new THREE.Group();
-    lanternSwingGroup.position.set(0.68, 0.51, 0.18);
-
-    const hookRing = new THREE.Mesh(new THREE.TorusGeometry(0.044, 0.011, 6, 12), brassMat);
-    hookRing.position.y = -0.042;
-    lanternSwingGroup.add(hookRing);
-
-    const topRing = new THREE.Mesh(new THREE.TorusGeometry(0.062, 0.014, 6, 10), brassMat);
-    topRing.rotation.x = Math.PI / 2;
-    topRing.position.y = -0.086;
-    lanternSwingGroup.add(topRing);
-
-    const cap = new THREE.Mesh(new THREE.ConeGeometry(0.148, 0.105, 6), lanternFrameMat);
-    cap.position.y = -0.125;
-    lanternSwingGroup.add(cap);
-
-    const brim = new THREE.Mesh(new THREE.TorusGeometry(0.132, 0.012, 5, 12), brassMat);
-    brim.rotation.x = Math.PI / 2;
-    brim.position.y = -0.172;
-    lanternSwingGroup.add(brim);
-
-    const glass = new THREE.Mesh(new THREE.CylinderGeometry(0.092, 0.084, 0.18, 8), glassMat);
-    glass.position.y = -0.262;
-    lanternSwingGroup.add(glass);
-
-    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.112, 0.124, 0.052, 6), lanternFrameMat);
-    base.position.y = -0.365;
-    lanternSwingGroup.add(base);
-
-    for (let i = 0; i < 4; i++) {
-      const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
-      const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.01, 0.21, 4), brassMat);
-      bar.position.set(Math.cos(a) * 0.098, -0.265, Math.sin(a) * 0.098);
-      lanternSwingGroup.add(bar);
-    }
-
-    const lanternCore = new THREE.Mesh(new THREE.OctahedronGeometry(0.072, 0), flameMat);
-    lanternCore.position.y = -0.262;
-    lanternSwingGroup.add(lanternCore);
-
-    const lanternHalo = new THREE.Mesh(new THREE.SphereGeometry(0.19, 10, 8), haloMat);
-    lanternHalo.position.y = -0.262;
-    lanternSwingGroup.add(lanternHalo);
-
-    this.middleFrog.add(lanternSwingGroup);
-    this.createFrogEyes(this.middleFrog, 1, skinMat, 0xc9a860, 0.25, 0.77, 0.22, 0.11);
-
-    return { scarfTailPivot, lanternSwingGroup, lanternCore, lanternHalo };
-  }
-
-  private buildTopFrog(
-    skinTex: THREE.CanvasTexture,
-    acornTex: THREE.CanvasTexture,
-    autumnLeaves: THREE.CanvasTexture[],
-  ): void {
-    const skinMat = new THREE.MeshStandardMaterial({
-      map: skinTex,
-      color: 0xffffff,
-      roughness: 0.58,
-      metalness: 0.02,
-    });
-    const limbMat = new THREE.MeshStandardMaterial({ color: 0xe6d4a6, roughness: 0.64 });
-    const blushMat = new THREE.MeshStandardMaterial({ color: 0xeea496, roughness: 0.74 });
-    const acornMat = new THREE.MeshStandardMaterial({
-      map: acornTex,
-      color: 0xffffff,
-      roughness: 0.85,
-      metalness: 0.02,
-    });
-    const stemMat = new THREE.MeshStandardMaterial({ color: 0x5f381b, roughness: 0.88 });
-    const petalMats = autumnLeaves.map(
-      (tex) =>
-        new THREE.MeshStandardMaterial({
-          map: tex,
-          color: 0xffffff,
-          roughness: 0.82,
-          metalness: 0.02,
-          side: THREE.DoubleSide,
-        }),
-    );
-    const webMat = new THREE.MeshStandardMaterial({ color: 0xd9bf8c, roughness: 0.72 });
-    this.frogBodyMats.push(skinMat);
-
-    const shadowDisc = new THREE.Mesh(
-      new THREE.CircleGeometry(0.21, 10),
-      new THREE.MeshBasicMaterial({ color: 0x162d2b, transparent: true, opacity: 0.25, depthWrite: false }),
-    );
-    shadowDisc.rotation.x = -Math.PI / 2;
-    shadowDisc.position.set(0, 0.058, 0.02);
-    this.topFrog.add(shadowDisc);
-
-    const torso = new THREE.Mesh(new THREE.SphereGeometry(0.28, 12, 9), skinMat);
-    torso.scale.set(1.04, 0.86, 0.98);
-    torso.position.y = 0.25;
-    torso.castShadow = true;
-    torso.receiveShadow = true;
-    this.topFrog.add(torso);
-
-    for (const side of [-1, 1]) {
-      const leg = new THREE.Mesh(new THREE.SphereGeometry(0.14, 8, 6), limbMat);
-      leg.scale.set(0.95, 0.76, 1.12);
-      leg.position.set(side * 0.26, 0.16, 0.02);
-      this.topFrog.add(leg);
-      this.addWebbedToes(this.topFrog, side * 0.28, 0.09, 0.11, side * 0.55, 0.18, 0.54, limbMat, webMat);
-
-      const arm = new THREE.Mesh(new THREE.SphereGeometry(0.058, 7, 5), limbMat);
-      arm.scale.set(1.12, 0.72, 0.82);
-      arm.position.set(side * 0.15, 0.26, 0.25);
-      this.topFrog.add(arm);
-      this.addWebbedToes(this.topFrog, side * 0.11, 0.26, 0.28, -side * 0.55, 0.35, 0.44, limbMat, webMat);
-    }
-
-    this.topHeadGroup.position.y = 0.47;
-    this.topFrog.add(this.topHeadGroup);
-
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.27, 12, 9), skinMat);
-    head.scale.set(1.14, 0.82, 0.98);
-    head.position.set(0, 0.06, 0.02);
-    head.castShadow = true;
-    head.receiveShadow = true;
-    this.topHeadGroup.add(head);
-
-    for (const side of [-1, 1]) {
-      const cheek = new THREE.Mesh(new THREE.SphereGeometry(0.095, 8, 6), skinMat);
-      cheek.scale.set(1.06, 0.76, 0.85);
-      cheek.position.set(side * 0.19, 0.03, 0.17);
-      this.topHeadGroup.add(cheek);
-
-      const blush = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 6), blushMat);
-      blush.scale.set(1, 0.72, 0.48);
-      blush.position.set(side * 0.22, 0.045, 0.22);
-      this.topHeadGroup.add(blush);
-    }
-
-    const chin = new THREE.Mesh(new THREE.SphereGeometry(0.16, 8, 6), skinMat);
-    chin.scale.set(1.16, 0.44, 0.78);
-    chin.position.set(0, 0.005, 0.19);
-    this.topHeadGroup.add(chin);
-
-    this.addSmile(this.topHeadGroup, 0.05, 0.28, 0.18, 0x9b8266);
-    this.addNostrils(this.topHeadGroup, 0.05, 0.125, 0.275, 0.01, 0x8e7257);
-    this.createFrogEyes(this.topHeadGroup, 2, skinMat, 0xd4b568, 0.19, 0.2, 0.15, 0.09);
-
-    this.leafParachute.position.y = 0.32;
-    const petalCount = 7;
-    for (let i = 0; i < petalCount; i++) {
-      const angle = (i / petalCount) * Math.PI * 2 + 0.18;
-      const mat = petalMats[i % petalMats.length];
-      const petal = new THREE.Mesh(new THREE.ConeGeometry(0.2, 0.42, 4), mat);
-      petal.scale.set(1.12, 1, 0.16);
-      petal.rotation.order = 'YXZ';
-      petal.rotation.y = angle;
-      petal.rotation.x = Math.PI / 2 + 0.12;
-      petal.position.set(Math.sin(angle) * 0.22, 0.005, Math.cos(angle) * 0.22);
-      petal.castShadow = true;
-      this.leafParachute.add(petal);
-    }
-    this.leafParachute.scale.set(0.86, 0.86, 0.86);
-    this.topHeadGroup.add(this.leafParachute);
-
-    const acornDome = new THREE.Mesh(
-      new THREE.SphereGeometry(0.23, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.54),
-      acornMat,
-    );
-    acornDome.scale.set(1.08, 0.84, 1.08);
-    acornDome.position.y = 0.31;
-    acornDome.castShadow = true;
-    this.defaultAcornHatGroup.add(acornDome);
-
-    const acornBrim = new THREE.Mesh(new THREE.TorusGeometry(0.232, 0.044, 7, 16), stemMat);
-    acornBrim.rotation.x = Math.PI / 2;
-    acornBrim.scale.set(1.04, 1.04, 0.92);
-    acornBrim.position.y = 0.33;
-    this.defaultAcornHatGroup.add(acornBrim);
-
-    const acornTrim = new THREE.Mesh(new THREE.TorusGeometry(0.225, 0.022, 6, 16), acornMat);
-    acornTrim.rotation.x = Math.PI / 2;
-    acornTrim.position.y = 0.355;
-    this.defaultAcornHatGroup.add(acornTrim);
-
-    const acornStem = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.04, 0.17, 5), stemMat);
-    acornStem.position.set(0.03, 0.54, -0.01);
-    acornStem.rotation.z = -0.28;
-    this.defaultAcornHatGroup.add(acornStem);
-
-    this.topHeadGroup.add(this.defaultAcornHatGroup);
-    this.topHeadGroup.add(this.cosmeticHatGroup);
-  }
-
-  private buildCosmeticHats(): void {
-    // 1) Leaf Beret ('leaf')
-    const leafGroup = this.cosmeticHatMeshes.leaf;
-    const beretMat = new THREE.MeshStandardMaterial({
-      color: 0x3ba84c,
-      roughness: 0.62,
-      metalness: 0.04,
-      side: THREE.DoubleSide,
-    });
-    const veinMat = new THREE.MeshStandardMaterial({ color: 0x8be278, roughness: 0.55 });
-    const stemMat = new THREE.MeshStandardMaterial({ color: 0x266c31, roughness: 0.72 });
-    const dewMat = new THREE.MeshStandardMaterial({
-      color: 0xd8fbff,
-      emissive: 0x52d6f4,
-      emissiveIntensity: 0.35,
-      roughness: 0.1,
-      metalness: 0.15,
-    });
-
-    const beretDisc = new THREE.Mesh(new THREE.SphereGeometry(0.32, 14, 10), beretMat);
-    beretDisc.scale.set(1.22, 0.34, 1.15);
-    beretDisc.position.set(-0.02, 0.37, 0.01);
-    beretDisc.rotation.z = 0.18;
-    beretDisc.rotation.x = -0.08;
-    beretDisc.castShadow = true;
-    leafGroup.add(beretDisc);
-
-    const beretTip = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.28, 5), beretMat);
-    beretTip.scale.set(1, 1, 0.3);
-    beretTip.position.set(-0.34, 0.33, -0.03);
-    beretTip.rotation.z = Math.PI / 2 + 0.24;
-    leafGroup.add(beretTip);
-
-    const beretVein = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.018, 0.44, 5), veinMat);
-    beretVein.rotation.z = Math.PI / 2 + 0.18;
-    beretVein.position.set(-0.04, 0.45, 0.01);
-    leafGroup.add(beretVein);
-
-    const beretStem = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.026, 0.15, 5), stemMat);
-    beretStem.position.set(0.08, 0.48, -0.02);
-    beretStem.rotation.z = -0.35;
-    leafGroup.add(beretStem);
-
-    const dewdrop = new THREE.Mesh(new THREE.SphereGeometry(0.038, 8, 6), dewMat);
-    dewdrop.position.set(-0.18, 0.44, 0.12);
-    leafGroup.add(dewdrop);
-
-    leafGroup.visible = false;
-    this.cosmeticHatGroup.add(leafGroup);
-
-    // 2) Mini Red-Spotted Mushroom Cap ('mushroom')
-    const mushGroup = this.cosmeticHatMeshes.mushroom;
-    const mushCapMat = new THREE.MeshStandardMaterial({
-      color: 0xd9342b,
-      roughness: 0.46,
-      metalness: 0.03,
-    });
-    const mushGillMat = new THREE.MeshStandardMaterial({
-      color: 0xf7e7c8,
-      roughness: 0.78,
-    });
-    const mushSpotMat = new THREE.MeshStandardMaterial({
-      color: 0xfff8eb,
-      roughness: 0.52,
-    });
-
-    const mushCap = new THREE.Mesh(
-      new THREE.SphereGeometry(0.36, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.56),
-      mushCapMat,
-    );
-    mushCap.scale.set(1.12, 0.88, 1.12);
-    mushCap.position.y = 0.31;
-    mushCap.castShadow = true;
-    mushGroup.add(mushCap);
-
-    const mushGills = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.24, 0.055, 16), mushGillMat);
-    mushGills.position.y = 0.315;
-    mushGroup.add(mushGills);
-
-    const spotCoords: ReadonlyArray<[number, number, number, number]> = [
-      [0, 0.61, 0.02, 0.072],
-      [0.24, 0.49, 0.18, 0.062],
-      [-0.25, 0.48, 0.16, 0.058],
-      [0.22, 0.47, -0.2, 0.06],
-      [-0.21, 0.49, -0.22, 0.055],
-      [0.02, 0.44, 0.32, 0.056],
-      [-0.03, 0.44, -0.32, 0.054],
-    ];
-    const spotGeo = new THREE.SphereGeometry(1, 8, 6);
-    for (const [sx, sy, sz, sr] of spotCoords) {
-      const spot = new THREE.Mesh(spotGeo, mushSpotMat);
-      spot.position.set(sx, sy, sz);
-      spot.scale.set(sr, sr * 0.65, sr);
-      mushGroup.add(spot);
-    }
-
-    mushGroup.visible = false;
-    this.cosmeticHatGroup.add(mushGroup);
-
-    // 3) Golden King Crown ('crown')
-    const crownGroup = this.cosmeticHatMeshes.crown;
-    const goldMat = new THREE.MeshStandardMaterial({
-      color: 0xf7c63c,
-      emissive: 0x5c3c00,
-      emissiveIntensity: 0.22,
-      roughness: 0.24,
-      metalness: 0.78,
-    });
-    const velvetMat = new THREE.MeshStandardMaterial({
-      color: 0xa41c2f,
-      roughness: 0.82,
-    });
-    const rubyMat = new THREE.MeshStandardMaterial({
-      color: 0xff2b55,
-      emissive: 0xa80b2a,
-      emissiveIntensity: 0.65,
-      roughness: 0.15,
-      metalness: 0.2,
-    });
-    const emeraldMat = new THREE.MeshStandardMaterial({
-      color: 0x26df80,
-      emissive: 0x0a7c40,
-      emissiveIntensity: 0.55,
-      roughness: 0.15,
-      metalness: 0.2,
-    });
-
-    const crownBand = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.21, 0.14, 14, 1, true), goldMat);
-    crownBand.material.side = THREE.DoubleSide;
-    crownBand.position.y = 0.39;
-    crownBand.castShadow = true;
-    crownGroup.add(crownBand);
-
-    const crownRim = new THREE.Mesh(new THREE.TorusGeometry(0.215, 0.024, 7, 16), goldMat);
-    crownRim.rotation.x = Math.PI / 2;
-    crownRim.position.y = 0.33;
-    crownGroup.add(crownRim);
-
-    const crownCushion = new THREE.Mesh(
-      new THREE.SphereGeometry(0.2, 10, 7, 0, Math.PI * 2, 0, Math.PI * 0.5),
-      velvetMat,
-    );
-    crownCushion.scale.set(1, 0.75, 1);
-    crownCushion.position.y = 0.39;
-    crownGroup.add(crownCushion);
-
-    const spireCount = 5;
-    for (let i = 0; i < spireCount; i++) {
-      const a = (i / spireCount) * Math.PI * 2;
-      const sx = Math.sin(a) * 0.22;
-      const sz = Math.cos(a) * 0.22;
-
-      const spire = new THREE.Mesh(new THREE.ConeGeometry(0.068, 0.19, 4), goldMat);
-      spire.position.set(sx, 0.52, sz);
-      spire.rotation.y = a;
-      spire.castShadow = true;
-      crownGroup.add(spire);
-
-      const pearl = new THREE.Mesh(new THREE.SphereGeometry(0.032, 7, 6), goldMat);
-      pearl.position.set(sx, 0.62, sz);
-      crownGroup.add(pearl);
-
-      const gem = new THREE.Mesh(
-        new THREE.OctahedronGeometry(0.034, 0),
-        i === 0 ? rubyMat : emeraldMat,
-      );
-      gem.position.set(Math.sin(a) * 0.24, 0.39, Math.cos(a) * 0.24);
-      crownGroup.add(gem);
-    }
-
-    crownGroup.visible = false;
-    this.cosmeticHatGroup.add(crownGroup);
-
-    // 4) Explorer Glasses ('glasses')
-    const glassesGroup = this.cosmeticHatMeshes.glasses;
-    const frameMat = new THREE.MeshStandardMaterial({
-      color: 0xb98238,
-      roughness: 0.32,
-      metalness: 0.68,
-    });
-    const lensMat = new THREE.MeshStandardMaterial({
-      color: 0x8be9ff,
-      emissive: 0x2a88aa,
-      emissiveIntensity: 0.28,
-      roughness: 0.08,
-      metalness: 0.2,
-      transparent: true,
-      opacity: 0.52,
-    });
-    const strapMat = new THREE.MeshStandardMaterial({ color: 0x5c371c, roughness: 0.85 });
-
-    for (const side of [-1, 1]) {
-      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.112, 0.018, 7, 16), frameMat);
-      ring.position.set(side * 0.195, 0.2, 0.26);
-      ring.rotation.y = side * 0.22;
-      glassesGroup.add(ring);
-
-      const lens = new THREE.Mesh(new THREE.CircleGeometry(0.1, 14), lensMat);
-      lens.position.set(side * 0.195, 0.2, 0.262);
-      lens.rotation.y = side * 0.22;
-      glassesGroup.add(lens);
-
-      const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, 0.24, 5), strapMat);
-      arm.rotation.x = Math.PI / 2;
-      arm.position.set(side * 0.295, 0.2, 0.14);
-      glassesGroup.add(arm);
-    }
-
-    const bridge = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.16, 6), frameMat);
-    bridge.rotation.z = Math.PI / 2;
-    bridge.position.set(0, 0.215, 0.275);
-    glassesGroup.add(bridge);
-
-    glassesGroup.visible = false;
-    this.cosmeticHatGroup.add(glassesGroup);
-  }
-
-  private buildLilyParasol(): void {
-    const stemMat = new THREE.MeshStandardMaterial({ color: 0x2e7d34, roughness: 0.72 });
-    const padMat = new THREE.MeshStandardMaterial({
-      color: 0x35ab4e,
-      roughness: 0.56,
-      metalness: 0.03,
-      side: THREE.DoubleSide,
-    });
-    const veinMat = new THREE.MeshStandardMaterial({ color: 0x8de27e, roughness: 0.6 });
-    const lotusMat = new THREE.MeshStandardMaterial({
-      color: 0xff8ec6,
-      emissive: 0x6b1844,
-      emissiveIntensity: 0.22,
-      roughness: 0.45,
-    });
-    const stamenMat = new THREE.MeshStandardMaterial({
-      color: 0xffdc58,
-      emissive: 0x885c00,
-      emissiveIntensity: 0.35,
-      roughness: 0.4,
-    });
-
-    this.lilyParasolGroup.position.set(0, 0.36, 0);
-
-    const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.034, 0.88, 6), stemMat);
-    stem.position.y = 0.42;
-    stem.castShadow = true;
-    this.lilyParasolGroup.add(stem);
-
-    // Wide notched lilypad canopy umbrella
-    const canopy = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.95, 1.06, 0.09, 18, 1, false, 0.28, Math.PI * 1.82),
-      padMat,
-    );
-    canopy.position.y = 0.86;
-    canopy.castShadow = true;
-    canopy.receiveShadow = true;
-    this.lilyParasolGroup.add(canopy);
-
-    // Radiating leaf veins across the lilypad canopy
-    for (let i = 0; i < 7; i++) {
-      const a = 0.52 + (i / 6) * (Math.PI * 1.56);
-      const vein = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.024, 0.86), veinMat);
-      vein.position.set(Math.sin(a) * 0.44, 0.905, Math.cos(a) * 0.44);
-      vein.rotation.y = a;
-      this.lilyParasolGroup.add(vein);
-    }
-
-    // Blooming pink lotus flower crown perched atop the lilypad
-    const lotusCenter = new THREE.Mesh(new THREE.SphereGeometry(0.085, 8, 6), stamenMat);
-    lotusCenter.position.set(0, 0.94, 0);
-    this.lilyParasolGroup.add(lotusCenter);
-
-    for (let i = 0; i < 6; i++) {
-      const a = (i / 6) * Math.PI * 2;
-      const petal = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.22, 4), lotusMat);
-      petal.scale.set(1, 1, 0.45);
-      petal.position.set(Math.sin(a) * 0.13, 0.97, Math.cos(a) * 0.13);
-      petal.rotation.order = 'YXZ';
-      petal.rotation.y = a;
-      petal.rotation.x = 0.65;
-      this.lilyParasolGroup.add(petal);
-    }
-
-    this.lilyParasolGroup.scale.setScalar(0.001);
-    this.lilyParasolGroup.visible = false;
-    this.topHeadGroup.add(this.lilyParasolGroup);
+    void this._tongueColorSaved;
   }
 
   getTongueMaxRange(): number {
@@ -1405,12 +2403,7 @@ export class FrogTowerPlayer {
 
   setCosmeticHat(hat: CosmeticHatId): void {
     this.currentHat = hat;
-    this.cosmeticHatMeshes.leaf.visible = hat === 'leaf';
-    this.cosmeticHatMeshes.mushroom.visible = hat === 'mushroom';
-    this.cosmeticHatMeshes.crown.visible = hat === 'crown';
-    this.cosmeticHatMeshes.glasses.visible = hat === 'glasses';
-    // Keep the classic acorn cap when 'none' or wearing face-mounted explorer 'glasses'
-    this.defaultAcornHatGroup.visible = hat === 'none' || hat === 'glasses';
+    this.v6.setHat(hat);
   }
 
   setCoolingShield(secondsRemaining: number): void {
@@ -1426,14 +2419,17 @@ export class FrogTowerPlayer {
         this.anchorPos.set(pos.x, pos.y, pos.z);
       }
       this.isTowerSplit = true;
+      this.anchorRing.visible = true;
+      this.anchorRing.position.set(pos.x, pos.y + 0.14, pos.z);
     } else {
       this.anchorPos = null;
       this.isTowerSplit = false;
+      this.anchorRing.visible = false;
     }
   }
 
   getCurrentHeight(): number {
-    return this.isSquashed || this.isTowerSplit ? SQUASH_HEIGHT : NORMAL_HEIGHT;
+    return this.isSquashed || this.isTowerSplit ? V6_SQUASH_HEIGHT : V6_NORMAL_HEIGHT;
   }
 
   getForwardVector(target: THREE.Vector3): THREE.Vector3 {
@@ -1441,21 +2437,12 @@ export class FrogTowerPlayer {
   }
 
   getMouthWorldPosition(target: THREE.Vector3): THREE.Vector3 {
-    const mouthY = this.anchorPos
-      ? 0.62
-      : this.isSquashed || this.isTowerSplit
-        ? 0.86
-        : 1.54;
-    target.set(0, mouthY * HERO_SCALE, 0.42 * HERO_SCALE);
-    target.applyAxisAngle(this._up, this.yaw);
-    target.add(this.position);
-    return target;
+    return this.v6.getMouthWorldPosition(target);
   }
 
   triggerSquashImpulse(impulse: number): void {
-    this.squashY.velocity += impulse;
-    if (impulse < -1) {
-      this.bottomLoadCompress = Math.min(0.14, this.bottomLoadCompress + Math.abs(impulse) * 0.022);
+    if (impulse < -0.8) {
+      this.v6.triggerLandSquash(THREE.MathUtils.clamp(Math.abs(impulse) * 0.22, 0.25, 1.0));
     }
   }
 
@@ -1467,393 +2454,97 @@ export class FrogTowerPlayer {
   fireTongue(target: Vec3Like, isGrappling: boolean): void {
     this.tongue.active = true;
     this.tongue.timer = 0;
-    this.tongue.duration = isGrappling ? 0.55 : 0.24;
+    this.tongue.duration = isGrappling ? 0.55 : 0.34;
     this.tongue.targetPos.set(target.x, target.y, target.z);
     this.tongue.isGrappling = isGrappling;
     if (isGrappling) {
       this.tongue.grappleAnchor.set(target.x, target.y, target.z);
       this.tongue.grappleTimer = 0.52;
     }
-    this.midWobbleZ.velocity += 2.6;
-    this.topWobbleZ.velocity -= 1.2;
+    this._targetVec.set(target.x, target.y, target.z);
+    this.v6.launchTongue(this._targetVec, this.tongue.duration);
   }
 
   updateVisuals(
     dt: number,
     elapsed: number,
     groundY: number,
-    nearestBugPos: Vec3Like | null,
+    _nearestBugPos: Vec3Like | null,
     inDarkCave: boolean,
-    lockedTargetPos: Vec3Like | null = null,
+    _lockedTargetPos: Vec3Like | null = null,
   ): void {
-    const safeDt = Math.max(dt, 0.008);
+    const safeDt = Math.min(Math.max(dt, 0.001), 0.05);
+
     this.root.position.copy(this.position);
     this.root.rotation.y = this.yaw;
 
-    const accX = (this.velocity.x - this.prevVelX) / safeDt;
-    const accZ = (this.velocity.z - this.prevVelZ) / safeDt;
-    this.prevVelX = this.velocity.x;
-    this.prevVelZ = this.velocity.z;
+    if (this.invulnTimer > 0) this.invulnTimer = Math.max(0, this.invulnTimer - safeDt);
+    if (this.hurtFlashTimer > 0) this.hurtFlashTimer = Math.max(0, this.hurtFlashTimer - safeDt);
 
-    let dYaw = this.yaw - this.prevYaw;
-    while (dYaw > Math.PI) dYaw -= Math.PI * 2;
-    while (dYaw < -Math.PI) dYaw += Math.PI * 2;
-    this.prevYaw = this.yaw;
-
-    const yawRate = THREE.MathUtils.clamp(dYaw / safeDt, -10, 10);
-    const cosY = Math.cos(-this.yaw);
-    const sinY = Math.sin(-this.yaw);
-    const localAccX = accX * cosY - accZ * sinY;
-    const localAccZ = accX * sinY + accZ * cosY;
-
-    const targetMidX = THREE.MathUtils.clamp(-localAccX * 0.0085 + yawRate * 0.015, -0.14, 0.14);
-    const targetMidZ = THREE.MathUtils.clamp(-localAccZ * 0.0085, -0.14, 0.14);
-    this.midWobbleX = stepSpring(this.midWobbleX, targetMidX, 125, 16.5, dt);
-    this.midWobbleZ = stepSpring(this.midWobbleZ, targetMidZ, 125, 16.5, dt);
-
-    const targetTopX = THREE.MathUtils.clamp(this.midWobbleX.offset * 1.25 - localAccX * 0.003, -0.22, 0.22);
-    const targetTopZ = THREE.MathUtils.clamp(this.midWobbleZ.offset * 1.25 - localAccZ * 0.003, -0.22, 0.22);
-    this.topWobbleX = stepSpring(this.topWobbleX, targetTopX, 92, 14.5, dt);
-    this.topWobbleZ = stepSpring(this.topWobbleZ, targetTopZ, 92, 14.5, dt);
-
-    const horizSpeed = Math.hypot(this.velocity.x, this.velocity.z);
-    const shouldHop = this.onGround && horizSpeed > 0.35 && !this.isSquashed;
-    this.hopBlend = THREE.MathUtils.damp(this.hopBlend, shouldHop ? 1 : 0, 10, dt);
-
-    if (this.onGround && horizSpeed > 0.2) {
-      const rate = this.isSquashed ? 4.8 : 4.2 + horizSpeed * 0.62;
-      this.walkCycle += rate * dt;
-    }
-
-    const cycleNorm = (((this.walkCycle % Math.PI) + Math.PI) % Math.PI) / Math.PI;
-    let hopY = 0;
-    let hopSquash = 0;
-    let hopPitch = 0;
-    if (this.hopBlend > 0.01) {
-      if (cycleNorm < 0.18) {
-        const t = cycleNorm / 0.18;
-        hopSquash = -0.075 * Math.sin(t * Math.PI) * this.hopBlend;
-        hopPitch = 0.065 * t * this.hopBlend;
-      } else if (cycleNorm < 0.84) {
-        const t = ((cycleNorm - 0.18) / 0.66) * Math.PI;
-        hopY = Math.pow(Math.max(0, Math.sin(t)), 0.75) * 0.34 * this.hopBlend;
-        hopSquash = 0.055 * Math.sin(t) * this.hopBlend;
-        hopPitch = Math.cos(t) * 0.07 * this.hopBlend;
-      } else {
-        const t = (cycleNorm - 0.84) / 0.16;
-        hopSquash = -0.09 * Math.sin(t * Math.PI) * this.hopBlend;
-        hopPitch = -0.035 * Math.sin(t * Math.PI) * this.hopBlend;
-      }
-    }
-
-    const idle = this.onGround && horizSpeed < 0.35;
-    this.breathBlend = THREE.MathUtils.damp(this.breathBlend, idle ? 1 : 0, 5, dt);
-    const breath = Math.sin(elapsed * 2.2) * 0.025 * this.breathBlend;
-
-    const targetLeanX = THREE.MathUtils.clamp((this.midWobbleZ.offset + this.topWobbleZ.offset * 0.45) * 0.42, -0.11, 0.11);
-    const targetLeanZ = THREE.MathUtils.clamp(-(this.midWobbleX.offset + this.topWobbleX.offset * 0.45) * 0.42, -0.11, 0.11);
-    this.bottomLeanX = THREE.MathUtils.damp(this.bottomLeanX, targetLeanX, 11, dt);
-    this.bottomLeanZ = THREE.MathUtils.damp(this.bottomLeanZ, targetLeanZ, 11, dt);
-
-    const targetLoad = Math.min(
-      0.065,
-      (Math.abs(this.midWobbleX.offset) + Math.abs(this.midWobbleZ.offset)) * 0.22,
-    );
-    this.bottomLoadCompress = THREE.MathUtils.damp(this.bottomLoadCompress, targetLoad, 9, dt);
-
-    const isAnchored = this.anchorPos !== null;
-    const isMiniCrawl = this.isSquashed || (this.isTowerSplit && !isAnchored);
-
-    // Handle bottom-frog pressure-plate anchoring (Chapter 3 split mechanic)
-    if (isAnchored && this.anchorPos) {
-      if (!this.bottomDetached) {
-        this.anchorHost.add(this.bottomFrog);
-        this.bottomDetached = true;
-      }
-      this.anchorHost.visible = true;
-      this.anchorHost.position.copy(this.anchorPos);
-      this.anchorShadow.visible = true;
-      this.anchorShadow.position.set(this.anchorPos.x, this.anchorPos.y + 0.025, this.anchorPos.z);
-    } else if (this.bottomDetached) {
-      this.towerPivot.add(this.bottomFrog);
-      this.bottomFrog.scale.set(1, 1, 1);
-      this.anchorHost.visible = false;
-      this.anchorShadow.visible = false;
-      this.bottomDetached = false;
-    }
-
-    const targetSquash = isMiniCrawl ? (this.isTowerSplit ? 0.46 : 0.52) : this.isGliding ? 1.06 : 1;
-    this.squashY = stepSpring(this.squashY, targetSquash, 180, 16, dt);
-
-    const sy = THREE.MathUtils.clamp(
-      this.squashY.offset + breath + hopSquash - this.bottomLoadCompress * 0.45,
-      0.42,
-      1.38,
-    );
-    const sxz = 1 / Math.sqrt(sy);
-    this.towerPivot.scale.set(sxz, sy, sxz);
-
-    const crawlBob = isMiniCrawl && horizSpeed > 0.2 ? Math.abs(Math.sin(this.walkCycle)) * 0.05 : 0;
-    if (isAnchored) {
-      const seatBreath = Math.sin(elapsed * 2.4) * 0.025;
-      this.bottomFrog.position.set(0, 0, 0);
-      this.bottomFrog.scale.set(1.06, 0.92 + seatBreath, 1.06);
-      this.bottomFrog.rotation.set(0, 0, 0);
-    } else {
-      this.bottomFrog.position.set(0, hopY + crawlBob - this.bottomLoadCompress * 0.22, 0);
-      this.bottomFrog.rotation.x = THREE.MathUtils.clamp(this.bottomLeanX + hopPitch, -0.125, 0.125);
-      this.bottomFrog.rotation.z = THREE.MathUtils.clamp(this.bottomLeanZ, -0.11, 0.11);
-    }
-
-    // Independent eye blinks
-    const blinkDur = 0.12;
-    for (let i = 0; i < 3; i++) {
-      let eyeScaleY = 1;
-      if (this.blinkProg[i] >= 0) {
-        this.blinkProg[i] += dt;
-        if (this.blinkProg[i] >= blinkDur) {
-          this.blinkProg[i] = -1;
-          this.blinkWait[i] = 3 + Math.random() * 2;
-        } else {
-          const p = this.blinkProg[i] / blinkDur;
-          eyeScaleY = 1 - 0.88 * Math.sin(p * Math.PI);
-        }
-      } else {
-        this.blinkWait[i] -= dt;
-        if (this.blinkWait[i] <= 0) {
-          this.blinkProg[i] = 0;
-        }
-      }
-      for (const eye of this.frogEyeGroups[i]) {
-        eye.scale.y = eyeScaleY;
-      }
-    }
-
-    const midMag = Math.hypot(this.midWobbleX.offset, this.midWobbleZ.offset);
-    const midLift = Math.min(0.025, midMag * 0.145);
-    const baseMidY = isAnchored ? 0.04 : isMiniCrawl ? 0.74 : 1.08;
-    this.middleFrog.position.x = this.midWobbleX.offset * 0.38;
-    this.middleFrog.position.z = this.midWobbleZ.offset * 0.38;
-    this.middleFrog.position.y =
-      baseMidY + midLift + hopY * 1.06 + crawlBob + breath * 0.35 - this.bottomLoadCompress * 0.25;
-    this.middleFrog.rotation.z = -this.midWobbleX.offset * 0.48;
-    this.middleFrog.rotation.x = this.midWobbleZ.offset * 0.48 + hopPitch * 0.5;
-
-    // Bottom frog hind-leg jump kick & landing tuck
-    const airborneKick = isAnchored
-      ? -0.18
-      : !this.onGround
-        ? THREE.MathUtils.clamp(this.velocity.y * 0.06, -0.32, 0.55)
-        : Math.sin(this.walkCycle) * 0.14 * this.hopBlend;
-    for (let i = 0; i < this.bottomThighs.length; i++) {
-      this.bottomThighs[i].rotation.x = THREE.MathUtils.damp(
-        this.bottomThighs[i].rotation.x,
-        airborneKick,
-        12,
-        dt,
-      );
-    }
-
-    this.scarfTailPivot.rotation.z = 0.06 + Math.sin(elapsed * 4.5 + this.walkCycle) * 0.1 - this.midWobbleX.offset * 0.45;
-    this.scarfTailPivot.rotation.x = -0.05 - horizSpeed * 0.028 + Math.cos(elapsed * 3.8) * 0.04;
-
-    // Spring-damped pendulum inertia for the brass lantern
-    const targetLanternZ = THREE.MathUtils.clamp(
-      Math.sin(elapsed * 3.2 + this.walkCycle * 0.7) * 0.08 + this.midWobbleX.offset * 1.15,
-      -0.48,
-      0.48,
-    );
-    const targetLanternX = THREE.MathUtils.clamp(
-      -this.midWobbleZ.offset * 1.15 - (this.onGround ? 0 : THREE.MathUtils.clamp(this.velocity.y * 0.018, -0.25, 0.25)),
-      -0.48,
-      0.48,
-    );
-    this.lanternSwingZ = stepSpring(this.lanternSwingZ, targetLanternZ, 95, 10.5, dt);
-    this.lanternSwingX = stepSpring(this.lanternSwingX, targetLanternX, 95, 10.5, dt);
-    this.lanternSwingGroup.rotation.z = this.lanternSwingZ.offset;
-    this.lanternSwingGroup.rotation.x = this.lanternSwingX.offset;
-
-    const targetHug = this.topFrogHugging ? 1 : 0;
-    this.hugBlend = THREE.MathUtils.damp(this.hugBlend, targetHug, 8, dt);
-    const topMag = Math.hypot(this.topWobbleX.offset, this.topWobbleZ.offset);
-    const topLift = Math.min(0.028, topMag * 0.1);
-    this.topFrog.position.x = this.topWobbleX.offset * 0.62 * (1 - this.hugBlend * 0.6);
-    this.topFrog.position.z =
-      this.topWobbleZ.offset * 0.62 * (1 - this.hugBlend * 0.6) +
-      this.hugBlend * 0.05 +
-      (this.isTowerSplit && !isAnchored ? 0.12 : 0);
-    const baseTopY = isAnchored ? 0.84 : isMiniCrawl ? 1.28 : 1.88;
-    this.topFrog.position.y =
-      baseTopY - this.hugBlend * 0.05 + topLift + hopY * 1.12 + crawlBob + breath * 0.5 - this.bottomLoadCompress * 0.28;
-    this.topFrog.rotation.z =
-      -this.topWobbleX.offset * 0.58 + (this.topFrogHugging ? Math.sin(elapsed * 22) * 0.035 : 0);
-    this.topFrog.rotation.x = this.topWobbleZ.offset * 0.58 + this.hugBlend * 0.16 + hopPitch * 0.35;
-
-    // Springy leaf parachute OR unlocked Lilypad Parasol unfurl during glide
-    const usingLilyParasol = this.isGliding && this.abilities.lilyGlide;
-    const usingLeafChute = this.isGliding && !this.abilities.lilyGlide;
-
-    this.chuteSpring = stepSpring(this.chuteSpring, usingLeafChute ? 1 : 0, 165, 13.5, dt);
-    this.glideUnfurl = THREE.MathUtils.clamp(this.chuteSpring.offset, 0, 1.22);
-    const flutter = usingLeafChute ? Math.sin(elapsed * 14) * 0.035 : 0;
-    const chuteScale = 0.86 + this.glideUnfurl * 1.06 + flutter;
-    this.leafParachute.scale.set(chuteScale, 0.86 + this.glideUnfurl * 0.25, chuteScale);
-    if (usingLeafChute) {
-      this.leafParachute.rotation.y += 1.65 * dt;
-    }
-    this.leafParachute.rotation.z = THREE.MathUtils.damp(
-      this.leafParachute.rotation.z,
-      usingLeafChute ? Math.sin(elapsed * 5.2) * 0.12 - this.midWobbleX.offset * 0.45 : 0,
-      8,
-      dt,
-    );
-    this.leafParachute.rotation.x = THREE.MathUtils.damp(
-      this.leafParachute.rotation.x,
-      usingLeafChute ? Math.cos(elapsed * 4.3) * 0.09 + this.midWobbleZ.offset * 0.35 : 0,
-      8,
-      dt,
-    );
-
-    this.lilyParasolSpring = stepSpring(this.lilyParasolSpring, usingLilyParasol ? 1 : 0, 175, 14, dt);
-    const parasolOpen = THREE.MathUtils.clamp(this.lilyParasolSpring.offset, 0, 1.18);
-    if (parasolOpen > 0.02 || usingLilyParasol) {
-      this.lilyParasolGroup.visible = true;
-      const pFlutter = usingLilyParasol ? Math.sin(elapsed * 11) * 0.03 : 0;
-      const pScale = Math.max(0.01, parasolOpen * 1.02 + pFlutter);
-      this.lilyParasolGroup.scale.set(pScale, Math.max(0.01, parasolOpen), pScale);
-      if (usingLilyParasol) {
-        this.lilyParasolGroup.rotation.y += 0.9 * dt;
-      }
-      this.lilyParasolGroup.rotation.z = THREE.MathUtils.damp(
-        this.lilyParasolGroup.rotation.z,
-        usingLilyParasol ? Math.sin(elapsed * 4.6) * 0.11 - this.midWobbleX.offset * 0.35 : 0,
-        8,
-        dt,
-      );
-      this.lilyParasolGroup.rotation.x = THREE.MathUtils.damp(
-        this.lilyParasolGroup.rotation.x,
-        usingLilyParasol ? Math.cos(elapsed * 3.8) * 0.08 + this.midWobbleZ.offset * 0.28 : 0,
-        8,
-        dt,
-      );
-    } else {
-      this.lilyParasolGroup.visible = false;
-    }
-
-    // Top frog looks toward locked tongue target, nearest glowing bug, or scans curiously when idle
-    const lookPos = lockedTargetPos ?? nearestBugPos;
-    let lookTarget = 0;
-    let headTiltTarget = 0;
-    if (lookPos) {
-      const bx = lookPos.x - this.position.x;
-      const bz = lookPos.z - this.position.z;
-      const dist = Math.hypot(bx, bz);
-      if (dist < 16 && dist > 0.5) {
-        let rel = Math.atan2(bx, bz) - this.yaw;
-        while (rel > Math.PI) rel -= Math.PI * 2;
-        while (rel < -Math.PI) rel += Math.PI * 2;
-        lookTarget = THREE.MathUtils.clamp(rel, -1.25, 1.25);
-        headTiltTarget = THREE.MathUtils.clamp(rel * 0.14, -0.14, 0.14);
-      }
-    } else if (idle) {
-      lookTarget = Math.sin(elapsed * 0.72) * 0.24 * this.breathBlend;
-      headTiltTarget = Math.sin(elapsed * 1.05 + 0.6) * 0.11 * this.breathBlend;
-    }
-    this.topHeadLookYaw = THREE.MathUtils.damp(this.topHeadLookYaw, lookTarget, 7, dt);
-    this.topHeadTiltZ = THREE.MathUtils.damp(this.topHeadTiltZ, headTiltTarget, 6, dt);
-    this.topHeadGroup.rotation.y = this.topHeadLookYaw;
-    this.topHeadGroup.rotation.z = this.topHeadTiltZ;
-
-    // Lantern glow & flicker
-    const baseIntensity = inDarkCave ? 14 : 4.6;
-    const flicker = Math.sin(elapsed * 8.6) * 0.35 + Math.cos(elapsed * 13.4) * 0.18;
-    this.lanternLight.intensity = baseIntensity + flicker;
-    this.lanternLight.distance = inDarkCave ? 28 : 17;
-    this.lanternMesh.rotation.y = elapsed * 1.3;
-    this.lanternHalo.scale.setScalar(1 + Math.sin(elapsed * 7.2) * 0.08);
-
-    // Chapter 4 water-cool shield aura animation
-    if (this.coolingShieldRemaining > 0) {
-      this.coolingAuraGroup.visible = true;
-      const lowWarn = this.coolingShieldRemaining < 3.0;
-      const pulseSpeed = lowWarn ? 12.0 : 3.4;
-      const pulse = 0.5 + 0.5 * Math.sin(elapsed * pulseSpeed);
-      const fade = Math.min(1, this.coolingShieldRemaining / 1.2);
-
-      this.coolingRingMain.rotation.z = elapsed * 1.8;
-      this.coolingRingMain.position.y = 0.42 + Math.sin(elapsed * 3.0) * 0.07;
-      this.coolingRingMain.scale.setScalar(1 + pulse * 0.055);
-      (this.coolingRingMain.material as THREE.MeshBasicMaterial).opacity =
-        (lowWarn ? 0.3 + pulse * 0.52 : 0.68) * fade;
-
-      this.coolingRingSecondary.rotation.z = -elapsed * 2.3;
-      this.coolingRingSecondary.position.y = 1.08 + Math.cos(elapsed * 2.6) * 0.09;
-      (this.coolingRingSecondary.material as THREE.MeshBasicMaterial).opacity =
-        (lowWarn ? 0.2 + pulse * 0.35 : 0.44) * fade;
-
-      for (let i = 0; i < this.coolingDroplets.length; i++) {
-        const angle = elapsed * 2.2 + (i / this.coolingDroplets.length) * Math.PI * 2;
-        const rad = 0.92 + Math.sin(elapsed * 3.5 + i) * 0.08;
-        this.coolingDroplets[i].position.set(
-          Math.cos(angle) * rad,
-          0.65 + Math.sin(elapsed * 3.2 + i * 1.4) * 0.42,
-          Math.sin(angle) * rad,
-        );
-      }
-    } else if (this.coolingAuraGroup.visible) {
-      this.coolingAuraGroup.visible = false;
-    }
-
-    // Invulnerability & hurt white flash
-    if (this.invulnTimer > 0) {
-      this.invulnTimer = Math.max(0, this.invulnTimer - dt);
-    }
-    if (this.hurtFlashTimer > 0) {
-      this.hurtFlashTimer = Math.max(0, this.hurtFlashTimer - dt);
-      const em = this.hurtFlashTimer > 0 ? 0.85 : 0;
-      for (const m of this.frogBodyMats) {
-        m.emissive.setHex(0xffffff);
-        m.emissiveIntensity = em;
-      }
-    } else {
-      for (const m of this.frogBodyMats) {
-        m.emissiveIntensity = 0;
-      }
-    }
-
-    // Grounded contact shadow
-    const heightAboveGround = Math.max(0, this.position.y - groundY + hopY);
-    this.contactShadow.position.set(this.position.x, groundY + 0.025, this.position.z);
-    this.contactShadow.scale.setScalar(Math.max(0.35, 1 - heightAboveGround * 0.1));
-
-    // Tongue beam animation
     if (this.tongue.active) {
-      this.tongue.timer += dt;
+      this.tongue.timer += safeDt;
       if (this.tongue.timer >= this.tongue.duration) {
         this.tongue.active = false;
-        this.tongue.isGrappling = false;
-        this.tongueMesh.visible = false;
-        this.tongueTip.visible = false;
-      } else {
-        const progress = this.tongue.timer / this.tongue.duration;
-        const ext = this.tongue.isGrappling
-          ? Math.min(1, progress * 5)
-          : progress < 0.45
-            ? progress / 0.45
-            : 1 - (progress - 0.45) / 0.55;
-        this.getMouthWorldPosition(this._mouthWorld);
-        this._dir.subVectors(this.tongue.targetPos, this._mouthWorld);
-        const totalDist = this._dir.length();
-        const curLen = Math.max(0.15, totalDist * ext);
-        this._dir.normalize();
-        this._midPoint.copy(this._mouthWorld).addScaledVector(this._dir, curLen * 0.5);
-        this.tongueMesh.position.copy(this._midPoint);
-        this.tongueMesh.scale.set(1, curLen, 1);
-        this.tongueMesh.quaternion.setFromUnitVectors(this._up, this._dir);
-        this.tongueMesh.visible = true;
-        this.tongueTip.position.copy(this._mouthWorld).addScaledVector(this._dir, curLen);
-        this.tongueTip.visible = true;
       }
     }
+    if (this.tongue.isGrappling) {
+      this.tongue.grappleTimer = Math.max(0, this.tongue.grappleTimer - safeDt);
+      if (this.tongue.grappleTimer <= 0) {
+        this.tongue.isGrappling = false;
+      }
+    }
+
+    const horizSpeed = Math.hypot(this.velocity.x, this.velocity.z);
+    if (this.onGround && horizSpeed > 0.35 && !this.isSquashed) {
+      this.walkCycle += safeDt * Math.min(horizSpeed * 1.4, 12);
+    }
+
+    // Drive squash compression smoothly on the V6 root
+    const targetSy = this.isSquashed ? 0.56 : this.isTowerSplit ? 0.72 : 1.0;
+    const targetSxz = 1 / Math.sqrt(targetSy);
+    const k = 1 - Math.exp(-14 * safeDt);
+    this.v6.root.scale.x = THREE.MathUtils.lerp(this.v6.root.scale.x, targetSxz, k);
+    this.v6.root.scale.y = THREE.MathUtils.lerp(this.v6.root.scale.y, targetSy, k);
+    this.v6.root.scale.z = THREE.MathUtils.lerp(this.v6.root.scale.z, targetSxz, k);
+
+    // Subtle invulnerability blink
+    this.v6.root.visible =
+      this.invulnTimer <= 0 || Math.floor(elapsed * 18) % 2 === 0;
+
+    // Drive V6 procedural kinematics, blinking, lantern flicker, jaw & tongue
+    this.v6.setCaveMode(inDarkCave);
+    this.v6.setGliding(this.isGliding);
+    this.v6.update(safeDt, {
+      horizontalSpeed: horizSpeed,
+      verticalVelocity: this.velocity.y,
+      isGrounded: this.onGround,
+      isGliding: this.isGliding,
+    });
+
+    // Update contact shadow anchored cleanly to terrain/platform below frog
+    const heightAboveGround = Math.max(0, this.position.y - groundY);
+    const shadowScale = Math.max(0.32, 1.0 - heightAboveGround * 0.08);
+    this.contactShadow.position.set(this.position.x, groundY + 0.04, this.position.z);
+    this.contactShadow.scale.setScalar(shadowScale);
+    (this.contactShadow.material as THREE.MeshBasicMaterial).opacity = Math.max(
+      0.08,
+      0.36 - heightAboveGround * 0.045,
+    );
+
+    // Cooling aura pulse
+    if (this.coolingAuraGroup.visible) {
+      this.coolingRingMain.rotation.z = elapsed * 2.1;
+      const pulse = 1 + Math.sin(elapsed * 4.5) * 0.06;
+      this.coolingRingMain.scale.setScalar(pulse);
+    }
+
+    // Anchor marker pulse
+    if (this.anchorRing.visible && this.anchorPos) {
+      this.anchorRing.position.set(this.anchorPos.x, this.anchorPos.y + 0.14, this.anchorPos.z);
+      this.anchorRing.scale.setScalar(1 + Math.sin(elapsed * 5.0) * 0.08);
+    }
+
+    void this._up;
   }
 }
+

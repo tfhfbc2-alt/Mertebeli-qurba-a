@@ -1,8 +1,1847 @@
 import * as THREE from 'three';
+
+// ============================================================================
+// Üçmərtəbəli Qurbağalar: Meşənin Son Qığılcımı — V6 NPC Cast & Manager Module
+// 100% Standalone Three.js + TypeScript module (zero external dependencies)
+// ============================================================================
+
+export type NpcType = 'sage' | 'racer' | 'explorer' | 'mushroom';
+export type NpcAnimVariant = 'auto' | 'anim1' | 'anim2';
+
+export interface BodyStation {
+  y: number;
+  rx: number;
+  rzFront: number;
+  rzBack: number;
+  centerZ?: number;
+}
+
+export interface HatSeatSolution {
+  yHat: number;
+  zHat: number;
+  tiltX: number;
+  frontBrimY: number;
+  eyeClearance: number;
+  embedDepth: number;
+  crownRadius: number;
+}
+
+export interface NpcMetrics {
+  type: NpcType;
+  groundMinY: number;
+  eyeTopY: number;
+  hatSolution?: HatSeatSolution;
+  glassesClearance?: number;
+}
+
+export interface NpcSpawnConfig {
+  type: NpcType;
+  position?: THREE.Vector3 | [number, number, number];
+  rotationY?: number;
+  name?: string;
+  dialogue?: string[];
+  interactRadius?: number;
+  initialAnim?: NpcAnimVariant;
+  phaseOffset?: number;
+  maxAnisotropy?: number;
+}
+
+// ----------------------------------------------------------------------------
+// Internal Procedural Math: FrogBodyProfile, Bishop-Frame Limbs & Forward Paws
+// ----------------------------------------------------------------------------
+
+interface SectionMetrics {
+  rx: number;
+  rzFront: number;
+  rzBack: number;
+  rz: number;
+  centerZ: number;
+}
+
+class FrogBodyProfile {
+  public readonly stations: BodyStation[];
+  public readonly topY: number;
+  public readonly dorsalRidge: number;
+
+  constructor(stations: BodyStation[], dorsalRidge = 0) {
+    this.stations = stations.slice().sort((a, b) => a.y - b.y);
+    this.topY = this.stations[this.stations.length - 1].y;
+    this.dorsalRidge = dorsalRidge;
+  }
+
+  public getSectionMetrics(y: number): SectionMetrics {
+    const clamped = THREE.MathUtils.clamp(y, 0, this.topY);
+    const st = this.stations;
+    let i = 0;
+    while (i < st.length - 2 && clamped > st[i + 1].y) i++;
+    const a = st[i];
+    const b = st[i + 1];
+    const span = Math.max(1e-5, b.y - a.y);
+    const t = THREE.MathUtils.clamp((clamped - a.y) / span, 0, 1);
+    const s = t * t * (3 - 2 * t);
+    const rx = THREE.MathUtils.lerp(a.rx, b.rx, s);
+    const rzFront = THREE.MathUtils.lerp(a.rzFront, b.rzFront, s);
+    const rzBack = THREE.MathUtils.lerp(a.rzBack, b.rzBack, s);
+    const centerZ = THREE.MathUtils.lerp(a.centerZ ?? 0, b.centerZ ?? 0, s);
+    return { rx, rzFront, rzBack, rz: (rzFront + rzBack) * 0.5, centerZ };
+  }
+
+  public samplePointRaw(y: number, theta: number, out = new THREE.Vector3()): THREE.Vector3 {
+    const m = this.getSectionMetrics(y);
+    const st = Math.sin(theta);
+    const ct = Math.cos(theta);
+    const rzSide = m.rzBack + (m.rzFront - m.rzBack) * (0.5 + 0.5 * ct);
+    const x = m.rx * st;
+    let z = m.centerZ + rzSide * ct;
+
+    if (this.dorsalRidge > 0 && ct < -0.2) {
+      const yn = y / this.topY;
+      const vMask = Math.sin(THREE.MathUtils.clamp((yn - 0.12) / 0.78, 0, 1) * Math.PI);
+      const backMask = Math.pow((-ct - 0.2) / 0.8, 1.35);
+      const absS = Math.abs(st);
+      const twinLobe = Math.exp(-Math.pow((absS - 0.34) / 0.22, 2));
+      const groove = -0.58 * Math.exp(-Math.pow(absS / 0.16, 2));
+      z -= (twinLobe + groove) * this.dorsalRidge * vMask * backMask;
+    }
+
+    return out.set(x, y, z);
+  }
+
+  public sampleNormal(y: number, theta: number, out = new THREE.Vector3()): THREE.Vector3 {
+    const epsY = 0.012;
+    const epsT = 0.025;
+    const pT1 = this.samplePointRaw(y, theta - epsT);
+    const pT2 = this.samplePointRaw(y, theta + epsT);
+    const pY1 = this.samplePointRaw(Math.max(0.002, y - epsY), theta);
+    const pY2 = this.samplePointRaw(Math.min(this.topY - 0.002, y + epsY), theta);
+    out.crossVectors(pT2.sub(pT1), pY2.sub(pY1));
+    if (out.lengthSq() < 1e-8) {
+      return out.set(Math.sin(theta), y > this.topY * 0.5 ? 1 : -1, Math.cos(theta)).normalize();
+    }
+    return out.normalize();
+  }
+
+  public sampleAtYAngle(y: number, theta: number, normalOffset = 0, out = new THREE.Vector3()): THREE.Vector3 {
+    this.samplePointRaw(y, theta, out);
+    if (normalOffset !== 0) {
+      out.addScaledVector(this.sampleNormal(y, theta), normalOffset);
+    }
+    return out;
+  }
+
+  public createGeometry(radialSegs = 26, heightSegs = 16): THREE.BufferGeometry {
+    const positions: number[] = [];
+    const uvs: number[] = [];
+    const indices: number[] = [];
+
+    for (let iy = 0; iy <= heightSegs; iy++) {
+      const v = iy / heightSegs;
+      const yNorm = 0.5 - 0.5 * Math.cos(v * Math.PI);
+      const y = yNorm * this.topY;
+      for (let ix = 0; ix <= radialSegs; ix++) {
+        const u = ix / radialSegs;
+        const theta = u * Math.PI * 2;
+        const p = this.samplePointRaw(y, theta);
+        if (iy === 0 || iy === heightSegs) {
+          p.set(0, y, this.getSectionMetrics(y).centerZ);
+        }
+        positions.push(p.x, p.y, p.z);
+        uvs.push(u, yNorm);
+      }
+    }
+
+    const stride = radialSegs + 1;
+    for (let iy = 0; iy < heightSegs; iy++) {
+      for (let ix = 0; ix < radialSegs; ix++) {
+        const a = iy * stride + ix;
+        const b = a + 1;
+        const c = a + stride;
+        const d = c + 1;
+        indices.push(a, b, d, a, d, c);
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    return geo;
+  }
+}
+
+function createContinuousLimbGeo(
+  points: THREE.Vector3[],
+  radiusFn: (u: number) => number,
+  tubularSegs = 22,
+  radialSegs = 12,
+  squashXFn?: (u: number) => number,
+  minLocalY?: number
+): THREE.BufferGeometry {
+  const curve = new THREE.CatmullRomCurve3(points, false, 'centripetal', 0.5);
+  const ts: THREE.Vector3[] = [];
+  const ns: THREE.Vector3[] = [];
+  const bs: THREE.Vector3[] = [];
+
+  for (let i = 0; i <= tubularSegs; i++) {
+    ts.push(curve.getTangent(i / tubularSegs).normalize());
+  }
+
+  const ref = Math.abs(ts[0].y) < 0.88 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+  let n = new THREE.Vector3().crossVectors(ts[0], ref).normalize();
+  let b = new THREE.Vector3().crossVectors(ts[0], n).normalize();
+  ns.push(n.clone());
+  bs.push(b.clone());
+
+  const q = new THREE.Quaternion();
+  for (let i = 1; i <= tubularSegs; i++) {
+    q.setFromUnitVectors(ts[i - 1], ts[i]);
+    n = n.clone().applyQuaternion(q);
+    n.addScaledVector(ts[i], -n.dot(ts[i])).normalize();
+    b = new THREE.Vector3().crossVectors(ts[i], n).normalize();
+    ns.push(n);
+    bs.push(b);
+  }
+
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  const capRings = 4;
+  const totalRings = tubularSegs + 1 + capRings * 2;
+
+  const pushRing = (
+    center: THREE.Vector3,
+    N: THREE.Vector3,
+    B: THREE.Vector3,
+    rx: number,
+    ry: number,
+    vCoord: number
+  ) => {
+    for (let j = 0; j <= radialSegs; j++) {
+      const u = j / radialSegs;
+      const phi = u * Math.PI * 2;
+      const cp = Math.cos(phi);
+      const sp = Math.sin(phi);
+      const vx = center.x + N.x * (cp * rx) + B.x * (sp * ry);
+      let vy = center.y + N.y * (cp * rx) + B.y * (sp * ry);
+      const vz = center.z + N.z * (cp * rx) + B.z * (sp * ry);
+      if (minLocalY !== undefined && vy < minLocalY) vy = minLocalY;
+      positions.push(vx, vy, vz);
+      uvs.push(u, vCoord);
+    }
+  };
+
+  const pStart = curve.getPoint(0);
+  const rStart = radiusFn(0);
+  const sStart = squashXFn ? squashXFn(0) : 1.0;
+  for (let c = capRings; c >= 1; c--) {
+    const ang = (c / capRings) * (Math.PI * 0.5);
+    const scale = Math.max(0, Math.cos(ang));
+    const ctr = pStart.clone().addScaledVector(ts[0], -Math.sin(ang) * rStart * 0.85);
+    pushRing(ctr, ns[0], bs[0], rStart * scale * sStart, rStart * scale, 0);
+  }
+
+  for (let i = 0; i <= tubularSegs; i++) {
+    const u = i / tubularSegs;
+    const r = radiusFn(u);
+    const sx = squashXFn ? squashXFn(u) : 1.0;
+    pushRing(curve.getPoint(u), ns[i], bs[i], r * sx, r, u);
+  }
+
+  const pEnd = curve.getPoint(1);
+  const rEnd = radiusFn(1);
+  const sEnd = squashXFn ? squashXFn(1) : 1.0;
+  for (let c = 1; c <= capRings; c++) {
+    const ang = (c / capRings) * (Math.PI * 0.5);
+    const scale = Math.max(0, Math.cos(ang));
+    const ctr = pEnd.clone().addScaledVector(ts[tubularSegs], Math.sin(ang) * rEnd * 0.85);
+    pushRing(ctr, ns[tubularSegs], bs[tubularSegs], rEnd * scale * sEnd, rEnd * scale, 1);
+  }
+
+  const stride = radialSegs + 1;
+  for (let i = 0; i < totalRings - 1; i++) {
+    for (let j = 0; j < radialSegs; j++) {
+      const a = i * stride + j;
+      const bIdx = (i + 1) * stride + j;
+      indices.push(a, a + 1, bIdx + 1, a, bIdx + 1, bIdx);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** Unified 3-toe webbed paw facing forward (+Z) with sole exactly at y = 0.000. */
+function createUnifiedWebbedPawGeo(scale = 1.0): THREE.BufferGeometry {
+  const shape = new THREE.Shape();
+  shape.moveTo(-0.072, -0.058);
+  shape.quadraticCurveTo(-0.112, 0.012, -0.142, 0.088);
+  shape.quadraticCurveTo(-0.194, 0.142, -0.162, 0.218);
+  shape.quadraticCurveTo(-0.132, 0.258, -0.092, 0.222);
+  shape.quadraticCurveTo(-0.064, 0.148, -0.042, 0.172);
+  shape.quadraticCurveTo(-0.036, 0.278, 0, 0.300);
+  shape.quadraticCurveTo(0.036, 0.278, 0.042, 0.172);
+  shape.quadraticCurveTo(0.064, 0.148, 0.092, 0.222);
+  shape.quadraticCurveTo(0.132, 0.258, 0.162, 0.218);
+  shape.quadraticCurveTo(0.194, 0.142, 0.142, 0.088);
+  shape.quadraticCurveTo(0.112, 0.012, 0.072, -0.058);
+  shape.quadraticCurveTo(0, -0.112, -0.072, -0.058);
+
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: 0.030,
+    bevelEnabled: true,
+    bevelThickness: 0.015,
+    bevelSize: 0.013,
+    bevelSegments: 3,
+    curveSegments: 8,
+  });
+  // +PI/2 maps +Y toes -> +Z (forward) and -Y heel -> -Z (under wrist/ankle)
+  geo.rotateX(Math.PI / 2);
+  geo.scale(scale, scale, scale);
+  geo.computeBoundingBox();
+  const minY = geo.boundingBox ? geo.boundingBox.min.y : 0;
+  geo.translate(0, -minY, 0);
+  geo.computeBoundingBox();
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function solveHatSeat(
+  profile: FrogBodyProfile,
+  eyeTopY: number,
+  brimRadius: number,
+  tiltAbsRad: number,
+  desiredEmbed = 0.050
+): HatSeatSolution {
+  const embedDepth = THREE.MathUtils.clamp(desiredEmbed, 0.035, 0.065);
+  const sinTilt = Math.sin(Math.abs(tiltAbsRad));
+  const minYHatForEyes = eyeTopY + 0.012 - brimRadius * sinTilt;
+  const targetYHat = profile.topY - embedDepth - 0.016;
+  const yHat = Math.max(targetYHat, minYHatForEyes);
+  const actualEmbed = THREE.MathUtils.clamp(profile.topY - yHat, 0.035, 0.065);
+  const sec = profile.getSectionMetrics(Math.min(profile.topY - 0.01, yHat));
+  const crownRadius = Math.max(sec.rx, sec.rz);
+  const zHat = sec.centerZ - 0.038;
+  const frontBrimY = yHat + brimRadius * sinTilt;
+  return {
+    yHat,
+    zHat,
+    tiltX: -Math.abs(tiltAbsRad),
+    frontBrimY,
+    eyeClearance: frontBrimY - eyeTopY,
+    embedDepth: actualEmbed,
+    crownRadius,
+  };
+}
+
+function enforceGroundContact(root: THREE.Object3D): number {
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(root);
+  if (Number.isFinite(box.min.y) && Math.abs(box.min.y) > 1e-6) {
+    root.position.y -= box.min.y;
+    root.updateMatrixWorld(true);
+  }
+  return new THREE.Box3().setFromObject(root).min.y;
+}
+
+// ----------------------------------------------------------------------------
+// Internal Painterly CanvasTextures & Warm Fresnel Rim Material (Zero Outlines)
+// ----------------------------------------------------------------------------
+
+function makeRng(seed: number): () => number {
+  let s = seed % 2147483647;
+  if (s <= 0) s += 2147483646;
+  return () => {
+    s = (s * 16807) % 2147483647;
+    return (s - 1) / 2147483646;
+  };
+}
+
+function createCanvas2D(w: number, h: number): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  return ctx ? { canvas, ctx } : null;
+}
+
+function finalizeTexture(canvas: HTMLCanvasElement, maxAniso = 4): THREE.CanvasTexture {
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.anisotropy = maxAniso;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createPainterlyFrogSkin(
+  cfg: {
+    topHex: string;
+    midHex: string;
+    bellyHex: string;
+    spotHex: string;
+    stripeHex: string;
+    seed: number;
+  },
+  maxAniso: number
+): THREE.CanvasTexture | null {
+  const pair = createCanvas2D(512, 512);
+  if (!pair) return null;
+  const { canvas, ctx } = pair;
+
+  const vg = ctx.createLinearGradient(0, 0, 0, 512);
+  vg.addColorStop(0.0, cfg.topHex);
+  vg.addColorStop(0.48, cfg.midHex);
+  vg.addColorStop(0.84, cfg.midHex);
+  vg.addColorStop(1.0, cfg.bellyHex);
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, 512, 512);
+
+  const drawBelly = (cx: number) => {
+    const bg = ctx.createRadialGradient(cx, 344, 24, cx, 336, 178);
+    bg.addColorStop(0.0, cfg.bellyHex);
+    bg.addColorStop(0.62, cfg.bellyHex);
+    bg.addColorStop(1.0, 'rgba(255,255,255,0)');
+    ctx.fillStyle = bg;
+    ctx.globalAlpha = 0.9;
+    ctx.beginPath();
+    ctx.ellipse(cx, 334, 146, 168, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1.0;
+
+    const chinAO = ctx.createRadialGradient(cx, 210, 10, cx, 210, 110);
+    chinAO.addColorStop(0.0, 'rgba(12, 26, 16, 0.22)');
+    chinAO.addColorStop(1.0, 'rgba(12, 26, 16, 0)');
+    ctx.fillStyle = chinAO;
+    ctx.beginPath();
+    ctx.ellipse(cx, 210, 110, 34, 0, 0, Math.PI * 2);
+    ctx.fill();
+  };
+  drawBelly(0);
+  drawBelly(512);
+
+  const spineGrad = ctx.createLinearGradient(220, 0, 292, 0);
+  spineGrad.addColorStop(0.0, 'rgba(0,0,0,0)');
+  spineGrad.addColorStop(0.5, cfg.stripeHex);
+  spineGrad.addColorStop(1.0, 'rgba(0,0,0,0)');
+  ctx.fillStyle = spineGrad;
+  ctx.fillRect(220, 28, 72, 412);
+
+  const rand = makeRng(cfg.seed);
+  ctx.fillStyle = cfg.spotHex;
+  for (let i = 0; i < 7; i++) {
+    const dx = 34 + rand() * 72;
+    const sy = 104 + rand() * 256;
+    const rx = 14 + rand() * 20;
+    const ry = 10 + rand() * 16;
+    const rot = -0.32 + rand() * 0.64;
+    ctx.beginPath();
+    ctx.ellipse(256 - dx, sy, rx, ry, rot, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(256 + dx, sy, rx, ry, -rot, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.fillStyle = 'rgba(255, 250, 224, 0.16)';
+  for (let i = 0; i < 54; i++) {
+    ctx.beginPath();
+    ctx.arc(96 + rand() * 320, 76 + rand() * 330, 2.0 + rand() * 4.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.strokeStyle = 'rgba(255, 252, 230, 0.18)';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(222, 82);
+  ctx.quadraticCurveTo(200, 256, 218, 408);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(290, 82);
+  ctx.quadraticCurveTo(312, 256, 294, 408);
+  ctx.stroke();
+
+  const botAO = ctx.createLinearGradient(0, 424, 0, 512);
+  botAO.addColorStop(0, 'rgba(10, 22, 12, 0)');
+  botAO.addColorStop(1, 'rgba(10, 22, 12, 0.36)');
+  ctx.fillStyle = botAO;
+  ctx.fillRect(0, 424, 512, 88);
+
+  return finalizeTexture(canvas, maxAniso);
+}
+
+function createCheckerFlagTex(maxAniso: number): THREE.CanvasTexture | null {
+  const pair = createCanvas2D(128, 96);
+  if (!pair) return null;
+  const { canvas, ctx } = pair;
+  const cw = 128 / 4;
+  const ch = 96 / 3;
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 4; c++) {
+      ctx.fillStyle = (r + c) % 2 === 0 ? '#f6f5ec' : '#18201c';
+      ctx.fillRect(c * cw, r * ch, cw, ch);
+    }
+  }
+  return finalizeTexture(canvas, maxAniso);
+}
+
+function createStylizedMat(
+  hex: number,
+  opts?: {
+    map?: THREE.Texture | null;
+    roughness?: number;
+    metalness?: number;
+    emissive?: number;
+    emissiveIntensity?: number;
+    doubleSide?: boolean;
+    transparent?: boolean;
+    opacity?: number;
+    rim?: boolean;
+    rimColor?: number;
+    rimStrength?: number;
+    rimPower?: number;
+  }
+): THREE.MeshStandardMaterial {
+  const o = opts ?? {};
+  const mat = new THREE.MeshStandardMaterial({
+    color: o.map ? 0xffffff : hex,
+    map: o.map ?? null,
+    roughness: o.roughness ?? 0.62,
+    metalness: o.metalness ?? 0.04,
+    emissive: o.emissive ?? 0x000000,
+    emissiveIntensity: o.emissiveIntensity ?? 0,
+    side: o.doubleSide ? THREE.DoubleSide : THREE.FrontSide,
+    transparent: Boolean(o.transparent),
+    opacity: o.opacity ?? 1.0,
+  });
+
+  if (o.rim !== false && !o.transparent) {
+    const rimHex = o.rimColor ?? 0xffeec0;
+    const strength = o.rimStrength ?? 0.25;
+    const power = o.rimPower ?? 3.0;
+    const rimCol = new THREE.Color(rimHex);
+    mat.customProgramCacheKey = () => `frog-npc-rim-v6-${rimHex}-${strength.toFixed(2)}-${power.toFixed(1)}`;
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uRimColor = { value: rimCol };
+      shader.uniforms.uRimStrength = { value: strength };
+      shader.uniforms.uRimPower = { value: power };
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           uniform vec3 uRimColor;
+           uniform float uRimStrength;
+           uniform float uRimPower;`
+        )
+        .replace(
+          '#include <dithering_fragment>',
+          `vec3 rimN = normalize(normal);
+           vec3 rimV = normalize(vViewPosition);
+           float rimF = pow(1.0 - clamp(abs(dot(rimN, rimV)), 0.0, 1.0), uRimPower);
+           gl_FragColor.rgb += uRimColor * rimF * uRimStrength;
+           #include <dithering_fragment>`
+        );
+    };
+  }
+  return mat;
+}
+
+// ----------------------------------------------------------------------------
+// Limb, Eye & Detail Helpers
+// ----------------------------------------------------------------------------
+
+function buildHindLeg(
+  parent: THREE.Object3D,
+  profile: FrogBodyProfile,
+  side: -1 | 1,
+  skinMat: THREE.Material,
+  c: {
+    hipY: number;
+    hipTheta: number;
+    hipSink: number;
+    kneeLift: number;
+    kneeOut: number;
+    kneeFwd: number;
+    ankleY: number;
+    ankleFwd: number;
+    ankleOut: number;
+    thighR: number;
+    kneeR: number;
+    calfR: number;
+    footScale: number;
+    footYaw: number;
+  }
+): void {
+  const hipAnchor = profile.sampleAtYAngle(c.hipY, side * c.hipTheta, THREE.MathUtils.clamp(c.hipSink, -0.095, -0.055));
+  const g = new THREE.Group();
+  g.position.copy(hipAnchor);
+
+  const p0 = new THREE.Vector3(0, 0, 0);
+  const p1 = new THREE.Vector3(side * (c.kneeOut * 0.72), c.kneeLift * 0.58, c.kneeFwd * 0.52);
+  const p2 = new THREE.Vector3(side * c.kneeOut, c.kneeLift, c.kneeFwd);
+  const p3 = new THREE.Vector3(
+    side * (c.ankleOut * 1.04),
+    (c.ankleY - hipAnchor.y) * 0.45 + c.kneeLift * 0.30,
+    (c.kneeFwd + c.ankleFwd) * 0.46
+  );
+  const p4 = new THREE.Vector3(side * c.ankleOut, c.ankleY - hipAnchor.y, c.ankleFwd);
+
+  const limb = new THREE.Mesh(
+    createContinuousLimbGeo(
+      [p0, p1, p2, p3, p4],
+      (u) => {
+        if (u < 0.46) return THREE.MathUtils.lerp(c.thighR * 0.94, c.thighR * 1.12, Math.sin((u / 0.46) * Math.PI * 0.78));
+        if (u < 0.62) return THREE.MathUtils.lerp(c.thighR * 1.02, c.kneeR, (u - 0.46) / 0.16);
+        return THREE.MathUtils.lerp(c.kneeR, c.calfR, Math.pow((u - 0.62) / 0.38, 0.85));
+      },
+      24,
+      12,
+      (u) => (u < 0.52 ? 1.12 : 1.0),
+      -hipAnchor.y + 0.003
+    ),
+    skinMat
+  );
+  limb.castShadow = true;
+  limb.receiveShadow = true;
+  g.add(limb);
+
+  const paw = new THREE.Mesh(createUnifiedWebbedPawGeo(c.footScale), skinMat);
+  paw.position.set(p4.x + side * 0.02 * c.footScale, -hipAnchor.y, p4.z + 0.06 * c.footScale);
+  paw.rotation.y = side * c.footYaw;
+  paw.castShadow = true;
+  paw.receiveShadow = true;
+  g.add(paw);
+
+  parent.add(g);
+}
+
+function buildFrontArm(
+  parent: THREE.Object3D,
+  profile: FrogBodyProfile,
+  side: -1 | 1,
+  skinMat: THREE.Material,
+  c: {
+    shoulderY: number;
+    shoulderTheta: number;
+    shoulderSink: number;
+    elbowOut: number;
+    elbowDrop: number;
+    elbowFwd: number;
+    handY: number;
+    handOut: number;
+    handFwd: number;
+    upperR: number;
+    wristR: number;
+    handScale: number;
+    handYaw: number;
+  }
+): void {
+  const shAnchor = profile.sampleAtYAngle(
+    c.shoulderY,
+    side * c.shoulderTheta,
+    THREE.MathUtils.clamp(c.shoulderSink, -0.095, -0.055)
+  );
+  const g = new THREE.Group();
+  g.position.copy(shAnchor);
+
+  const p0 = new THREE.Vector3(0, 0, 0);
+  const p1 = new THREE.Vector3(side * c.elbowOut, -c.elbowDrop, c.elbowFwd);
+  const p2 = new THREE.Vector3(side * c.handOut, c.handY - shAnchor.y, c.handFwd);
+
+  const arm = new THREE.Mesh(
+    createContinuousLimbGeo(
+      [p0, p1, p2],
+      (u) => THREE.MathUtils.lerp(c.upperR, c.wristR, u) * (1 + 0.08 * Math.sin(u * Math.PI)),
+      16,
+      10,
+      undefined,
+      -shAnchor.y + 0.003
+    ),
+    skinMat
+  );
+  arm.castShadow = true;
+  arm.receiveShadow = true;
+  g.add(arm);
+
+  const paw = new THREE.Mesh(createUnifiedWebbedPawGeo(c.handScale), skinMat);
+  paw.position.set(p2.x, -shAnchor.y, p2.z + 0.03 * c.handScale);
+  paw.rotation.y = side * c.handYaw;
+  paw.castShadow = true;
+  paw.receiveShadow = true;
+  g.add(paw);
+
+  parent.add(g);
+}
+
+function addCuteEyes(
+  parent: THREE.Object3D,
+  profile: FrogBodyProfile,
+  skinMat: THREE.Material,
+  irisHex: number,
+  cfg: {
+    y: number;
+    theta: number;
+    radius: number;
+    clearance?: number;
+    lidCover?: number;
+    lidTilt?: number;
+    browMat?: THREE.Material | null;
+  }
+): { eyeGroups: THREE.Group[]; eyeTopY: number; pupilFrontZ: number } {
+  const { y, theta, radius } = cfg;
+  const clearance = THREE.MathUtils.clamp(cfg.clearance ?? 0.018, 0.014, 0.030);
+  const lidCover = cfg.lidCover ?? 0;
+  const lidTilt = cfg.lidTilt ?? 0;
+  const browMat = cfg.browMat ?? null;
+
+  const scleraMat = new THREE.MeshStandardMaterial({ color: 0xfdfaf2, roughness: 0.22, metalness: 0.02 });
+  const irisMat = new THREE.MeshStandardMaterial({
+    color: irisHex,
+    emissive: irisHex,
+    emissiveIntensity: 0.14,
+    roughness: 0.20,
+    metalness: 0.04,
+  });
+  const pupilMat = new THREE.MeshStandardMaterial({ color: 0x151a22, roughness: 0.06, metalness: 0.06 });
+  const glintMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+
+  const eyeGroups: THREE.Group[] = [];
+  let maxPupilFrontZ = -Infinity;
+
+  for (const side of [-1, 1] as const) {
+    const p = profile.sampleAtYAngle(y, side * theta, clearance);
+    const g = new THREE.Group();
+    g.position.copy(p);
+    g.rotation.y = side * theta * 0.28;
+
+    const socket = new THREE.Mesh(new THREE.SphereGeometry(radius * 1.15, 14, 10), skinMat);
+    socket.scale.set(1.06, 1.02, 0.90);
+    socket.position.set(0, 0.008, -radius * 0.22);
+    socket.castShadow = true;
+    g.add(socket);
+
+    const blinkGroup = new THREE.Group();
+    g.add(blinkGroup);
+
+    const sclera = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.92, 14, 10), scleraMat);
+    sclera.position.set(0, 0, radius * 0.08);
+    blinkGroup.add(sclera);
+
+    const iris = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.76, 12, 10), irisMat);
+    iris.scale.set(0.96, 0.92, 0.46);
+    iris.position.set(0, -radius * 0.13, radius * 0.56);
+    blinkGroup.add(iris);
+
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.73, 14, 10), pupilMat);
+    pupil.scale.set(0.98, 1.03, 0.52);
+    pupil.position.set(0, radius * 0.02, radius * 0.62);
+    blinkGroup.add(pupil);
+
+    const glintBig = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.24, 8, 6), glintMat);
+    glintBig.scale.set(1.08, 1.14, 0.45);
+    glintBig.position.set(-radius * 0.23, radius * 0.24, radius * 0.95);
+    blinkGroup.add(glintBig);
+
+    const glintTiny = new THREE.Mesh(new THREE.SphereGeometry(radius * 0.11, 6, 5), glintMat);
+    glintTiny.scale.set(1.0, 1.0, 0.45);
+    glintTiny.position.set(radius * 0.22, -radius * 0.19, radius * 0.93);
+    blinkGroup.add(glintTiny);
+
+    if (lidCover > 0) {
+      const lidPhi = Math.PI * THREE.MathUtils.clamp(lidCover, 0.20, 0.48);
+      const lid = new THREE.Mesh(new THREE.SphereGeometry(radius * 1.17, 14, 10, 0, Math.PI * 2, 0, lidPhi), skinMat);
+      lid.position.set(0, 0.014, radius * 0.10);
+      lid.rotation.set(0.16, 0, side * lidTilt);
+      g.add(lid);
+    }
+
+    if (browMat) {
+      const brow = new THREE.Mesh(new THREE.BoxGeometry(radius * 1.72, radius * 0.44, radius * 0.58), browMat);
+      brow.position.set(-side * 0.018, radius * 0.96, radius * 0.54);
+      brow.rotation.z = side * -0.18;
+      brow.rotation.y = side * -0.08;
+      brow.castShadow = true;
+      g.add(brow);
+    }
+
+    parent.add(g);
+    eyeGroups.push(blinkGroup);
+
+    const localFront = new THREE.Vector3(0, 0, radius * 1.06).applyEuler(g.rotation).add(p);
+    maxPupilFrontZ = Math.max(maxPupilFrontZ, localFront.z);
+  }
+
+  return { eyeGroups, eyeTopY: y + 1.16 * radius, pupilFrontZ: maxPupilFrontZ };
+}
+
+function addFlushSmile(
+  parent: THREE.Object3D,
+  profile: FrogBodyProfile,
+  y: number,
+  halfAngle: number,
+  dipY: number,
+  thickness: number,
+  colorHex: number
+): void {
+  const pts: THREE.Vector3[] = [];
+  for (let i = 0; i <= 10; i++) {
+    const u = (i / 10) * 2 - 1;
+    pts.push(profile.sampleAtYAngle(y - (1 - u * u) * dipY, u * halfAngle, 0.016));
+  }
+  parent.add(
+    new THREE.Mesh(
+      new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 16, thickness, 6, false),
+      createStylizedMat(colorHex, { roughness: 0.78, rim: false })
+    )
+  );
+}
+
+function addFlushNostrils(
+  parent: THREE.Object3D,
+  profile: FrogBodyProfile,
+  y: number,
+  theta: number,
+  radius: number,
+  colorHex: number
+): void {
+  const mat = createStylizedMat(colorHex, { roughness: 0.85, rim: false });
+  for (const side of [-1, 1] as const) {
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(radius, 8, 6), mat);
+    dot.scale.set(1.2, 0.85, 0.7);
+    dot.position.copy(profile.sampleAtYAngle(y, side * theta, 0.016));
+    parent.add(dot);
+  }
+}
+
+function disposeObject3D(root: THREE.Object3D): void {
+  const geos = new Set<THREE.BufferGeometry>();
+  const mats = new Set<THREE.Material>();
+  const texs = new Set<THREE.Texture>();
+  root.traverse((obj) => {
+    const m = obj as THREE.Mesh;
+    if (m.geometry && !geos.has(m.geometry)) {
+      geos.add(m.geometry);
+      m.geometry.dispose();
+    }
+    const list = Array.isArray(m.material) ? m.material : m.material ? [m.material] : [];
+    for (const mat of list) {
+      if (!mats.has(mat)) {
+        mats.add(mat);
+        const std = mat as THREE.MeshStandardMaterial;
+        for (const tex of [std.map, std.normalMap, std.roughnessMap, std.metalnessMap, std.emissiveMap, std.aoMap]) {
+          if (tex && !texs.has(tex)) {
+            texs.add(tex);
+            tex.dispose();
+          }
+        }
+        mat.dispose();
+      }
+    }
+  });
+}
+
+// ----------------------------------------------------------------------------
+// Pure Animation Helpers
+// ----------------------------------------------------------------------------
+
+function smoothstep(e0: number, e1: number, x: number): number {
+  const t = THREE.MathUtils.clamp((x - e0) / Math.max(1e-6, e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function windowEnv(u: number, start: number, end: number, ramp = 0.16): number {
+  if (u <= start || u >= end) return 0;
+  const r = Math.min(ramp, (end - start) * 0.45);
+  return smoothstep(start, start + r, u) * (1 - smoothstep(end - r, end, u));
+}
+
+function evaluateBlink(t: number, phaseOffset: number): number {
+  const period = 4.2;
+  const u = (((t + phaseOffset) % period) + period) % period;
+  const b1 = Math.exp(-Math.pow((u - 0.18) / 0.055, 2));
+  const cyc = Math.floor((t + phaseOffset) / period);
+  const b2 = cyc % 2 === 0 ? Math.exp(-Math.pow((u - 0.40) / 0.052, 2)) : 0;
+  return 1 - THREE.MathUtils.clamp(Math.max(b1, b2), 0, 1) * 0.88;
+}
+
+const DEFAULT_NPC_META: Record<NpcType, { name: string; dialogue: string[] }> = {
+  sage: {
+    name: 'Qoca Müdrik',
+    dialogue: [
+      'Meşənin son qığılcımı yalnız üç ürək birgə sıçrayanda oyanır.',
+      'Orta dostun fənərini qaranlıq mağaralarda söndürməyin!',
+    ],
+  },
+  racer: {
+    name: 'Yarışçı',
+    dialogue: [
+      'Hazırsınız? Z-ayaqları sıxın və finiş bayrağına qədər yarışaq!',
+      'Ən sürətli tullanış üçün enişdə ritmi tutun!',
+    ],
+  },
+  explorer: {
+    name: 'Kəşfiyyatçı',
+    dialogue: [
+      'Xəritəyə görə irəlidə qədim mamırlı körpü və gizli giləmeyvələr var.',
+      'Çantamı yığdım — gedək meşənin dərinliyini kəşf edək!',
+    ],
+  },
+  mushroom: {
+    name: 'Yuxulu Göbələkçi',
+    dialogue: [
+      'Zzz... bənövşəyi sporlar gecələr yolu işıqlandırır...',
+      'Bir az dincəlsəniz, papağımdan isti parıltı paylaşaram.',
+    ],
+  },
+};
+
+// ============================================================================
+// NpcFrog — Individual Character Instance with 2 Bespoke Animations
+// ============================================================================
+
+export class NpcFrog {
+  public readonly type: NpcType;
+  public readonly name: string;
+  public readonly dialogue: string[];
+  public readonly interactRadius: number;
+  public readonly group = new THREE.Group();
+  public readonly bodyPivot = new THREE.Group();
+  public readonly metrics: NpcMetrics;
+
+  private readonly eyeGroups: THREE.Group[];
+  private readonly propPivot?: THREE.Object3D;
+  private readonly orbMesh?: THREE.Mesh;
+  private readonly orbMat?: THREE.MeshStandardMaterial;
+  private readonly tailPivots?: THREE.Object3D[];
+  private readonly capPivot?: THREE.Group;
+  private readonly spotMat?: THREE.MeshStandardMaterial;
+
+  private readonly restPropPos?: THREE.Vector3;
+  private readonly restPropRot?: THREE.Euler;
+  private readonly restCapPos?: THREE.Vector3;
+  private readonly restCapRot?: THREE.Euler;
+  private readonly restOrbY?: number;
+  private readonly restTailRotX?: number[];
+
+  private animVariant: NpcAnimVariant;
+  private phaseOffset: number;
+  private elapsed = 0;
+  private baseYaw: number;
+
+  constructor(config: NpcSpawnConfig) {
+    this.type = config.type;
+    const defaults = DEFAULT_NPC_META[config.type];
+    this.name = config.name ?? defaults.name;
+    this.dialogue = config.dialogue ?? defaults.dialogue.slice();
+    this.interactRadius = config.interactRadius ?? 3.2;
+    this.animVariant = config.initialAnim ?? 'auto';
+    this.phaseOffset = config.phaseOffset ?? 0;
+    this.baseYaw = config.rotationY ?? 0;
+
+    this.group.name = `NpcFrogV6_${this.type}`;
+    this.group.add(this.bodyPivot);
+
+    const maxAniso = config.maxAnisotropy ?? 4;
+
+    if (config.type === 'sage') {
+      const built = this.buildSage(maxAniso);
+      this.eyeGroups = built.eyeGroups;
+      this.propPivot = built.propPivot;
+      this.orbMesh = built.orbMesh;
+      this.orbMat = built.orbMat;
+      this.capPivot = built.capPivot;
+      this.metrics = built.metrics;
+    } else if (config.type === 'racer') {
+      const built = this.buildRacer(maxAniso);
+      this.eyeGroups = built.eyeGroups;
+      this.propPivot = built.propPivot;
+      this.tailPivots = built.tailPivots;
+      this.metrics = built.metrics;
+    } else if (config.type === 'explorer') {
+      const built = this.buildExplorer(maxAniso);
+      this.eyeGroups = built.eyeGroups;
+      this.propPivot = built.propPivot;
+      this.metrics = built.metrics;
+    } else {
+      const built = this.buildMushroom(maxAniso);
+      this.eyeGroups = built.eyeGroups;
+      this.capPivot = built.capPivot;
+      this.spotMat = built.spotMat;
+      this.metrics = built.metrics;
+    }
+
+    // Cache rest transforms so animations never drift
+    this.restPropPos = this.propPivot?.position.clone();
+    this.restPropRot = this.propPivot?.rotation.clone();
+    this.restCapPos = this.capPivot?.position.clone();
+    this.restCapRot = this.capPivot?.rotation.clone();
+    this.restOrbY = this.orbMesh?.position.y;
+    this.restTailRotX = this.tailPivots?.map((tp) => tp.rotation.x);
+
+    if (config.position) {
+      if (Array.isArray(config.position)) {
+        this.group.position.set(config.position[0], config.position[1], config.position[2]);
+      } else {
+        this.group.position.copy(config.position);
+      }
+    }
+    this.group.rotation.y = this.baseYaw;
+  }
+
+  private buildSage(maxAniso: number) {
+    const P = new FrogBodyProfile(
+      [
+        { y: 0.00, rx: 0.36, rzFront: 0.34, rzBack: 0.38, centerZ: -0.02 },
+        { y: 0.20, rx: 0.66, rzFront: 0.56, rzBack: 0.68, centerZ: -0.06 },
+        { y: 0.50, rx: 0.71, rzFront: 0.58, rzBack: 0.72, centerZ: -0.08 },
+        { y: 0.80, rx: 0.56, rzFront: 0.52, rzBack: 0.54, centerZ: 0.02 },
+        { y: 1.00, rx: 0.40, rzFront: 0.39, rzBack: 0.36, centerZ: 0.08 },
+        { y: 1.12, rx: 0.01, rzFront: 0.01, rzBack: 0.01, centerZ: 0.06 },
+      ],
+      0.044
+    );
+
+    const skinTex = createPainterlyFrogSkin(
+      {
+        topHex: '#467d4c',
+        midHex: '#599660',
+        bellyHex: '#d2e2cc',
+        spotHex: 'rgba(26, 62, 34, 0.34)',
+        stripeHex: 'rgba(20, 48, 26, 0.40)',
+        seed: 401,
+      },
+      maxAniso
+    );
+    const skinMat = createStylizedMat(0x528d58, { map: skinTex, roughness: 0.66 });
+    const limbMat = createStylizedMat(0x4a8250, { roughness: 0.66 });
+    const whiteHairMat = createStylizedMat(0xe8eae2, { roughness: 0.84, rimStrength: 0.18 });
+
+    const body = new THREE.Mesh(P.createGeometry(28, 17), skinMat);
+    body.castShadow = true;
+    body.receiveShadow = true;
+    this.bodyPivot.add(body);
+
+    const eyes = addCuteEyes(this.bodyPivot, P, limbMat, 0xe8bf52, {
+      y: 0.86,
+      theta: 0.52,
+      radius: 0.128,
+      clearance: 0.018,
+      browMat: whiteHairMat,
+    });
+
+    const beardRoot = P.sampleAtYAngle(0.68, 0, 0.022);
+    const beard = new THREE.Group();
+    beard.position.copy(beardRoot);
+    const bMain = new THREE.Mesh(new THREE.SphereGeometry(0.28, 14, 12), whiteHairMat);
+    bMain.scale.set(0.95, 1.18, 0.62);
+    bMain.position.set(0, -0.18, 0.06);
+    bMain.castShadow = true;
+    beard.add(bMain);
+    for (const side of [-1, 1] as const) {
+      const cheek = new THREE.Mesh(new THREE.SphereGeometry(0.145, 10, 8), whiteHairMat);
+      cheek.position.set(side * 0.17, -0.05, 0.02);
+      beard.add(cheek);
+    }
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.28, 10), whiteHairMat);
+    tip.rotation.x = Math.PI;
+    tip.position.set(0, -0.44, 0.05);
+    beard.add(tip);
+    this.bodyPivot.add(beard);
+
+    for (const side of [-1, 1] as const) {
+      buildHindLeg(this.bodyPivot, P, side, limbMat, {
+        hipY: 0.24,
+        hipTheta: 2.02,
+        hipSink: -0.080,
+        kneeLift: 0.09,
+        kneeOut: 0.12,
+        kneeFwd: 0.21,
+        ankleY: 0.046,
+        ankleFwd: 0.03,
+        ankleOut: 0.11,
+        thighR: 0.138,
+        kneeR: 0.096,
+        calfR: 0.064,
+        footScale: 1.04,
+        footYaw: 0.40,
+      });
+      buildFrontArm(this.bodyPivot, P, side, limbMat, {
+        shoulderY: 0.38,
+        shoulderTheta: 0.76,
+        shoulderSink: -0.065,
+        elbowOut: 0.075,
+        elbowDrop: 0.12,
+        elbowFwd: 0.06,
+        handY: 0.044,
+        handOut: 0.03,
+        handFwd: 0.12,
+        upperR: 0.078,
+        wristR: 0.056,
+        handScale: 0.82,
+        handYaw: 0.16,
+      });
+    }
+
+    const hatSol = solveHatSeat(P, eyes.eyeTopY, 0.52, 0.20, 0.054);
+    const hatMat = createStylizedMat(0x366931, { roughness: 0.70 });
+    const capPivot = new THREE.Group();
+    capPivot.position.set(0, hatSol.yHat, hatSol.zHat);
+    capPivot.rotation.x = hatSol.tiltX;
+    const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.52, 0.08, 18), hatMat);
+    brim.position.y = 0.01;
+    brim.castShadow = true;
+    capPivot.add(brim);
+    const wizCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0, 0.04, 0),
+      new THREE.Vector3(0.02, 0.42, -0.04),
+      new THREE.Vector3(0.14, 0.76, -0.14),
+      new THREE.Vector3(0.32, 0.94, -0.22),
+    ]);
+    const cone = new THREE.Mesh(
+      createContinuousLimbGeo(wizCurve.getPoints(8), (u) => THREE.MathUtils.lerp(0.30, 0.018, Math.pow(u, 0.9)), 16, 12),
+      hatMat
+    );
+    cone.castShadow = true;
+    capPivot.add(cone);
+    const goldBand = new THREE.Mesh(
+      new THREE.TorusGeometry(0.305, 0.030, 8, 20),
+      createStylizedMat(0xd9a834, { roughness: 0.34, metalness: 0.55 })
+    );
+    goldBand.rotation.x = Math.PI / 2;
+    goldBand.position.y = 0.06;
+    capPivot.add(goldBand);
+    this.bodyPivot.add(capPivot);
+
+    const propPivot = new THREE.Group();
+    propPivot.position.set(0.68, 0.02, 0.24);
+    propPivot.rotation.z = -0.09;
+    const shaft = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.036, 0.044, 1.82, 8),
+      createStylizedMat(0x6e4422, { roughness: 0.80 })
+    );
+    shaft.position.y = 0.91;
+    shaft.castShadow = true;
+    propPivot.add(shaft);
+    const orbMat = createStylizedMat(0xffe88c, {
+      emissive: 0xffb838,
+      emissiveIntensity: 1.05,
+      roughness: 0.22,
+      rim: false,
+    });
+    const orbMesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.16, 0), orbMat);
+    orbMesh.position.y = 1.90;
+    propPivot.add(orbMesh);
+    this.bodyPivot.add(propPivot);
+
+    const groundMinY = enforceGroundContact(this.bodyPivot);
+    return {
+      eyeGroups: eyes.eyeGroups,
+      propPivot,
+      orbMesh,
+      orbMat,
+      capPivot,
+      metrics: { type: 'sage' as NpcType, groundMinY, eyeTopY: eyes.eyeTopY, hatSolution: hatSol },
+    };
+  }
+
+  private buildRacer(maxAniso: number) {
+    const P = new FrogBodyProfile(
+      [
+        { y: 0.00, rx: 0.24, rzFront: 0.22, rzBack: 0.24, centerZ: -0.02 },
+        { y: 0.24, rx: 0.42, rzFront: 0.44, rzBack: 0.46, centerZ: -0.06 },
+        { y: 0.56, rx: 0.44, rzFront: 0.44, rzBack: 0.38, centerZ: 0.04 },
+        { y: 0.86, rx: 0.36, rzFront: 0.38, rzBack: 0.30, centerZ: 0.14 },
+        { y: 1.04, rx: 0.26, rzFront: 0.28, rzBack: 0.22, centerZ: 0.18 },
+        { y: 1.12, rx: 0.01, rzFront: 0.01, rzBack: 0.01, centerZ: 0.16 },
+      ],
+      0.032
+    );
+
+    const skinTex = createPainterlyFrogSkin(
+      {
+        topHex: '#4b9b2e',
+        midHex: '#63b83d',
+        bellyHex: '#dff0a0',
+        spotHex: 'rgba(26, 74, 18, 0.38)',
+        stripeHex: 'rgba(20, 62, 14, 0.42)',
+        seed: 502,
+      },
+      maxAniso
+    );
+    const skinMat = createStylizedMat(0x5eb23a, { map: skinTex, roughness: 0.56 });
+    const limbMat = createStylizedMat(0x52a032, { roughness: 0.58 });
+
+    const body = new THREE.Mesh(P.createGeometry(26, 16), skinMat);
+    body.castShadow = true;
+    body.receiveShadow = true;
+    this.bodyPivot.add(body);
+
+    const eyes = addCuteEyes(this.bodyPivot, P, limbMat, 0xffd23f, {
+      y: 0.90,
+      theta: 0.56,
+      radius: 0.122,
+      clearance: 0.018,
+      lidCover: 0.24,
+      lidTilt: -0.22,
+    });
+    addFlushSmile(this.bodyPivot, P, 0.72, 0.50, 0.050, 0.013, 0x1e4016);
+    addFlushNostrils(this.bodyPivot, P, 0.84, 0.16, 0.012, 0x1e4016);
+
+    const bandMat = createStylizedMat(0xd63428, { roughness: 0.54 });
+    const bandPts: THREE.Vector3[] = [];
+    for (let i = 0; i < 24; i++) {
+      const th = (i / 24) * Math.PI * 2;
+      bandPts.push(P.sampleAtYAngle(0.99 + 0.028 * Math.cos(th), th, 0.020));
+    }
+    this.bodyPivot.add(
+      new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(bandPts, true), 30, 0.032, 8, true), bandMat)
+    );
+    const knotPos = P.sampleAtYAngle(0.97, Math.PI, 0.026);
+    const tailPivots: THREE.Object3D[] = [];
+    for (const s of [-1, 1] as const) {
+      const tp = new THREE.Group();
+      tp.position.set(knotPos.x + s * 0.04, knotPos.y, knotPos.z);
+      tp.rotation.set(0.55 + s * 0.12, 0, s * 0.24);
+      const tMesh = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.36, 0.018), bandMat);
+      tMesh.position.set(0, -0.14, -0.10);
+      tp.add(tMesh);
+      this.bodyPivot.add(tp);
+      tailPivots.push(tp);
+    }
+
+    for (const side of [-1, 1] as const) {
+      buildHindLeg(this.bodyPivot, P, side, limbMat, {
+        hipY: 0.30,
+        hipTheta: 2.06,
+        hipSink: -0.074,
+        kneeLift: 0.19,
+        kneeOut: 0.15,
+        kneeFwd: 0.27,
+        ankleY: 0.046,
+        ankleFwd: 0.02,
+        ankleOut: 0.11,
+        thighR: 0.118,
+        kneeR: 0.084,
+        calfR: 0.054,
+        footScale: 1.04,
+        footYaw: 0.24,
+      });
+      buildFrontArm(this.bodyPivot, P, side, limbMat, {
+        shoulderY: 0.52,
+        shoulderTheta: 0.80,
+        shoulderSink: -0.058,
+        elbowOut: 0.07,
+        elbowDrop: 0.16,
+        elbowFwd: 0.09,
+        handY: 0.044,
+        handOut: 0.03,
+        handFwd: 0.18,
+        upperR: 0.060,
+        wristR: 0.044,
+        handScale: 0.72,
+        handYaw: 0.14,
+      });
+    }
+
+    const propPivot = new THREE.Group();
+    propPivot.position.set(0.46, 0.02, 0.22);
+    propPivot.rotation.z = -0.18;
+    const fPole = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.024, 0.028, 1.48, 8),
+      createStylizedMat(0x7d532b, { roughness: 0.78 })
+    );
+    fPole.position.y = 0.74;
+    propPivot.add(fPole);
+    const cloth = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.56, 0.38, 6, 4),
+      createStylizedMat(0xffffff, { map: createCheckerFlagTex(maxAniso), doubleSide: true, roughness: 0.65 })
+    );
+    const cp = cloth.geometry.attributes.position;
+    for (let i = 0; i < cp.count; i++) cp.setZ(i, Math.sin(cp.getX(i) * 8) * 0.035);
+    cloth.geometry.computeVertexNormals();
+    cloth.position.set(0.28, 1.28, 0);
+    propPivot.add(cloth);
+    this.bodyPivot.add(propPivot);
+
+    const groundMinY = enforceGroundContact(this.bodyPivot);
+    return {
+      eyeGroups: eyes.eyeGroups,
+      propPivot,
+      tailPivots,
+      metrics: { type: 'racer' as NpcType, groundMinY, eyeTopY: eyes.eyeTopY },
+    };
+  }
+
+  private buildExplorer(maxAniso: number) {
+    const P = new FrogBodyProfile(
+      [
+        { y: 0.00, rx: 0.30, rzFront: 0.28, rzBack: 0.30, centerZ: -0.02 },
+        { y: 0.20, rx: 0.54, rzFront: 0.48, rzBack: 0.52, centerZ: -0.04 },
+        { y: 0.50, rx: 0.56, rzFront: 0.50, rzBack: 0.48, centerZ: 0.00 },
+        { y: 0.80, rx: 0.46, rzFront: 0.44, rzBack: 0.38, centerZ: 0.04 },
+        { y: 0.96, rx: 0.34, rzFront: 0.33, rzBack: 0.28, centerZ: 0.05 },
+        { y: 1.04, rx: 0.01, rzFront: 0.01, rzBack: 0.01, centerZ: 0.04 },
+      ],
+      0.030
+    );
+
+    const skinTex = createPainterlyFrogSkin(
+      {
+        topHex: '#4f7c34',
+        midHex: '#669644',
+        bellyHex: '#dfd8a4',
+        spotHex: 'rgba(42, 62, 20, 0.34)',
+        stripeHex: 'rgba(34, 52, 16, 0.38)',
+        seed: 603,
+      },
+      maxAniso
+    );
+    const skinMat = createStylizedMat(0x608f40, { map: skinTex, roughness: 0.62 });
+    const limbMat = createStylizedMat(0x558038, { roughness: 0.64 });
+
+    const body = new THREE.Mesh(P.createGeometry(26, 16), skinMat);
+    body.castShadow = true;
+    body.receiveShadow = true;
+    this.bodyPivot.add(body);
+
+    const eyes = addCuteEyes(this.bodyPivot, P, limbMat, 0xffcc42, {
+      y: 0.78,
+      theta: 0.54,
+      radius: 0.120,
+      clearance: 0.018,
+    });
+    addFlushSmile(this.bodyPivot, P, 0.62, 0.46, 0.048, 0.013, 0x264018);
+    addFlushNostrils(this.bodyPivot, P, 0.72, 0.16, 0.013, 0x264018);
+
+    const leatherMat = createStylizedMat(0x664022, { roughness: 0.78 });
+    for (const side of [-1, 1] as const) {
+      const strapPts: THREE.Vector3[] = [];
+      for (let i = 0; i <= 10; i++) {
+        const u = i / 10;
+        const y = 0.28 + u * 0.40;
+        const th = side * THREE.MathUtils.lerp(0.65, 2.55, u);
+        strapPts.push(P.sampleAtYAngle(y, th, 0.022));
+      }
+      this.bodyPivot.add(
+        new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(strapPts), 14, 0.024, 6, false), leatherMat)
+      );
+    }
+
+    const packRoot = P.sampleAtYAngle(0.46, Math.PI, 0.026);
+    const propPivot = new THREE.Group();
+    propPivot.position.copy(packRoot);
+    const packMat = createStylizedMat(0x8a5b32, { roughness: 0.78 });
+    const packBody = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.56, 0.34), packMat);
+    packBody.position.set(0, 0.06, -0.17);
+    packBody.castShadow = true;
+    propPivot.add(packBody);
+    const packFlap = new THREE.Mesh(new THREE.BoxGeometry(0.60, 0.14, 0.36), leatherMat);
+    packFlap.position.set(0, 0.30, -0.17);
+    propPivot.add(packFlap);
+    const roll = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.115, 0.115, 0.68, 12),
+      createStylizedMat(0xb84632, { roughness: 0.74 })
+    );
+    roll.rotation.z = Math.PI / 2;
+    roll.position.set(0, 0.44, -0.15);
+    propPivot.add(roll);
+    const canteen = new THREE.Mesh(
+      new THREE.SphereGeometry(0.125, 10, 8),
+      createStylizedMat(0xb88c34, { roughness: 0.36, metalness: 0.55 })
+    );
+    canteen.scale.set(0.65, 1.0, 1.0);
+    canteen.position.set(0.35, -0.02, -0.16);
+    propPivot.add(canteen);
+    this.bodyPivot.add(propPivot);
+
+    for (const side of [-1, 1] as const) {
+      buildHindLeg(this.bodyPivot, P, side, limbMat, {
+        hipY: 0.24,
+        hipTheta: 2.00,
+        hipSink: -0.078,
+        kneeLift: 0.09,
+        kneeOut: 0.12,
+        kneeFwd: 0.20,
+        ankleY: 0.046,
+        ankleFwd: 0.03,
+        ankleOut: 0.10,
+        thighR: 0.124,
+        kneeR: 0.088,
+        calfR: 0.058,
+        footScale: 0.96,
+        footYaw: 0.36,
+      });
+      buildFrontArm(this.bodyPivot, P, side, limbMat, {
+        shoulderY: 0.42,
+        shoulderTheta: 0.78,
+        shoulderSink: -0.062,
+        elbowOut: 0.07,
+        elbowDrop: 0.12,
+        elbowFwd: 0.06,
+        handY: 0.044,
+        handOut: 0.03,
+        handFwd: 0.12,
+        upperR: 0.072,
+        wristR: 0.052,
+        handScale: 0.78,
+        handYaw: 0.16,
+      });
+    }
+
+    const hatSol = solveHatSeat(P, eyes.eyeTopY, 0.46, 0.18, 0.052);
+    const helm = new THREE.Group();
+    helm.position.set(0, hatSol.yHat, hatSol.zHat);
+    helm.rotation.x = hatSol.tiltX;
+    const pithMat = createStylizedMat(0xd4b678, { roughness: 0.72 });
+    const hBrim = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.46, 0.055, 18), pithMat);
+    hBrim.scale.set(1.0, 1.0, 1.14);
+    helm.add(hBrim);
+    const hDome = new THREE.Mesh(new THREE.SphereGeometry(0.35, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.54), pithMat);
+    hDome.scale.set(1.02, 0.78, 1.08);
+    hDome.position.y = 0.01;
+    helm.add(hDome);
+    const hBand = new THREE.Mesh(new THREE.TorusGeometry(0.345, 0.025, 8, 20), leatherMat);
+    hBand.rotation.x = Math.PI / 2;
+    hBand.position.y = 0.045;
+    helm.add(hBand);
+    this.bodyPivot.add(helm);
+
+    const gogZ = eyes.pupilFrontZ + 0.040;
+    const brassMat = createStylizedMat(0xb8862e, { roughness: 0.34, metalness: 0.58 });
+    const lensMat = createStylizedMat(0x52daf2, { transparent: true, opacity: 0.42, roughness: 0.14, rim: false });
+    const leftEyePos = P.sampleAtYAngle(0.78, -0.54, 0.018);
+    const rightEyePos = P.sampleAtYAngle(0.78, 0.54, 0.018);
+    const lensHalfX = (Math.abs(leftEyePos.x) + Math.abs(rightEyePos.x)) * 0.5;
+    for (const side of [-1, 1] as const) {
+      const lx = side * lensHalfX;
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.112, 0.018, 8, 18), brassMat);
+      ring.position.set(lx, 0.78, gogZ);
+      this.bodyPivot.add(ring);
+      const lens = new THREE.Mesh(new THREE.CircleGeometry(0.100, 14), lensMat);
+      lens.position.set(lx, 0.78, gogZ);
+      this.bodyPivot.add(lens);
+      const strap = new THREE.Mesh(
+        createContinuousLimbGeo(
+          [
+            new THREE.Vector3(lx + side * 0.11, 0.78, gogZ - 0.01),
+            new THREE.Vector3(lx + side * 0.14, 0.78, gogZ - 0.22),
+            new THREE.Vector3(side * 0.38, 0.76, -0.05),
+          ],
+          () => 0.013,
+          8,
+          6
+        ),
+        leatherMat
+      );
+      this.bodyPivot.add(strap);
+    }
+    const gBridge = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.013, lensHalfX * 0.9, 6), brassMat);
+    gBridge.rotation.z = Math.PI / 2;
+    gBridge.position.set(0, 0.79, gogZ);
+    this.bodyPivot.add(gBridge);
+
+    const groundMinY = enforceGroundContact(this.bodyPivot);
+    return {
+      eyeGroups: eyes.eyeGroups,
+      propPivot,
+      metrics: {
+        type: 'explorer' as NpcType,
+        groundMinY,
+        eyeTopY: eyes.eyeTopY,
+        hatSolution: hatSol,
+        glassesClearance: gogZ - eyes.pupilFrontZ,
+      },
+    };
+  }
+
+  private buildMushroom(maxAniso: number) {
+    const P = new FrogBodyProfile(
+      [
+        { y: 0.00, rx: 0.28, rzFront: 0.26, rzBack: 0.28, centerZ: -0.01 },
+        { y: 0.16, rx: 0.49, rzFront: 0.45, rzBack: 0.48, centerZ: -0.02 },
+        { y: 0.38, rx: 0.52, rzFront: 0.47, rzBack: 0.47, centerZ: -0.01 },
+        { y: 0.62, rx: 0.43, rzFront: 0.41, rzBack: 0.37, centerZ: 0.02 },
+        { y: 0.78, rx: 0.31, rzFront: 0.30, rzBack: 0.27, centerZ: 0.02 },
+        { y: 0.86, rx: 0.01, rzFront: 0.01, rzBack: 0.01, centerZ: 0.01 },
+      ],
+      0.024
+    );
+
+    const skinTex = createPainterlyFrogSkin(
+      {
+        topHex: '#7e66a8',
+        midHex: '#967ec0',
+        bellyHex: '#efe2f4',
+        spotHex: 'rgba(72, 46, 118, 0.34)',
+        stripeHex: 'rgba(58, 36, 98, 0.38)',
+        seed: 704,
+      },
+      maxAniso
+    );
+    const skinMat = createStylizedMat(0x8e76b8, { map: skinTex, roughness: 0.58 });
+    const limbMat = createStylizedMat(0x826aa8, { roughness: 0.60 });
+
+    const body = new THREE.Mesh(P.createGeometry(26, 15), skinMat);
+    body.castShadow = true;
+    body.receiveShadow = true;
+    this.bodyPivot.add(body);
+
+    const eyes = addCuteEyes(this.bodyPivot, P, limbMat, 0xe8baff, {
+      y: 0.62,
+      theta: 0.56,
+      radius: 0.114,
+      clearance: 0.018,
+      lidCover: 0.42,
+      lidTilt: 0.06,
+    });
+    addFlushSmile(this.bodyPivot, P, 0.47, 0.42, 0.032, 0.012, 0x452d63);
+    addFlushNostrils(this.bodyPivot, P, 0.56, 0.16, 0.011, 0x452d63);
+
+    for (const side of [-1, 1] as const) {
+      buildHindLeg(this.bodyPivot, P, side, limbMat, {
+        hipY: 0.20,
+        hipTheta: 2.00,
+        hipSink: -0.072,
+        kneeLift: 0.07,
+        kneeOut: 0.11,
+        kneeFwd: 0.17,
+        ankleY: 0.044,
+        ankleFwd: 0.02,
+        ankleOut: 0.09,
+        thighR: 0.116,
+        kneeR: 0.082,
+        calfR: 0.055,
+        footScale: 0.90,
+        footYaw: 0.42,
+      });
+      buildFrontArm(this.bodyPivot, P, side, limbMat, {
+        shoulderY: 0.32,
+        shoulderTheta: 0.78,
+        shoulderSink: -0.058,
+        elbowOut: 0.06,
+        elbowDrop: 0.10,
+        elbowFwd: 0.05,
+        handY: 0.042,
+        handOut: 0.025,
+        handFwd: 0.11,
+        upperR: 0.068,
+        wristR: 0.050,
+        handScale: 0.74,
+        handYaw: 0.16,
+      });
+    }
+
+    const hatSol = solveHatSeat(P, eyes.eyeTopY, 0.76, 0.16, 0.056);
+    const capPivot = new THREE.Group();
+    capPivot.position.set(0, hatSol.yHat, hatSol.zHat);
+    capPivot.rotation.x = hatSol.tiltX;
+    const capDome = new THREE.Mesh(
+      new THREE.SphereGeometry(0.74, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.54),
+      createStylizedMat(0x7c3cb8, { roughness: 0.48 })
+    );
+    capDome.scale.set(1.06, 0.66, 1.06);
+    capDome.position.y = -0.02;
+    capDome.castShadow = true;
+    capPivot.add(capDome);
+    const gills = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.46, 0.68, 0.08, 18),
+      createStylizedMat(0xf0e0f6, { roughness: 0.78 })
+    );
+    gills.position.y = 0.01;
+    capPivot.add(gills);
+
+    const spotMat = createStylizedMat(0xf6dcff, {
+      emissive: 0xc270ff,
+      emissiveIntensity: 0.38,
+      roughness: 0.44,
+    });
+    [
+      [0, 0.45, 0.06, 0.125],
+      [0.44, 0.25, 0.30, 0.105],
+      [-0.44, 0.25, 0.30, 0.105],
+      [0.42, 0.26, -0.32, 0.100],
+      [-0.42, 0.26, -0.32, 0.100],
+      [0.02, 0.28, -0.54, 0.095],
+    ].forEach(([sx, sy, sz, sr]) => {
+      const sp = new THREE.Mesh(new THREE.SphereGeometry(sr, 10, 8), spotMat);
+      sp.scale.set(1, 0.44, 1);
+      sp.position.set(sx, sy, sz);
+      capPivot.add(sp);
+    });
+    this.bodyPivot.add(capPivot);
+
+    const groundMinY = enforceGroundContact(this.bodyPivot);
+    return {
+      eyeGroups: eyes.eyeGroups,
+      capPivot,
+      spotMat,
+      metrics: { type: 'mushroom' as NpcType, groundMinY, eyeTopY: eyes.eyeTopY, hatSolution: hatSol },
+    };
+  }
+
+  public setAnimation(variant: NpcAnimVariant): void {
+    this.animVariant = variant;
+  }
+
+  /** Gently turn toward a target (e.g. approaching player) without snapping. */
+  public faceTarget(worldPos: THREE.Vector3, dt: number): void {
+    const dx = worldPos.x - this.group.position.x;
+    const dz = worldPos.z - this.group.position.z;
+    if (dx * dx + dz * dz < 1e-4) return;
+    const desired = Math.atan2(dx, dz);
+    let diff = desired - this.group.rotation.y;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    this.group.rotation.y += diff * Math.min(1, dt * 4.5);
+  }
+
+  /** Return smoothly to initial resting facing direction. */
+  public restoreFacing(dt: number): void {
+    let diff = this.baseYaw - this.group.rotation.y;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    this.group.rotation.y += diff * Math.min(1, dt * 3.0);
+  }
+
+  /** Per-frame update running this NPC's 2 bespoke animations + natural blinking. */
+  public update(dt: number): void {
+    const safeDt = Math.min(Math.max(dt, 0), 0.05);
+    this.elapsed += safeDt;
+    const lt = this.elapsed + this.phaseOffset;
+
+    let w1 = 0, u1 = 0, w2 = 0, u2 = 0;
+    if (this.animVariant === 'anim1') {
+      w1 = 1;
+      u1 = (((lt % 4.0) + 4.0) % 4.0) / 4.0;
+    } else if (this.animVariant === 'anim2') {
+      w2 = 1;
+      u2 = (((lt % 4.0) + 4.0) % 4.0) / 4.0;
+    } else {
+      const cyc = ((lt % 9.2) + 9.2) % 9.2;
+      if (cyc >= 0.4 && cyc < 4.4) {
+        u1 = (cyc - 0.4) / 4.0;
+        w1 = windowEnv(u1, 0, 1, 0.16);
+      } else if (cyc >= 5.0 && cyc < 9.0) {
+        u2 = (cyc - 5.0) / 4.0;
+        w2 = windowEnv(u2, 0, 1, 0.16);
+      }
+    }
+
+    let bodyY = 0;
+    let scaleY = 1 + Math.sin(lt * 2.1) * 0.020;
+    let rotX = 0, rotY = 0, rotZ = 0;
+    let eyeY = evaluateBlink(lt, 0.7);
+    let propRotX = 0, propRotY = 0, propRotZ = 0, propOffY = 0;
+    let capLiftY = 0, capTiltZ = 0, glowBoost = 0;
+    let tailWave = Math.sin(lt * 3.0) * 0.08;
+
+    if (this.type === 'sage') {
+      if (w1 > 0.001) {
+        const env = windowEnv(u1, 0, 1, 0.18) * w1;
+        const wave = Math.sin(u1 * Math.PI);
+        propOffY += 0.14 * wave * env;
+        propRotZ += Math.sin(u1 * Math.PI * 2) * 0.12 * env;
+        propRotY += u1 * Math.PI * 4 * env;
+        glowBoost += 0.85 * wave * env;
+        rotZ += Math.sin(u1 * Math.PI * 2) * 0.04 * env;
+        scaleY += 0.03 * wave * env;
+      }
+      if (w2 > 0.001) {
+        const env = windowEnv(u2, 0, 1, 0.18) * w2;
+        rotX += (0.14 * Math.sin(u2 * Math.PI) + 0.06 * Math.sin(u2 * Math.PI * 2)) * env;
+        rotY += Math.sin(u2 * Math.PI * 2) * 0.20 * env;
+        capTiltZ += Math.sin(u2 * Math.PI * 2) * 0.08 * env;
+        eyeY = Math.min(eyeY, 1 - 0.35 * Math.sin(u2 * Math.PI) * env);
+      }
+    } else if (this.type === 'racer') {
+      if (w1 > 0.001) {
+        const env = windowEnv(u1, 0, 1, 0.12) * w1;
+        const pulse = Math.abs(Math.sin(u1 * Math.PI * 6));
+        bodyY += pulse * 0.14 * env;
+        scaleY += (pulse * 0.09 - 0.05) * env;
+        rotX += 0.09 * env;
+        rotZ += Math.sin(u1 * Math.PI * 6) * 0.07 * env;
+        tailWave += Math.sin(u1 * Math.PI * 12) * 0.32 * env;
+        propRotZ += Math.sin(u1 * Math.PI * 6) * 0.16 * env;
+      }
+      if (w2 > 0.001) {
+        const env = windowEnv(u2, 0, 1, 0.14) * w2;
+        propRotZ += Math.sin(u2 * Math.PI * 6) * 0.36 * env;
+        propRotX += Math.cos(u2 * Math.PI * 6) * 0.18 * env;
+        propOffY += 0.09 * Math.sin(u2 * Math.PI) * env;
+        bodyY += Math.max(0, Math.sin(u2 * Math.PI * 2)) * 0.12 * env;
+        rotY += Math.sin(u2 * Math.PI * 2) * 0.18 * env;
+        tailWave += Math.sin(u2 * Math.PI * 8) * 0.22 * env;
+      }
+    } else if (this.type === 'explorer') {
+      if (w1 > 0.001) {
+        const env = windowEnv(u1, 0, 1, 0.16) * w1;
+        const scan = Math.sin(u1 * Math.PI * 2);
+        rotY += scan * 0.42 * env;
+        rotX += (-0.10 + Math.sin(u1 * Math.PI * 4) * 0.06) * env;
+        rotZ += -scan * 0.06 * env;
+        propRotZ += scan * 0.08 * env;
+      }
+      if (w2 > 0.001) {
+        const env = windowEnv(u2, 0, 1, 0.14) * w2;
+        const hop2 = Math.max(0, Math.sin(u2 * Math.PI * 4));
+        bodyY += hop2 * 0.16 * env;
+        scaleY += (hop2 * 0.10 - 0.06) * env;
+        propOffY += Math.max(0, Math.sin((u2 - 0.06) * Math.PI * 4)) * 0.075 * env;
+        propRotX += -0.10 * hop2 * env;
+        rotX += 0.05 * hop2 * env;
+      }
+    } else {
+      if (w1 > 0.001) {
+        const env = windowEnv(u1, 0, 1, 0.18) * w1;
+        const sway = Math.sin(u1 * Math.PI * 2);
+        rotZ += sway * 0.12 * env;
+        rotX += Math.sin(u1 * Math.PI) * 0.08 * env;
+        capTiltZ += sway * 0.10 * env;
+        eyeY = Math.min(eyeY, 1 - 0.72 * Math.sin(u1 * Math.PI) * env);
+        glowBoost += 0.35 * (0.5 + 0.5 * Math.sin(u1 * Math.PI * 2)) * env;
+      }
+      if (w2 > 0.001) {
+        const env = windowEnv(u2, 0, 1, 0.14) * w2;
+        const puff = Math.sin(u2 * Math.PI);
+        const wiggle = Math.sin(u2 * Math.PI * 10);
+        bodyY += Math.max(0, Math.sin(u2 * Math.PI * 2)) * 0.12 * env;
+        scaleY += (0.10 * puff - 0.04) * env;
+        capLiftY += 0.085 * puff * env;
+        capTiltZ += wiggle * 0.11 * puff * env;
+        rotY += wiggle * 0.10 * puff * env;
+        glowBoost += 1.05 * puff * env;
+      }
+    }
+
+    const inv = 1 / Math.sqrt(THREE.MathUtils.clamp(scaleY, 0.78, 1.24));
+    this.bodyPivot.position.y = Math.max(0, bodyY);
+    this.bodyPivot.scale.set(inv, scaleY, inv);
+    this.bodyPivot.rotation.set(rotX, rotY, rotZ);
+
+    const clampedEye = THREE.MathUtils.clamp(eyeY, 0.12, 1.12);
+    this.eyeGroups.forEach((eg) => (eg.scale.y = clampedEye));
+
+    if (this.propPivot && this.restPropPos && this.restPropRot) {
+      this.propPivot.position.set(this.restPropPos.x, this.restPropPos.y + propOffY, this.restPropPos.z);
+      this.propPivot.rotation.set(
+        this.restPropRot.x + propRotX,
+        this.restPropRot.y + (this.type === 'sage' ? 0 : propRotY),
+        this.restPropRot.z + propRotZ
+      );
+    }
+    if (this.orbMesh && this.restOrbY !== undefined) {
+      this.orbMesh.position.y = this.restOrbY + propOffY * 0.45 + Math.sin(lt * 3.0) * 0.02;
+      this.orbMesh.rotation.y = lt * 1.4 + propRotY;
+    }
+    if (this.orbMat) this.orbMat.emissiveIntensity = 1.05 + glowBoost;
+
+    if (this.capPivot && this.restCapPos && this.restCapRot) {
+      this.capPivot.position.set(this.restCapPos.x, this.restCapPos.y + capLiftY, this.restCapPos.z);
+      this.capPivot.rotation.set(this.restCapRot.x, this.restCapRot.y, this.restCapRot.z + capTiltZ);
+    }
+    if (this.spotMat) this.spotMat.emissiveIntensity = 0.38 + glowBoost;
+
+    if (this.tailPivots && this.restTailRotX) {
+      this.tailPivots.forEach((tp, idx) => {
+        tp.rotation.x = this.restTailRotX![idx] + tailWave * (idx === 0 ? 1 : -0.85);
+      });
+    }
+  }
+
+  public dispose(): void {
+    this.group.parent?.remove(this.group);
+    disposeObject3D(this.group);
+  }
+}
+
+// ============================================================================
+// NPCManager — Scene Spawner, Proximity Look-At & Interaction Queries
+// ============================================================================
+
+export class NPCManager {
+  public readonly npcs: NpcFrog[] = [];
+  private readonly scene?: THREE.Scene;
+
+  constructor(scene?: THREE.Scene) {
+    this.scene = scene;
+  }
+
+  public spawn(config: NpcSpawnConfig): NpcFrog {
+    const npc = new NpcFrog(config);
+    this.npcs.push(npc);
+    this.scene?.add(npc.group);
+    return npc;
+  }
+
+  /** Spawns all 4 signature V6 NPCs in a friendly forest-clearing formation. */
+  public spawnDefaultCast(maxAnisotropy = 4): Record<NpcType, NpcFrog> {
+    return {
+      sage: this.spawn({ type: 'sage', position: [-3.2, 0, -1.6], rotationY: 0.48, phaseOffset: 0.0, maxAnisotropy }),
+      racer: this.spawn({ type: 'racer', position: [3.2, 0, -1.6], rotationY: -0.48, phaseOffset: 1.4, maxAnisotropy }),
+      explorer: this.spawn({ type: 'explorer', position: [-2.4, 0, 2.2], rotationY: 0.85, phaseOffset: 2.8, maxAnisotropy }),
+      mushroom: this.spawn({ type: 'mushroom', position: [2.4, 0, 2.2], rotationY: -0.85, phaseOffset: 4.1, maxAnisotropy }),
+    };
+  }
+
+  /** Updates all NPC animations and optionally turns nearby NPCs gently toward the player. */
+  public update(dt: number, playerPosition?: THREE.Vector3): void {
+    for (const npc of this.npcs) {
+      npc.update(dt);
+      if (playerPosition) {
+        const distSq = npc.group.position.distanceToSquared(playerPosition);
+        const lookR = npc.interactRadius * 1.45;
+        if (distSq <= lookR * lookR) {
+          npc.faceTarget(playerPosition, dt);
+        } else {
+          npc.restoreFacing(dt);
+        }
+      }
+    }
+  }
+
+  /** Returns the closest NPC within interaction range of the player (or null). */
+  public findNearestInteractable(playerPosition: THREE.Vector3): NpcFrog | null {
+    let best: NpcFrog | null = null;
+    let bestDistSq = Infinity;
+    for (const npc of this.npcs) {
+      const dSq = npc.group.position.distanceToSquared(playerPosition);
+      if (dSq <= npc.interactRadius * npc.interactRadius && dSq < bestDistSq) {
+        best = npc;
+        bestDistSq = dSq;
+      }
+    }
+    return best;
+  }
+
+  public dispose(): void {
+    for (const npc of this.npcs) npc.dispose();
+    this.npcs.length = 0;
+  }
+}
+
+export function createNpcFrogV6(config: NpcSpawnConfig): NpcFrog {
+  return new NpcFrog(config);
+}
+
+export function createAllNpcsV6(scene?: THREE.Scene, maxAnisotropy = 4): Record<NpcType, NpcFrog> {
+  const manager = new NPCManager(scene);
+  return manager.spawnDefaultCast(maxAnisotropy);
+}
+
+// ============================================================================
+// Compatibility Adapter: NpcSystem (wraps V6 NpcFrog models for engine.ts)
+// ============================================================================
+
 import type { ColliderRegistry } from './collision';
-import { getToonGradientMap } from './interactives';
 import type { MaterialLibrary } from './materials';
-import { getTerrainHeight, SEA_LEVEL } from './terrain';
+import { SEA_LEVEL, getTerrainHeight } from './terrain';
 import type { TongueCandidate, Vec3Like } from './types';
 
 export type NpcId = 'npc_hub_sage' | 'npc_f1_racer' | 'npc_f2_explorer' | 'npc_f3_mushroom';
@@ -32,15 +1871,14 @@ export interface NpcHudState {
   completedQuestIds: string[];
 }
 
-interface NpcEntity {
+interface AdaptedNpcEntity {
   id: NpcId;
   nameAz: string;
+  role: NpcType;
   pos: THREE.Vector3;
   yaw: number;
-  group: THREE.Group;
+  rig: NpcFrog;
   marker: THREE.Group;
-  headGroup: THREE.Group;
-  glassesAccessory?: THREE.Group;
   dialogueIndex: number;
 }
 
@@ -78,332 +1916,81 @@ const RARE_MUSHROOM_COORDS: ReadonlyArray<{ id: string; x: number; z: number; la
   { id: 'rare_mush_east', x: 43.2, z: 72.5, labelAz: 'Şərq sahil göbələyi' },
 ];
 
-function makeCelFrogMat(hex: number, grad: THREE.DataTexture, emissiveHex = 0x000000, emissiveIntensity = 0): THREE.MeshToonMaterial {
-  return new THREE.MeshToonMaterial({
-    color: hex,
-    gradientMap: grad,
-    emissive: emissiveHex,
-    emissiveIntensity,
+function buildAdapterQuestMarker(colorHex: number): THREE.Group {
+  const g = new THREE.Group();
+  const mat = new THREE.MeshToonMaterial({
+    color: colorHex,
+    emissive: colorHex,
+    emissiveIntensity: 0.65,
   });
-}
-
-function buildStylizedFrogNpc(
-  bodyHex: number,
-  bellyHex: number,
-  accentHex: number,
-  grad: THREE.DataTexture,
-  role: 'sage' | 'racer' | 'explorer' | 'mushroom',
-): { group: THREE.Group; headGroup: THREE.Group; glassesAccessory?: THREE.Group } {
-  const group = new THREE.Group();
-  const bodyMat = makeCelFrogMat(bodyHex, grad);
-  const bellyMat = makeCelFrogMat(bellyHex, grad);
-  const accentMat = makeCelFrogMat(accentHex, grad);
-  const cheekMat = makeCelFrogMat(0xff9aa2, grad);
-  const eyeWhiteMat = makeCelFrogMat(0xfdfcf2, grad);
-  const pupilMat = new THREE.MeshBasicMaterial({ color: 0x161a18 });
-  const glintMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-  const goldMat = makeCelFrogMat(0xf6c945, grad, 0xd49a1a, 0.25);
-  const woodMat = makeCelFrogMat(0x7c5334, grad);
-
-  // Mossy stone/grass cushion under feet
-  const footL = new THREE.Mesh(new THREE.SphereGeometry(0.24, 8, 6), bodyMat);
-  footL.scale.set(1.05, 0.42, 1.45);
-  footL.position.set(-0.34, 0.14, 0.18);
-  group.add(footL);
-  const footR = footL.clone();
-  footR.position.x = 0.34;
-  group.add(footR);
-
-  // Plump sitting frog body
-  const torso = new THREE.Mesh(new THREE.SphereGeometry(0.56, 12, 10), bodyMat);
-  torso.scale.set(1.12, 0.92, 1.0);
-  torso.position.set(0, 0.56, 0);
-  torso.castShadow = true;
-  torso.receiveShadow = true;
-  group.add(torso);
-
-  const belly = new THREE.Mesh(new THREE.SphereGeometry(0.45, 10, 8), bellyMat);
-  belly.scale.set(1.0, 0.86, 0.65);
-  belly.position.set(0, 0.52, 0.28);
-  group.add(belly);
-
-  // Little front arms
-  for (const side of [-1, 1]) {
-    const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.11, 0.46, 6), bodyMat);
-    arm.position.set(side * 0.48, 0.48, 0.22);
-    arm.rotation.set(0.45, 0, side * -0.45);
-    arm.castShadow = true;
-    group.add(arm);
-  }
-
-  // Head group for bobbing / nodding animation
-  const headGroup = new THREE.Group();
-  headGroup.position.set(0, 1.06, 0.08);
-  group.add(headGroup);
-
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.46, 12, 10), bodyMat);
-  head.scale.set(1.24, 0.82, 1.02);
-  head.castShadow = true;
-  headGroup.add(head);
-
-  // Cute rosy cheeks
-  for (const side of [-1, 1]) {
-    const cheek = new THREE.Mesh(new THREE.SphereGeometry(0.11, 7, 6), cheekMat);
-    cheek.scale.set(1.2, 0.65, 0.5);
-    cheek.position.set(side * 0.36, -0.05, 0.38);
-    headGroup.add(cheek);
-  }
-
-  // Wide friendly smile rim
-  const smile = new THREE.Mesh(
-    new THREE.TorusGeometry(0.24, 0.028, 6, 12, Math.PI),
-    pupilMat,
+  const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.24, 0), mat);
+  gem.scale.set(0.9, 1.35, 0.9);
+  g.add(gem);
+  const halo = new THREE.Mesh(
+    new THREE.TorusGeometry(0.32, 0.04, 6, 16),
+    new THREE.MeshBasicMaterial({ color: 0xfff4c2, transparent: true, opacity: 0.72 }),
   );
-  smile.position.set(0, -0.06, 0.43);
-  smile.rotation.z = Math.PI;
-  headGroup.add(smile);
-
-  // Bulging expressive eyes
-  for (const side of [-1, 1]) {
-    const bump = new THREE.Mesh(new THREE.SphereGeometry(0.18, 9, 8), bodyMat);
-    bump.position.set(side * 0.26, 0.3, 0.14);
-    headGroup.add(bump);
-
-    const sclera = new THREE.Mesh(new THREE.SphereGeometry(0.135, 8, 7), eyeWhiteMat);
-    sclera.position.set(side * 0.26, 0.3, 0.25);
-    headGroup.add(sclera);
-
-    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.068, 7, 6), pupilMat);
-    pupil.position.set(side * 0.26, 0.29, 0.355);
-    headGroup.add(pupil);
-
-    const glint = new THREE.Mesh(new THREE.SphereGeometry(0.025, 5, 4), glintMat);
-    glint.position.set(side * 0.23, 0.33, 0.39);
-    headGroup.add(glint);
-
-    if (role === 'mushroom') {
-      // Sleepy half-closed eyelids
-      const lid = new THREE.Mesh(
-        new THREE.SphereGeometry(0.145, 8, 6, 0, Math.PI * 2, 0, Math.PI * 0.55),
-        bodyMat,
-      );
-      lid.position.set(side * 0.26, 0.32, 0.25);
-      lid.rotation.x = 0.42;
-      headGroup.add(lid);
-    }
-  }
-
-  let glassesAccessory: THREE.Group | undefined;
-
-  if (role === 'sage') {
-    // Mossy wizard hat + golden beard tuft + wooden staff
-    const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.56, 0.62, 0.08, 10), accentMat);
-    brim.position.set(0, 0.38, -0.02);
-    headGroup.add(brim);
-    const cone = new THREE.Mesh(new THREE.ConeGeometry(0.36, 0.72, 9), accentMat);
-    cone.position.set(0, 0.74, -0.08);
-    cone.rotation.x = -0.18;
-    cone.castShadow = true;
-    headGroup.add(cone);
-    const belt = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.04, 6, 12), goldMat);
-    belt.rotation.x = Math.PI / 2;
-    belt.position.set(0, 0.44, -0.02);
-    headGroup.add(belt);
-    const beard = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.34, 6), eyeWhiteMat);
-    beard.rotation.x = Math.PI + 0.15;
-    beard.position.set(0, -0.22, 0.42);
-    headGroup.add(beard);
-
-    const staff = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.055, 1.55, 6), woodMat);
-    staff.position.set(0.68, 0.78, 0.22);
-    staff.rotation.z = -0.12;
-    group.add(staff);
-    const orb = new THREE.Mesh(new THREE.OctahedronGeometry(0.14, 0), goldMat);
-    orb.position.set(0.77, 1.6, 0.22);
-    group.add(orb);
-  } else if (role === 'racer') {
-    // Red racing headband with flowing tails + tiny checkered flag
-    const band = new THREE.Mesh(new THREE.TorusGeometry(0.46, 0.075, 6, 14), accentMat);
-    band.rotation.x = Math.PI / 2;
-    band.scale.set(1.16, 0.94, 1);
-    band.position.set(0, 0.14, -0.02);
-    headGroup.add(band);
-    for (const i of [-1, 1]) {
-      const tail = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.05, 0.46), accentMat);
-      tail.position.set(i * 0.12, 0.14, -0.58);
-      tail.rotation.y = i * 0.28;
-      tail.rotation.x = -0.2;
-      headGroup.add(tail);
-    }
-    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.035, 1.15, 5), woodMat);
-    pole.position.set(-0.62, 0.85, 0.26);
-    pole.rotation.z = 0.25;
-    group.add(pole);
-    const flag = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.28, 0.04), eyeWhiteMat);
-    flag.position.set(-0.56, 1.28, 0.26);
-    group.add(flag);
-    const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.21, 0.14, 0.05), pupilMat);
-    stripe.position.set(-0.66, 1.35, 0.26);
-    group.add(stripe);
-    const stripe2 = stripe.clone();
-    stripe2.position.set(-0.46, 1.21, 0.26);
-    group.add(stripe2);
-  } else if (role === 'explorer') {
-    // Safari pith helmet + satchel + hidden glasses accessory (revealed when quest completed!)
-    const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.62, 0.07, 10), accentMat);
-    brim.position.set(0, 0.34, 0);
-    headGroup.add(brim);
-    const dome = new THREE.Mesh(
-      new THREE.SphereGeometry(0.38, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.55),
-      accentMat,
-    );
-    dome.position.set(0, 0.36, 0);
-    dome.castShadow = true;
-    headGroup.add(dome);
-    const strap = new THREE.Mesh(new THREE.TorusGeometry(0.38, 0.04, 5, 12), woodMat);
-    strap.rotation.x = Math.PI / 2;
-    strap.position.set(0, 0.38, 0);
-    headGroup.add(strap);
-
-    glassesAccessory = new THREE.Group();
-    for (const side of [-1, 1]) {
-      const rim = new THREE.Mesh(new THREE.TorusGeometry(0.15, 0.025, 6, 14), goldMat);
-      rim.position.set(side * 0.26, 0.29, 0.39);
-      glassesAccessory.add(rim);
-    }
-    const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.03, 0.03), goldMat);
-    bridge.position.set(0, 0.29, 0.4);
-    glassesAccessory.add(bridge);
-    glassesAccessory.visible = false;
-    headGroup.add(glassesAccessory);
-  } else {
-    // Sleepy spotted purple mushroom cap hat
-    const cap = new THREE.Mesh(
-      new THREE.SphereGeometry(0.6, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.58),
-      accentMat,
-    );
-    cap.scale.set(1.16, 0.72, 1.16);
-    cap.position.set(0, 0.36, -0.02);
-    cap.rotation.z = 0.16;
-    cap.castShadow = true;
-    headGroup.add(cap);
-    const spotMat = makeCelFrogMat(0xf8dcff, grad, 0xd88cff, 0.45);
-    for (const [sx, sy, sz] of [
-      [-0.24, 0.62, 0.24],
-      [0.2, 0.68, 0.14],
-      [-0.08, 0.58, -0.32],
-      [0.32, 0.54, -0.18],
-    ] as const) {
-      const sp = new THREE.Mesh(new THREE.SphereGeometry(0.085, 6, 5), spotMat);
-      sp.scale.set(1.1, 0.55, 1.1);
-      sp.position.set(sx, sy, sz);
-      headGroup.add(sp);
-    }
-  }
-
-  return { group, headGroup, glassesAccessory };
-}
-
-function buildQuestMarker(colorHex: number, grad: THREE.DataTexture): THREE.Group {
-  const g = new THREE.Group();
-  const mat = makeCelFrogMat(colorHex, grad, colorHex, 0.7);
-  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.05, 0.38, 6), mat);
-  stem.position.y = 0.22;
-  g.add(stem);
-  const dot = new THREE.Mesh(new THREE.OctahedronGeometry(0.11, 0), mat);
-  dot.position.y = -0.05;
-  g.add(dot);
-  const ring = new THREE.Mesh(
-    new THREE.TorusGeometry(0.32, 0.032, 6, 16),
-    new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 0.7 }),
-  );
-  ring.rotation.x = Math.PI / 2;
-  ring.position.y = -0.16;
-  g.add(ring);
+  halo.rotation.x = Math.PI / 2;
+  g.add(halo);
   return g;
 }
 
-function buildLostGlassesProp(grad: THREE.DataTexture): THREE.Group {
+function buildLostGlassesProp(): THREE.Group {
   const g = new THREE.Group();
-  const padMat = makeCelFrogMat(0x55a846, grad);
-  const goldMat = makeCelFrogMat(0xffd24d, grad, 0xffaa00, 0.65);
-  const lensMat = new THREE.MeshBasicMaterial({ color: 0x9cf8ff, transparent: true, opacity: 0.72 });
-
-  // Small buoyant lilypad saucer so glasses stay visibly dry on plunge pool edge
-  const pad = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.7, 0.14, 12), padMat);
-  pad.position.y = 0.04;
-  g.add(pad);
-
-  const glasses = new THREE.Group();
-  glasses.position.y = 0.34;
-  glasses.name = 'glassesMesh';
-  for (const side of [-1, 1]) {
-    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.038, 7, 16), goldMat);
-    rim.position.set(side * 0.28, 0, 0);
-    glasses.add(rim);
-    const lens = new THREE.Mesh(new THREE.CircleGeometry(0.18, 12), lensMat);
-    lens.position.set(side * 0.28, 0, 0);
-    glasses.add(lens);
+  const mesh = new THREE.Group();
+  mesh.name = 'glassesMesh';
+  const frameMat = new THREE.MeshStandardMaterial({
+    color: 0xf4c445,
+    emissive: 0x996b0e,
+    emissiveIntensity: 0.45,
+    metalness: 0.55,
+    roughness: 0.25,
+  });
+  const lensMat = new THREE.MeshBasicMaterial({
+    color: 0x9be8ff,
+    transparent: true,
+    opacity: 0.72,
+  });
+  for (const s of [-1, 1]) {
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.032, 6, 16), frameMat);
+    rim.position.set(s * 0.22, 0, 0);
+    mesh.add(rim);
+    const lens = new THREE.Mesh(new THREE.CircleGeometry(0.15, 12), lensMat);
+    lens.position.set(s * 0.22, 0, 0);
+    mesh.add(lens);
   }
-  const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.045, 0.045), goldMat);
-  glasses.add(bridge);
-  g.add(glasses);
-
-  const beacon = new THREE.Mesh(
-    new THREE.RingGeometry(0.65, 0.85, 18),
-    new THREE.MeshBasicMaterial({ color: 0xffe47a, side: THREE.DoubleSide, transparent: true, opacity: 0.75 }),
-  );
-  beacon.rotation.x = -Math.PI / 2;
-  beacon.position.y = 0.15;
-  g.add(beacon);
-
+  const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.04, 0.04), frameMat);
+  mesh.add(bridge);
+  g.add(mesh);
   return g;
 }
 
-function buildRarePurpleMushroom(grad: THREE.DataTexture): THREE.Group {
+function buildRarePurpleMushroom(): THREE.Group {
   const g = new THREE.Group();
-  const stemMat = makeCelFrogMat(0xf0e4ff, grad, 0x9f64ff, 0.22);
-  const capMat = makeCelFrogMat(0xb05cff, grad, 0x8e38ff, 0.75);
-  const spotMat = new THREE.MeshBasicMaterial({ color: 0xf7b8ff });
-
-  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.2, 0.62, 8), stemMat);
-  stem.position.y = 0.31;
+  const stem = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.13, 0.2, 0.55, 8),
+    new THREE.MeshToonMaterial({ color: 0xf3e8ff }),
+  );
+  stem.position.y = 0.28;
   g.add(stem);
   const cap = new THREE.Mesh(
-    new THREE.SphereGeometry(0.46, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.56),
-    capMat,
+    new THREE.ConeGeometry(0.46, 0.36, 10),
+    new THREE.MeshToonMaterial({
+      color: 0xa855f7,
+      emissive: 0x7e22ce,
+      emissiveIntensity: 0.72,
+    }),
   );
-  cap.scale.set(1.08, 0.78, 1.08);
-  cap.position.y = 0.58;
-  cap.castShadow = true;
+  cap.position.y = 0.62;
   g.add(cap);
-  for (const [sx, sy, sz] of [
-    [0, 0.9, 0.08],
-    [0.24, 0.78, 0.18],
-    [-0.22, 0.76, -0.14],
-    [0.14, 0.72, -0.28],
-  ] as const) {
-    const sp = new THREE.Mesh(new THREE.SphereGeometry(0.065, 6, 5), spotMat);
-    sp.position.set(sx, sy, sz);
-    g.add(sp);
-  }
-  const aura = new THREE.Mesh(
-    new THREE.RingGeometry(0.55, 0.72, 16),
-    new THREE.MeshBasicMaterial({ color: 0xd088ff, side: THREE.DoubleSide, transparent: true, opacity: 0.7 }),
-  );
-  aura.rotation.x = -Math.PI / 2;
-  aura.position.y = 0.08;
-  g.add(aura);
-
   return g;
 }
 
 export class NpcSystem {
   private readonly group = new THREE.Group();
-  private readonly npcs: NpcEntity[] = [];
+  private readonly npcs: AdaptedNpcEntity[] = [];
   private readonly colliders: ColliderRegistry | null;
 
-  // Quest 2: Race state (Yarışçı Qurbağa)
   private raceActive = false;
   private raceCompleted = false;
   private raceTimer = 0;
@@ -411,24 +1998,22 @@ export class NpcSystem {
   private readonly raceCheckpoints: RaceCheckpointItem[] = [];
   private readonly raceGroup = new THREE.Group();
 
-  // Quest 3: Lost glasses (Eynəkli Kəşfiyyatçı)
   private glassesAccepted = false;
   private glassesFound = false;
   private glassesReturned = false;
   private readonly glassesProp: THREE.Group;
   private readonly glassesPos: THREE.Vector3;
 
-  // Quest 4: 3 Rare purple mushrooms (Yuxulu Göbələkçi)
   private mushroomAccepted = false;
   private mushroomCompleted = false;
   private readonly rareMushrooms: PickupMeshItem[] = [];
 
   private readonly pendingMessages: string[] = [];
+  private readonly _lookVec = new THREE.Vector3();
 
   constructor(scene: THREE.Scene, _mats: MaterialLibrary, colliders?: ColliderRegistry) {
     this.colliders = colliders ?? null;
-    this.group.name = 'FrogNpcSystem';
-    const grad = getToonGradientMap();
+    this.group.name = 'FrogNpcSystemV6';
 
     const defs: ReadonlyArray<{
       id: NpcId;
@@ -436,64 +2021,26 @@ export class NpcSystem {
       x: number;
       z: number;
       yaw: number;
-      bodyHex: number;
-      bellyHex: number;
-      accentHex: number;
-      role: 'sage' | 'racer' | 'explorer' | 'mushroom';
+      role: NpcType;
+      phaseOffset: number;
     }> = [
-      {
-        id: 'npc_hub_sage',
-        nameAz: 'Qoca Müdrik Qurbağa',
-        x: -7.2,
-        z: 85.2,
-        yaw: 0.72,
-        bodyHex: 0x4ca66b,
-        bellyHex: 0xeef5d8,
-        accentHex: 0x3f6e34,
-        role: 'sage',
-      },
-      {
-        id: 'npc_f1_racer',
-        nameAz: 'Yarışçı Qurbağa',
-        x: -38.5,
-        z: 67.5,
-        yaw: 1.45,
-        bodyHex: 0x52c44e,
-        bellyHex: 0xf7f0c6,
-        accentHex: 0xe63946,
-        role: 'racer',
-      },
-      {
-        id: 'npc_f2_explorer',
-        nameAz: 'Eynəkli Kəşfiyyatçı',
-        x: -64.0,
-        z: -24.5,
-        yaw: 0.25,
-        bodyHex: 0x61b878,
-        bellyHex: 0xf2ebd4,
-        accentHex: 0xc9a66b,
-        role: 'explorer',
-      },
-      {
-        id: 'npc_f3_mushroom',
-        nameAz: 'Yuxulu Göbələkçi',
-        x: 46.5,
-        z: 52.5,
-        yaw: -0.95,
-        bodyHex: 0x748fb8,
-        bellyHex: 0xede6fa,
-        accentHex: 0x9b4dca,
-        role: 'mushroom',
-      },
+      { id: 'npc_hub_sage', nameAz: 'Qoca Müdrik Qurbağa', x: -7.2, z: 85.2, yaw: 0.72, role: 'sage', phaseOffset: 0.0 },
+      { id: 'npc_f1_racer', nameAz: 'Yarışçı Qurbağa', x: -38.5, z: 67.5, yaw: 1.45, role: 'racer', phaseOffset: 1.4 },
+      { id: 'npc_f2_explorer', nameAz: 'Eynəkli Kəşfiyyatçı', x: -64.0, z: -24.5, yaw: 0.25, role: 'explorer', phaseOffset: 2.8 },
+      { id: 'npc_f3_mushroom', nameAz: 'Yuxulu Göbələkçi', x: 46.5, z: 52.5, yaw: -0.95, role: 'mushroom', phaseOffset: 4.1 },
     ];
 
     for (const def of defs) {
       const gy = getTerrainHeight(def.x, def.z) - 0.12;
-      const built = buildStylizedFrogNpc(def.bodyHex, def.bellyHex, def.accentHex, grad, def.role);
-      built.group.position.set(def.x, gy, def.z);
-      built.group.rotation.y = def.yaw;
-      built.group.scale.setScalar(1.12);
-      this.group.add(built.group);
+      const rig = new NpcFrog({
+        type: def.role,
+        position: [def.x, gy, def.z],
+        rotationY: def.yaw,
+        phaseOffset: def.phaseOffset,
+        maxAnisotropy: 4,
+      });
+      rig.group.scale.setScalar(1.12);
+      this.group.add(rig.group);
 
       const markerColor =
         def.role === 'sage'
@@ -503,7 +2050,7 @@ export class NpcSystem {
             : def.role === 'explorer'
               ? 0x4cc9f0
               : 0xd088ff;
-      const marker = buildQuestMarker(markerColor, grad);
+      const marker = buildAdapterQuestMarker(markerColor);
       marker.position.set(def.x, gy + 2.55, def.z);
       this.group.add(marker);
 
@@ -522,19 +2069,18 @@ export class NpcSystem {
       this.npcs.push({
         id: def.id,
         nameAz: def.nameAz,
+        role: def.role,
         pos: new THREE.Vector3(def.x, gy, def.z),
         yaw: def.yaw,
-        group: built.group,
+        rig,
         marker,
-        headGroup: built.headGroup,
-        glassesAccessory: built.glassesAccessory,
         dialogueIndex: 0,
       });
     }
 
-    // Build 6 sequential lilypad race checkpoints (hidden until race starts)
+    // 6 sequential lilypad race checkpoints
     this.raceGroup.visible = false;
-    const padMat = makeCelFrogMat(0x52c44e, grad, 0x208030, 0.25);
+    const padMat = new THREE.MeshToonMaterial({ color: 0x52c44e, emissive: 0x208030, emissiveIntensity: 0.25 });
     const ringMat = new THREE.MeshBasicMaterial({
       color: 0xffe45e,
       transparent: true,
@@ -573,19 +2119,19 @@ export class NpcSystem {
     });
     this.group.add(this.raceGroup);
 
-    // Build Lost Glasses prop at plunge pool edge (-56.2, -46.8)
+    // Lost Glasses prop at plunge pool edge (-56.2, -46.8)
     const gx = GLASSES_POS[0];
     const gz = GLASSES_POS[1];
     const gy = Math.max(getTerrainHeight(gx, gz), SEA_LEVEL + 0.08);
     this.glassesPos = new THREE.Vector3(gx, gy + 0.32, gz);
-    this.glassesProp = buildLostGlassesProp(grad);
+    this.glassesProp = buildLostGlassesProp();
     this.glassesProp.position.set(gx, gy + 0.02, gz);
     this.group.add(this.glassesProp);
 
-    // Build 3 rare glowing purple mushrooms
+    // 3 rare glowing purple mushrooms
     RARE_MUSHROOM_COORDS.forEach((m, idx) => {
       const my = getTerrainHeight(m.x, m.z) - 0.08;
-      const mg = buildRarePurpleMushroom(grad);
+      const mg = buildRarePurpleMushroom();
       mg.position.set(m.x, my, m.z);
       this.group.add(mg);
       this.rareMushrooms.push({
@@ -772,7 +2318,6 @@ export class NpcSystem {
       }
       if (this.glassesFound) {
         this.glassesReturned = true;
-        if (npc.glassesAccessory) npc.glassesAccessory.visible = true;
         return {
           npcId,
           message: 'Eynəkli Kəşfiyyatçı: “OHA, eynəyim! Sənə elə bildim ki, iri yaşıl göbələksən — çox sağ ol!”',
@@ -788,7 +2333,6 @@ export class NpcSystem {
       };
     }
 
-    // npc_f3_mushroom
     if (this.mushroomCompleted) {
       const lines = [
         'Yuxulu Göbələkçi: “Zzz... bu göbələklər əla şorba olur... sağ ol, dostum...”',
@@ -844,20 +2388,17 @@ export class NpcSystem {
   }
 
   public update(dt: number, elapsed: number, playerPos: Vec3Like): void {
-    // Animate NPC idle bobbing & floating quest markers
+    this._lookVec.set(playerPos.x, playerPos.y, playerPos.z);
+
     for (let i = 0; i < this.npcs.length; i++) {
       const npc = this.npcs[i];
-      const breathe = Math.sin(elapsed * 2.1 + i * 1.3);
-      npc.headGroup.position.y = 1.06 + breathe * 0.035;
-      npc.headGroup.rotation.z = Math.sin(elapsed * 1.2 + i) * 0.05;
+      npc.rig.update(dt);
 
       const dist = Math.hypot(playerPos.x - npc.pos.x, playerPos.z - npc.pos.z);
       if (dist < 7.0) {
-        const targetYaw = Math.atan2(playerPos.x - npc.pos.x, playerPos.z - npc.pos.z);
-        let diff = targetYaw - npc.group.rotation.y;
-        while (diff > Math.PI) diff -= Math.PI * 2;
-        while (diff < -Math.PI) diff += Math.PI * 2;
-        npc.group.rotation.y += diff * (1 - Math.exp(-5 * dt));
+        npc.rig.faceTarget(this._lookVec, dt);
+      } else {
+        npc.rig.restoreFacing(dt);
       }
 
       const questDone =
@@ -869,7 +2410,6 @@ export class NpcSystem {
       npc.marker.rotation.y = elapsed * 1.8 + i;
     }
 
-    // Animate & auto-pickup lost glasses
     if (!this.glassesFound) {
       const mesh = this.glassesProp.getObjectByName('glassesMesh');
       if (mesh) {
@@ -883,7 +2423,6 @@ export class NpcSystem {
       }
     }
 
-    // Animate & auto-pickup rare purple mushrooms
     for (const rm of this.rareMushrooms) {
       if (rm.collected) continue;
       rm.group.scale.setScalar(1 + Math.sin(elapsed * 2.8 + rm.phase) * 0.06);
@@ -898,7 +2437,6 @@ export class NpcSystem {
       }
     }
 
-    // Update 6-lilypad race
     if (this.raceActive) {
       this.raceTimer -= dt;
       const curCp = this.raceCheckpoints[this.raceIndex];
@@ -966,8 +2504,6 @@ export class NpcSystem {
       this.glassesFound = true;
       this.glassesReturned = true;
       this.glassesProp.visible = false;
-      const exp = this.npcs.find((n) => n.id === 'npc_f2_explorer');
-      if (exp?.glassesAccessory) exp.glassesAccessory.visible = true;
     }
     if (ids.includes('quest_mushrooms')) {
       this.mushroomCompleted = true;
@@ -989,8 +2525,6 @@ export class NpcSystem {
     this.glassesFound = false;
     this.glassesReturned = false;
     this.glassesProp.visible = true;
-    const exp = this.npcs.find((n) => n.id === 'npc_f2_explorer');
-    if (exp?.glassesAccessory) exp.glassesAccessory.visible = false;
 
     this.mushroomAccepted = false;
     this.mushroomCompleted = false;
@@ -1003,6 +2537,8 @@ export class NpcSystem {
   }
 
   public dispose(): void {
+    for (const npc of this.npcs) npc.rig.dispose();
     this.group.parent?.remove(this.group);
   }
 }
+
