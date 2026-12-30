@@ -1133,6 +1133,18 @@ export class FrogPlayer {
   private jawAngle = 0;
   private landSquash = 0;
   private landSquashVel = 0;
+  private squashOffset = 0;
+  private squashVel = 0;
+  private moveBlend = 0;
+  private airBlend = 0;
+  private glideBlend = 0;
+  private crouchBlend = 0;
+  private smoothedSpeed = 0;
+  private smoothedVy = 0;
+  private prevTowerLift = 0;
+  private prevLanternZ = 0;
+  private prevScarfX = 0.08;
+  private lanternVelZ = 0;
 
   private readonly tongue = {
     active: false,
@@ -1910,7 +1922,22 @@ export class FrogPlayer {
 
   /** Trigger cushioned spring landing squash (strength in [0.1, 1.0]). */
   public triggerLandSquash(strength = 0.65): void {
-    this.landSquash = Math.max(this.landSquash, THREE.MathUtils.clamp(strength, 0.1, 1.0));
+    const s = THREE.MathUtils.clamp(strength, 0.1, 1.0);
+    this.landSquash = Math.max(this.landSquash, s);
+    this.squashVel -= s * 3.4;
+  }
+
+  /**
+   * Apply a bidirectional squash-and-stretch impulse to the spring-damper.
+   * Positive impulse = joyful vertical stretch (jump takeoff / mushroom bounce).
+   * Negative impulse = cozy belly squash (landing cushion / crouch tap).
+   */
+  public triggerSquashImpulse(impulse: number): void {
+    const clamped = THREE.MathUtils.clamp(impulse, -6.5, 6.8);
+    this.squashVel += clamped * 0.62;
+    if (clamped < -0.6) {
+      this.landSquash = Math.max(this.landSquash, THREE.MathUtils.clamp(Math.abs(clamped) * 0.14, 0.12, 0.85));
+    }
   }
 
   /** Returns the world-space origin of the middle frog's mouth for tongue launching. */
@@ -1956,6 +1983,7 @@ export class FrogPlayer {
     if (input.jumpPressed && this.isGrounded) {
       this.velocity.y = 9.4;
       this.isGrounded = false;
+      this.triggerSquashImpulse(4.4);
     }
 
     this.isGliding = Boolean(input.glideHeld) && !this.isGrounded && this.velocity.y < 0.2;
@@ -1987,25 +2015,47 @@ export class FrogPlayer {
 
   /**
    * Per-frame animation update:
-   * - Smooth C1 squash/stretch during hops, jumps & landings
+   * - Cute, silky-smooth blended walking waddle-hop (zero hard snapping)
+   * - Bidirectional spring-damper squash & stretch on takeoff, bounce, crouch & landing
    * - 3 Genshin-style idle animations + natural double blinking when standing still
-   * - Articulated middle jaw & tongue projectile
-   * - Swaying scarf, brass lantern & gliding canopy
+   * - Articulated middle jaw & snappy tongue projectile
+   * - Secondary spring motion on scarf, brass lantern & gliding canopy
    */
   public update(dt: number, state?: FrogMotionState): void {
     const safeDt = Math.min(Math.max(dt, 0), 0.05);
     this.elapsed += safeDt;
     const t = this.elapsed;
 
-    const hSpeed = state?.horizontalSpeed ?? Math.hypot(this.velocity.x, this.velocity.z);
-    const vVel = state?.verticalVelocity ?? this.velocity.y;
+    const rawHSpeed = state?.horizontalSpeed ?? Math.hypot(this.velocity.x, this.velocity.z);
+    const rawVVel = state?.verticalVelocity ?? this.velocity.y;
     const grounded = state?.isGrounded ?? this.isGrounded;
     const gliding = state?.isGliding ?? this.isGliding;
-    const crouch = THREE.MathUtils.clamp(state?.crouchCharge ?? 0, 0, 1);
+    const crouchTarget = THREE.MathUtils.clamp(state?.crouchCharge ?? 0, 0, 1);
 
-    // Spring-damper decay on landing impact squash
+    // Smooth input signals for silky transitions
+    this.smoothedSpeed = THREE.MathUtils.damp(this.smoothedSpeed, rawHSpeed, 12, safeDt);
+    this.smoothedVy = THREE.MathUtils.damp(this.smoothedVy, rawVVel, 14, safeDt);
+    const moveTarget = grounded && !gliding && rawHSpeed > 0.22 ? THREE.MathUtils.clamp((rawHSpeed - 0.15) / 3.2, 0.22, 1.0) : 0;
+    this.moveBlend = THREE.MathUtils.damp(this.moveBlend, moveTarget, 11, safeDt);
+    this.airBlend = THREE.MathUtils.damp(this.airBlend, !grounded && !gliding ? 1 : 0, 14, safeDt);
+    this.glideBlend = THREE.MathUtils.damp(this.glideBlend, gliding ? 1 : 0, 10, safeDt);
+    this.crouchBlend = THREE.MathUtils.damp(this.crouchBlend, crouchTarget, 15, safeDt);
+
+    // Bidirectional spring-damper for squash/stretch (takeoff pop + cushioned landing rebound)
+    const sqK = 195;
+    const sqC = 17.5;
+    const sqForce = -sqK * this.squashOffset - sqC * this.squashVel;
+    this.squashVel += sqForce * safeDt;
+    this.squashOffset += this.squashVel * safeDt;
+    this.squashOffset = THREE.MathUtils.clamp(this.squashOffset, -0.34, 0.34);
+    if (Math.abs(this.squashOffset) < 0.001 && Math.abs(this.squashVel) < 0.002) {
+      this.squashOffset = 0;
+      this.squashVel = 0;
+    }
+
+    // Legacy landSquash gentle decay (kept in sync if triggered directly)
     if (this.landSquash > 0.001 || Math.abs(this.landSquashVel) > 0.001) {
-      const springF = -140 * this.landSquash - 18 * this.landSquashVel;
+      const springF = -150 * this.landSquash - 19 * this.landSquashVel;
       this.landSquashVel += springF * safeDt;
       this.landSquash += this.landSquashVel * safeDt;
       if (Math.abs(this.landSquash) < 0.002 && Math.abs(this.landSquashVel) < 0.002) {
@@ -2014,112 +2064,45 @@ export class FrogPlayer {
       }
     }
 
-    // Reset per-frame pose cleanly
-    this.towerPivot.position.set(0, 0, 0);
-    this.towerPivot.rotation.set(0, 0, 0);
-    this.towerPivot.scale.set(1, 1, 1);
-    this.bottomFrog.rotation.set(0, 0, 0);
-    this.middleFrog.rotation.set(0, 0, 0);
-    this.topFrog.rotation.set(0, 0, 0);
-    this.topFrog.position.y = this.restTopY;
-    this.lanternSwingGroup.position.y = this.restLanternY;
-    this.bottomThighs.forEach((lg) => (lg.rotation.x = 0));
-
-    this.leafParachute.visible = gliding;
-    this.lilyParasolGroup.visible = gliding;
+    this.leafParachute.visible = gliding || this.glideBlend > 0.08;
+    this.lilyParasolGroup.visible = gliding || this.glideBlend > 0.08;
 
     let idleJawBonus = 0;
     let bEyeY = evaluateBlink(t, 0.3);
     let mEyeY = evaluateBlink(t, 1.5);
     let tEyeY = evaluateBlink(t, 2.7);
 
-    if (gliding) {
-      this.idleTimer = 0;
-      this.towerPivot.position.y = Math.sin(t * 2.8) * 0.06;
-      this.towerPivot.rotation.z = Math.sin(t * 2.4) * 0.08;
-      this.leafParachute.rotation.y = Math.sin(t * 2.0) * 0.20;
-      this.lilyCanopyPivot.rotation.z = Math.sin(t * 2.6) * 0.10;
-      this.scarfTailPivot.rotation.x = 0.56 + Math.sin(t * 7.2) * 0.18;
-      this.lanternSwingGroup.rotation.z = -this.towerPivot.rotation.z * 0.8 + Math.sin(t * 2.8) * 0.10;
-    } else if (!grounded) {
-      // Airborne jump / fall pose with smooth vertical stretch & hind-leg tuck/kick
-      this.idleTimer = 0;
-      const stretch = THREE.MathUtils.clamp(1 + vVel * 0.022, 0.88, 1.20);
-      const inv = 1 / Math.sqrt(stretch);
-      this.towerPivot.scale.set(inv, stretch, inv);
-      this.bottomThighs.forEach((lg) => (lg.rotation.x = THREE.MathUtils.clamp(vVel * 0.06, -0.25, 0.52)));
-      this.middleFrog.rotation.x = THREE.MathUtils.clamp(-vVel * 0.015, -0.14, 0.14);
-      this.topFrog.rotation.x = THREE.MathUtils.clamp(-vVel * 0.025, -0.20, 0.20);
-      this.scarfTailPivot.rotation.x = 0.42 + THREE.MathUtils.clamp(-vVel * 0.05, -0.15, 0.45);
-      this.lanternSwingGroup.rotation.z = Math.sin(t * 5.0) * 0.18;
-    } else if (crouch > 0.02) {
-      // Anticipation charge squash
-      this.idleTimer = 0;
-      const sy = 1 - 0.28 * crouch;
-      const sxz = 1 / Math.sqrt(sy);
-      this.towerPivot.scale.set(sxz, sy, sxz);
-      this.scarfTailPivot.rotation.x = 0.06;
-      this.lanternSwingGroup.rotation.z = Math.sin(t * 14) * 0.04 * crouch;
-    } else if (hSpeed > 0.25) {
-      // Smooth C1-continuous running hop-hop cadence
-      this.idleTimer = 0;
-      this.hopPhase = (this.hopPhase + safeDt * (1.25 + hSpeed * 0.14)) % 1;
-      const p = this.hopPhase;
-      let lift = 0;
-      let sy = 1.0;
-      let legKick = 0;
-      let topBounce = 0;
-
-      if (p < 0.22) {
-        const dip = Math.sin((p / 0.22) * Math.PI);
-        sy = 1.0 - 0.18 * dip;
-        legKick = -0.14 * dip;
-        topBounce = -0.02 * dip;
-      } else if (p < 0.78) {
-        const u = (p - 0.22) / 0.56;
-        lift = 4 * u * (1 - u) * THREE.MathUtils.clamp(0.28 + hSpeed * 0.04, 0.25, 0.62);
-        const launch = Math.sin(smoothstep(0, 0.34, u) * Math.PI) * 0.14;
-        const preLand = Math.sin(smoothstep(0.68, 1.0, u) * Math.PI) * 0.09;
-        sy = 1.0 + launch + preLand;
-        legKick = Math.sin(u * Math.PI) * 0.44;
-        topBounce = Math.sin(THREE.MathUtils.clamp((u - 0.08) / 0.92, 0, 1) * Math.PI) * 0.045;
-      } else {
-        const u = (p - 0.78) / 0.22;
-        const sq = Math.sin(u * Math.PI) * (1 - 0.25 * u);
-        sy = 1.0 - 0.19 * sq;
-        legKick = -0.10 * sq;
-        topBounce = -0.025 * sq;
-      }
-
-      const inv = 1 / Math.sqrt(THREE.MathUtils.clamp(sy, 0.72, 1.28));
-      const ang = p * Math.PI * 2;
-      this.towerPivot.position.y = lift;
-      this.towerPivot.scale.set(inv, sy, inv);
-      this.middleFrog.rotation.z = Math.sin(ang - 0.45) * 0.045;
-      this.topFrog.rotation.z = Math.sin(ang - 0.95) * 0.072;
-      this.topFrog.position.y = this.restTopY + topBounce;
-      this.bottomThighs.forEach((lg) => (lg.rotation.x = legKick));
-      this.scarfTailPivot.rotation.x = 0.24 + lift * 0.6 + Math.sin(ang - 0.6) * 0.14;
-      this.lanternSwingGroup.rotation.z = Math.sin(ang - 0.5) * 0.24;
-    } else {
-      // Standing still — 3 Genshin-style Idle Animations + breathing & double blinks
+    // ------------------------------------------------------------------
+    // 1. IDLE POSE (3 Genshin-style idle clips + cozy breathing)
+    // ------------------------------------------------------------------
+    const idleWeight = THREE.MathUtils.clamp(
+      1 - Math.max(this.moveBlend, this.airBlend, this.glideBlend, this.crouchBlend * 0.7),
+      0,
+      1,
+    );
+    if (grounded && !gliding && rawHSpeed <= 0.25 && crouchTarget < 0.05) {
       this.idleTimer += safeDt;
-      const it = this.idleTimer;
-      const breathe = Math.sin(t * 2.2) * 0.022;
-      let sy = 1 + breathe;
-      let bPitch = 0;
-      let bYaw = 0;
-      let mPitch = 0;
-      let mYaw = 0;
-      let mRoll = Math.sin(t * 1.45) * 0.014;
-      let tPitch = 0;
-      let tYaw = 0;
-      let tRoll = Math.sin(t * 1.45 + 0.55) * 0.020;
-      let tBounce = 0;
-      let scarfX = 0.08 + Math.sin(t * 2.9) * 0.08;
-      let lanternZ = Math.sin(t * 2.1) * 0.07;
-      let lanternLift = 0;
+    } else {
+      this.idleTimer = THREE.MathUtils.damp(this.idleTimer, 0, 6, safeDt);
+    }
+    const it = this.idleTimer;
+    const breathe = Math.sin(t * 2.35) * 0.020;
 
+    let iSy = 1 + breathe;
+    let iBPitch = 0;
+    let iBYaw = 0;
+    let iMPitch = 0;
+    let iMYaw = 0;
+    let iMRoll = Math.sin(t * 1.45) * 0.014;
+    let iTPitch = 0;
+    let iTYaw = 0;
+    let iTRoll = Math.sin(t * 1.45 + 0.55) * 0.022;
+    let iTBounce = Math.sin(t * 2.35 - 0.5) * 0.006;
+    let iScarfX = 0.08 + Math.sin(t * 2.8) * 0.07;
+    let iLanternZ = Math.sin(t * 2.0) * 0.065;
+    let iLanternLift = 0;
+
+    if (idleWeight > 0.01 && it > 0.05) {
       let w1 = 0, u1 = 0, w2 = 0, u2 = 0, w3 = 0, u3 = 0;
       if (this.idleVariant === 'idle1') {
         w1 = 1;
@@ -2145,65 +2128,189 @@ export class FrogPlayer {
       }
 
       if (w1 > 0.001) {
-        const env = windowEnv(u1, 0, 1, 0.16) * w1;
+        const env = windowEnv(u1, 0, 1, 0.16) * w1 * idleWeight;
         const sweep = Math.sin(u1 * Math.PI * 2);
-        tYaw += sweep * 0.44 * env;
-        tPitch += (-0.08 + Math.sin(u1 * Math.PI * 4) * 0.06) * env;
-        tRoll += -sweep * 0.10 * env;
-        mYaw += sweep * 0.20 * env;
-        lanternZ += (0.22 + sweep * 0.18) * env;
-        lanternLift += 0.05 * Math.sin(u1 * Math.PI) * env;
-        bYaw += sweep * 0.07 * env;
-        scarfX += 0.10 * Math.abs(sweep) * env;
+        iTYaw += sweep * 0.42 * env;
+        iTPitch += (-0.08 + Math.sin(u1 * Math.PI * 4) * 0.05) * env;
+        iTRoll += -sweep * 0.09 * env;
+        iMYaw += sweep * 0.18 * env;
+        iLanternZ += (0.20 + sweep * 0.16) * env;
+        iLanternLift += 0.04 * Math.sin(u1 * Math.PI) * env;
+        iBYaw += sweep * 0.06 * env;
+        iScarfX += 0.09 * Math.abs(sweep) * env;
       }
       if (w2 > 0.001) {
-        const drowsy = windowEnv(u2, 0.04, 0.68, 0.18) * w2;
-        const startle = windowEnv(u2, 0.66, 0.94, 0.12) * w2;
+        const drowsy = windowEnv(u2, 0.04, 0.68, 0.18) * w2 * idleWeight;
+        const startle = windowEnv(u2, 0.66, 0.94, 0.12) * w2 * idleWeight;
         const nod = Math.sin(THREE.MathUtils.clamp((u2 - 0.06) / 0.60, 0, 1) * Math.PI);
-        tPitch += 0.30 * nod * drowsy;
-        tRoll += Math.sin(u2 * Math.PI * 3) * 0.12 * drowsy;
-        mPitch += 0.08 * nod * drowsy;
+        iTPitch += 0.28 * nod * drowsy;
+        iTRoll += Math.sin(u2 * Math.PI * 3) * 0.10 * drowsy;
+        iMPitch += 0.07 * nod * drowsy;
         tEyeY = Math.min(tEyeY, 1 - 0.78 * nod * drowsy);
         const pop = Math.sin(THREE.MathUtils.clamp((u2 - 0.66) / 0.28, 0, 1) * Math.PI);
-        tBounce += 0.13 * pop * startle;
-        tPitch += -0.14 * pop * startle;
-        mRoll += Math.sin((u2 - 0.66) * Math.PI * 9) * 0.08 * startle;
-        sy += -0.06 * Math.sin(THREE.MathUtils.clamp((u2 - 0.78) / 0.16, 0, 1) * Math.PI) * startle;
-        lanternZ += Math.sin((u2 - 0.66) * Math.PI * 8) * 0.22 * startle;
+        iTBounce += 0.10 * pop * startle;
+        iTPitch += -0.12 * pop * startle;
+        iMRoll += Math.sin((u2 - 0.66) * Math.PI * 9) * 0.07 * startle;
+        iSy += -0.05 * Math.sin(THREE.MathUtils.clamp((u2 - 0.78) / 0.16, 0, 1) * Math.PI) * startle;
+        iLanternZ += Math.sin((u2 - 0.66) * Math.PI * 8) * 0.18 * startle;
         if (startle > 0.2) tEyeY = Math.max(tEyeY, 1 + 0.08 * pop);
       }
       if (w3 > 0.001) {
-        const env = windowEnv(u3, 0, 1, 0.15) * w3;
+        const env = windowEnv(u3, 0, 1, 0.15) * w3 * idleWeight;
         const beat1 = Math.max(0, Math.sin(u3 * Math.PI * 4));
         const beat2 = Math.max(0, Math.sin((u3 - 0.08) * Math.PI * 4));
         const beat3 = Math.max(0, Math.sin((u3 - 0.16) * Math.PI * 4));
-        sy += (beat1 * 0.075 - 0.03) * env;
-        bPitch += -0.05 * beat1 * env;
-        mRoll += Math.sin(u3 * Math.PI * 4) * 0.095 * env;
-        tBounce += beat3 * 0.14 * env;
-        tRoll += -Math.sin(u3 * Math.PI * 4) * 0.14 * env;
-        lanternZ += (0.26 * Math.sin(u3 * Math.PI * 4) + 0.12) * env;
-        lanternLift += 0.08 * beat2 * env;
-        scarfX += (0.34 * beat2 + 0.14) * env;
-        idleJawBonus += 0.24 * beat2 * env;
+        iSy += (beat1 * 0.065 - 0.025) * env;
+        iBPitch += -0.04 * beat1 * env;
+        iMRoll += Math.sin(u3 * Math.PI * 4) * 0.085 * env;
+        iTBounce += beat3 * 0.11 * env;
+        iTRoll += -Math.sin(u3 * Math.PI * 4) * 0.12 * env;
+        iLanternZ += (0.22 * Math.sin(u3 * Math.PI * 4) + 0.10) * env;
+        iLanternLift += 0.06 * beat2 * env;
+        iScarfX += (0.28 * beat2 + 0.12) * env;
+        idleJawBonus += 0.20 * beat2 * env;
       }
-
-      const inv = 1 / Math.sqrt(THREE.MathUtils.clamp(sy, 0.78, 1.24));
-      this.towerPivot.scale.set(inv, sy, inv);
-      this.bottomFrog.rotation.set(bPitch, bYaw, 0);
-      this.middleFrog.rotation.set(mPitch, mYaw, mRoll);
-      this.topFrog.rotation.set(tPitch, tYaw, tRoll);
-      this.topFrog.position.y = this.restTopY + tBounce;
-      this.scarfTailPivot.rotation.x = scarfX;
-      this.lanternSwingGroup.rotation.z = lanternZ;
-      this.lanternSwingGroup.position.y = this.restLanternY + lanternLift;
     }
 
-    // Apply landing spring squash cleanly on top
-    if (Math.abs(this.landSquash) > 0.002) {
-      const syMul = THREE.MathUtils.clamp(1 - this.landSquash * 0.26, 0.72, 1.18);
-      const sxzMul = 1 / Math.sqrt(syMul);
-      this.towerPivot.scale.multiply(new THREE.Vector3(sxzMul, syMul, sxzMul));
+    // ------------------------------------------------------------------
+    // 2. CUTE SMOOTH WALKING / WADDLE-HOP (grounded locomotion)
+    // ------------------------------------------------------------------
+    // Smooth continuous cadence — gentler & bouncier than a stiff piston hop
+    const speedFactor = THREE.MathUtils.clamp(this.smoothedSpeed / 7.5, 0, 1.25);
+    const gaitRate = 1.05 + this.smoothedSpeed * 0.14;
+    if (this.moveBlend > 0.01) {
+      this.hopPhase = (this.hopPhase + safeDt * gaitRate * Math.PI * 2) % (Math.PI * 2);
+    }
+    const ph = this.hopPhase;
+    // Two soft pitter-patter bounces per full left-right waddle stride
+    const bounceArc = Math.abs(Math.sin(ph)); // smooth 0..1..0
+    const softHop = Math.pow(bounceArc, 0.82); // plump rounded airtime feel
+    const strideSin = Math.sin(ph); // -1..+1 alternating waddle
+
+    const wLift = softHop * (0.09 + 0.11 * speedFactor) * (1 - this.crouchBlend * 0.65);
+    const wSy = 1.0 + (softHop * 0.095 - 0.048) * (1 - this.crouchBlend * 0.5);
+    const wForwardLean = (0.055 + 0.075 * speedFactor) * (1 - this.crouchBlend * 0.45);
+    const wRollBottom = strideSin * 0.055 * (0.65 + 0.35 * speedFactor);
+    const wRollMiddle = Math.sin(ph - 0.42) * 0.068 * (0.65 + 0.35 * speedFactor);
+    const wRollTop = Math.sin(ph - 0.88) * 0.095 * (0.65 + 0.35 * speedFactor);
+    const wTopBounce = Math.sin(ph * 2 - 0.75) * 0.024 * (0.6 + 0.4 * speedFactor);
+    const wScarfX = 0.22 + 0.28 * speedFactor + Math.sin(ph * 2 - 0.55) * 0.12;
+    const wLanternZ = Math.sin(ph - 0.65) * (0.18 + 0.10 * speedFactor);
+
+    // ------------------------------------------------------------------
+    // 3. AIRBORNE JUMP / FALL POSE (smooth stretch + expressive tilt)
+    // ------------------------------------------------------------------
+    const vyNorm = THREE.MathUtils.clamp(this.smoothedVy / 10.5, -1.15, 1.15);
+    const aSy = 1.0 + vyNorm * 0.14 - Math.abs(vyNorm) * 0.03; // tall on takeoff, round at apex, sleek falling
+    const aLegL = THREE.MathUtils.clamp(vyNorm * 0.42, -0.22, 0.48);
+    const aLegR = THREE.MathUtils.clamp(vyNorm * 0.42 - 0.06, -0.24, 0.46);
+    const aPitchBottom = -vyNorm * 0.07;
+    const aPitchMiddle = -vyNorm * 0.11;
+    const aPitchTop = -vyNorm * 0.16;
+    const aScarfX = 0.38 + THREE.MathUtils.clamp(-vyNorm * 0.36, -0.18, 0.42);
+    const aLanternZ = Math.sin(t * 5.2) * 0.14 - vyNorm * 0.10;
+
+    // ------------------------------------------------------------------
+    // 4. GLIDE POSE (soft floating sway with leaf canopy)
+    // ------------------------------------------------------------------
+    const gLift = Math.sin(t * 2.8) * 0.055;
+    const gRoll = Math.sin(t * 2.2) * 0.075;
+    const gScarfX = 0.54 + Math.sin(t * 7.0) * 0.16;
+    const gLanternZ = -gRoll * 0.75 + Math.sin(t * 2.8) * 0.09;
+
+    // ------------------------------------------------------------------
+    // 5. BLEND ALL STATES SMOOTHLY (zero snapping!)
+    // ------------------------------------------------------------------
+    const mb = this.moveBlend;
+    const ab = this.airBlend;
+    const gb = this.glideBlend;
+    const cb = this.crouchBlend;
+
+    let towerLift = 0;
+    towerLift = THREE.MathUtils.lerp(towerLift, wLift, mb);
+    towerLift = THREE.MathUtils.lerp(towerLift, 0, ab);
+    towerLift = THREE.MathUtils.lerp(towerLift, gLift, gb);
+    this.prevTowerLift = THREE.MathUtils.damp(this.prevTowerLift, towerLift, 16, safeDt);
+
+    let sy = iSy;
+    sy = THREE.MathUtils.lerp(sy, wSy, mb);
+    sy = THREE.MathUtils.lerp(sy, aSy, ab);
+    sy = THREE.MathUtils.lerp(sy, 1.02 + Math.sin(t * 2.6) * 0.025, gb);
+
+    // Apply anticipation crouch charge smoothly if held
+    sy *= 1 - 0.18 * cb;
+
+    // Apply bidirectional spring-damper squash/stretch cleanly on top
+    const springMul = THREE.MathUtils.clamp(1 + this.squashOffset, 0.72, 1.30);
+    const landLegacyMul = THREE.MathUtils.clamp(1 - this.landSquash * 0.12, 0.85, 1.08);
+    sy = THREE.MathUtils.clamp(sy * springMul * landLegacyMul, 0.68, 1.32);
+    const invXZ = 1 / Math.sqrt(sy);
+
+    // Forward lean & gentle waddle rolls
+    const towerPitch = THREE.MathUtils.lerp(
+      THREE.MathUtils.lerp(0, wForwardLean, mb),
+      aPitchBottom * 0.35,
+      ab,
+    );
+    const bPitch = THREE.MathUtils.lerp(iBPitch, 0, mb) * (1 - ab) + aPitchBottom * ab;
+    const bYaw = iBYaw * (1 - mb * 0.7);
+    const bRoll = wRollBottom * mb + gRoll * gb * 0.45;
+
+    const mPitch = THREE.MathUtils.lerp(iMPitch, wForwardLean * 0.28, mb) * (1 - ab) + aPitchMiddle * ab;
+    const mYaw = iMYaw * (1 - mb * 0.8);
+    const mRoll = THREE.MathUtils.lerp(iMRoll, wRollMiddle, mb) * (1 - gb) + gRoll * 0.6 * gb;
+
+    const tPitch = THREE.MathUtils.lerp(iTPitch, wForwardLean * 0.18, mb) * (1 - ab) + aPitchTop * ab;
+    const tYaw = iTYaw * (1 - mb * 0.85);
+    const tRoll = THREE.MathUtils.lerp(iTRoll, wRollTop, mb) * (1 - gb) - gRoll * 0.45 * gb;
+
+    const tBounce = THREE.MathUtils.lerp(iTBounce, wTopBounce, mb) * (1 - ab) + THREE.MathUtils.clamp(-vyNorm * 0.025, -0.04, 0.03) * ab;
+
+    // Alternating playful hind-leg kicks (soft, rounded, frog-like)
+    const wLegL = Math.max(-0.22, Math.sin(ph) * 0.34) * (1 - cb * 0.5);
+    const wLegR = Math.max(-0.22, Math.sin(ph + Math.PI) * 0.34) * (1 - cb * 0.5);
+    const legL = THREE.MathUtils.lerp(0, wLegL, mb) * (1 - ab) + aLegL * ab;
+    const legR = THREE.MathUtils.lerp(0, wLegR, mb) * (1 - ab) + aLegR * ab;
+
+    // Secondary motion: scarf & brass lantern pendulum follow-through
+    const targetScarfX = THREE.MathUtils.lerp(
+      THREE.MathUtils.lerp(THREE.MathUtils.lerp(iScarfX, wScarfX, mb), aScarfX, ab),
+      gScarfX,
+      gb,
+    );
+    this.prevScarfX = THREE.MathUtils.damp(this.prevScarfX, targetScarfX, 11, safeDt);
+
+    const targetLanternZ = THREE.MathUtils.lerp(
+      THREE.MathUtils.lerp(THREE.MathUtils.lerp(iLanternZ, wLanternZ, mb), aLanternZ, ab),
+      gLanternZ,
+      gb,
+    );
+    const lForce = -95 * (this.prevLanternZ - targetLanternZ) - 11 * this.lanternVelZ;
+    this.lanternVelZ += lForce * safeDt;
+    this.prevLanternZ += this.lanternVelZ * safeDt;
+
+    // Apply transforms cleanly
+    this.towerPivot.position.set(0, this.prevTowerLift, 0);
+    this.towerPivot.rotation.set(towerPitch, 0, gRoll * gb);
+    this.towerPivot.scale.set(invXZ, sy, invXZ);
+
+    this.bottomFrog.rotation.set(bPitch, bYaw, bRoll);
+    this.middleFrog.rotation.set(mPitch, mYaw, mRoll);
+    this.topFrog.rotation.set(tPitch, tYaw, tRoll);
+    this.topFrog.position.y = this.restTopY + tBounce;
+
+    if (this.bottomThighs[0]) this.bottomThighs[0].rotation.x = legL;
+    if (this.bottomThighs[1]) this.bottomThighs[1].rotation.x = legR;
+
+    this.scarfTailPivot.rotation.x = this.prevScarfX;
+    this.lanternSwingGroup.rotation.z = this.prevLanternZ;
+    this.lanternSwingGroup.position.y = this.restLanternY + iLanternLift * (1 - mb);
+
+    if (gliding || this.glideBlend > 0.05) {
+      this.leafParachute.rotation.y = Math.sin(t * 2.0) * 0.18;
+      this.lilyCanopyPivot.rotation.z = Math.sin(t * 2.6) * 0.09;
+      this.leafParachute.scale.setScalar(THREE.MathUtils.clamp(this.glideBlend, 0.01, 1));
+      this.lilyParasolGroup.scale.setScalar(THREE.MathUtils.clamp(this.glideBlend, 0.01, 1));
     }
 
     // Apply eye blinking on all 3 tiers
@@ -2214,7 +2321,7 @@ export class FrogPlayer {
     // Lantern flame flicker
     this.lanternCore.scale.setScalar(1 + Math.sin(t * 9.0) * 0.08);
 
-    // Middle frog articulated jaw + tongue launch
+    // Middle frog articulated jaw + tongue launch (restored & made extra snappy)
     let targetJaw = this.forceJawOpen ? 0.72 : idleJawBonus;
     if (this.tongue.active) {
       this.tongue.timer += safeDt;
@@ -2225,13 +2332,13 @@ export class FrogPlayer {
         this.tongueTip.visible = false;
       } else {
         let ext = 0;
-        if (u < 0.25) {
-          targetJaw = Math.max(targetJaw, (u / 0.25) * 0.72);
-        } else if (u < 0.60) {
+        if (u < 0.16) {
+          targetJaw = Math.max(targetJaw, (u / 0.16) * 0.72);
+        } else if (u < 0.52) {
           targetJaw = 0.72;
-          ext = Math.sin(((u - 0.25) / 0.35) * (Math.PI / 2));
+          ext = Math.sin(((u - 0.16) / 0.36) * (Math.PI / 2));
         } else {
-          const r = (u - 0.60) / 0.40;
+          const r = (u - 0.52) / 0.48;
           ext = Math.cos(r * (Math.PI / 2));
           targetJaw = 0.72 * (1 - r * 0.85);
         }
@@ -2253,9 +2360,12 @@ export class FrogPlayer {
           this.tongueTip.visible = false;
         }
       }
+    } else {
+      this.tongueBeam.visible = false;
+      this.tongueTip.visible = false;
     }
 
-    this.jawAngle = THREE.MathUtils.lerp(this.jawAngle, targetJaw, Math.min(1, safeDt * 18));
+    this.jawAngle = THREE.MathUtils.lerp(this.jawAngle, targetJaw, Math.min(1, safeDt * 22));
     this.middleJawPivot.rotation.x = this.jawAngle;
     const mouthVisible = this.jawAngle > 0.05;
     this.middleMouthCavity.visible = mouthVisible;
@@ -2394,6 +2504,7 @@ export class FrogTowerPlayer {
     scene.add(this.anchorRing);
 
     scene.add(this.root);
+    this.v6.attachToScene(scene);
     void this._tongueColorSaved;
   }
 
@@ -2441,9 +2552,7 @@ export class FrogTowerPlayer {
   }
 
   triggerSquashImpulse(impulse: number): void {
-    if (impulse < -0.8) {
-      this.v6.triggerLandSquash(THREE.MathUtils.clamp(Math.abs(impulse) * 0.22, 0.25, 1.0));
-    }
+    this.v6.triggerSquashImpulse(impulse);
   }
 
   triggerHurtFlash(): void {

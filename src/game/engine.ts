@@ -1922,7 +1922,7 @@ export class FrogGameEngine {
     }
 
     if (!jumpHeld && p.velocity.y > 4.2 && !p.tongue.isGrappling) {
-      p.velocity.y *= 0.86;
+      p.velocity.y *= Math.exp(-9.0 * dt);
     }
 
     p.isGliding = !p.onGround && jumpHeld && p.velocity.y < 0.2 && !p.isSlamming;
