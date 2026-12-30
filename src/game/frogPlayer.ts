@@ -261,6 +261,14 @@ function createAutumnLeafTexture(variant: 0 | 1 | 2): THREE.CanvasTexture {
   return makeColorTexture(c);
 }
 
+export interface FrogAbilities {
+  longTongue: boolean;
+  lilyGlide: boolean;
+  heatResist: boolean;
+}
+
+export type CosmeticHatId = 'none' | 'leaf' | 'mushroom' | 'crown' | 'glasses';
+
 export class FrogTowerPlayer {
   public readonly root = new THREE.Group();
   public readonly position = new THREE.Vector3(0, 0, 8.5);
@@ -277,6 +285,15 @@ export class FrogTowerPlayer {
   public topFrogHugging = false;
   public walkCycle = 0;
 
+  public readonly abilities: FrogAbilities = {
+    longTongue: false,
+    lilyGlide: false,
+    heatResist: false,
+  };
+  public isTowerSplit = false;
+  public anchorPos: THREE.Vector3 | null = null;
+  public currentHat: CosmeticHatId = 'none';
+
   public readonly tongue = {
     active: false,
     timer: 0,
@@ -292,7 +309,25 @@ export class FrogTowerPlayer {
   private readonly middleFrog = new THREE.Group();
   private readonly topFrog = new THREE.Group();
   private readonly topHeadGroup = new THREE.Group();
+  private readonly defaultAcornHatGroup = new THREE.Group();
+  private readonly cosmeticHatGroup = new THREE.Group();
+  private readonly cosmeticHatMeshes: Record<Exclude<CosmeticHatId, 'none'>, THREE.Group> = {
+    leaf: new THREE.Group(),
+    mushroom: new THREE.Group(),
+    crown: new THREE.Group(),
+    glasses: new THREE.Group(),
+  };
   private readonly leafParachute = new THREE.Group();
+  private readonly lilyParasolGroup = new THREE.Group();
+  private readonly coolingAuraGroup = new THREE.Group();
+  private readonly coolingRingMain: THREE.Mesh;
+  private readonly coolingRingSecondary: THREE.Mesh;
+  private readonly coolingDroplets: THREE.Mesh[] = [];
+  private readonly anchorHost = new THREE.Group();
+  private readonly anchorShadow: THREE.Mesh;
+  private bottomDetached = false;
+  private coolingShieldRemaining = 0;
+  private lilyParasolSpring: SpringState = { offset: 0, velocity: 0 };
 
   private readonly scarfTailPivot: THREE.Group;
   private readonly lanternSwingGroup: THREE.Group;
@@ -366,6 +401,10 @@ export class FrogTowerPlayer {
     this.topFrog.position.y = 1.88;
     this.towerPivot.add(this.topFrog);
 
+    // Build stylized 3D cosmetic hats & unlocked lilypad parasol on top frog head
+    this.buildCosmeticHats();
+    this.buildLilyParasol();
+
     // Warm sunlit Fresnel rim glow on all three frogs so the tower pops cleanly in every biome
     for (const frogMat of this.frogBodyMats) {
       applyFresnelRimShader(frogMat, 0xfff0be, 0.3, 2.9);
@@ -374,6 +413,57 @@ export class FrogTowerPlayer {
     this.lanternLight = new THREE.PointLight(0xffc35c, 4.6, 17, 1.45);
     this.lanternLight.position.set(0, -0.24, 0);
     this.lanternSwingGroup.add(this.lanternLight);
+
+    // Water-cool aura ring for Chapter 4 Cold Water Basin cooling shield
+    const coolRingMat = new THREE.MeshBasicMaterial({
+      color: 0x4ee8ff,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+    const coolRingSubMat = new THREE.MeshBasicMaterial({
+      color: 0xaef6ff,
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+    });
+    const dropletMat = new THREE.MeshStandardMaterial({
+      color: 0x8ef5ff,
+      emissive: 0x2ec8f0,
+      emissiveIntensity: 0.9,
+      roughness: 0.15,
+      metalness: 0.05,
+      transparent: true,
+      opacity: 0.88,
+    });
+    this.coolingRingMain = new THREE.Mesh(new THREE.TorusGeometry(0.95, 0.055, 8, 28), coolRingMat);
+    this.coolingRingMain.rotation.x = Math.PI / 2;
+    this.coolingRingMain.position.y = 0.42;
+    this.coolingAuraGroup.add(this.coolingRingMain);
+
+    this.coolingRingSecondary = new THREE.Mesh(new THREE.TorusGeometry(0.84, 0.032, 6, 24), coolRingSubMat);
+    this.coolingRingSecondary.rotation.x = Math.PI / 2 + 0.24;
+    this.coolingRingSecondary.position.y = 1.05;
+    this.coolingAuraGroup.add(this.coolingRingSecondary);
+
+    const dropletGeo = new THREE.SphereGeometry(0.072, 8, 6);
+    for (let i = 0; i < 6; i++) {
+      const drop = new THREE.Mesh(dropletGeo, dropletMat);
+      this.coolingAuraGroup.add(drop);
+      this.coolingDroplets.push(drop);
+    }
+    this.coolingAuraGroup.visible = false;
+    this.root.add(this.coolingAuraGroup);
+
+    // Anchor host for Chapter 3 bottom-frog pressure-plate split mechanic
+    this.anchorHost.scale.setScalar(HERO_SCALE);
+    this.anchorHost.visible = false;
+    scene.add(this.anchorHost);
+
+    this.anchorShadow = new THREE.Mesh(new THREE.CircleGeometry(0.92 * HERO_SCALE, 16), mats.contactShadow);
+    this.anchorShadow.rotation.x = -Math.PI / 2;
+    this.anchorShadow.visible = false;
+    scene.add(this.anchorShadow);
 
     this.contactShadow = new THREE.Mesh(new THREE.CircleGeometry(0.92 * HERO_SCALE, 16), mats.contactShadow);
     this.contactShadow.rotation.x = -Math.PI / 2;
@@ -1001,27 +1091,349 @@ export class FrogTowerPlayer {
     acornDome.scale.set(1.08, 0.84, 1.08);
     acornDome.position.y = 0.31;
     acornDome.castShadow = true;
-    this.topHeadGroup.add(acornDome);
+    this.defaultAcornHatGroup.add(acornDome);
 
     const acornBrim = new THREE.Mesh(new THREE.TorusGeometry(0.232, 0.044, 7, 16), stemMat);
     acornBrim.rotation.x = Math.PI / 2;
     acornBrim.scale.set(1.04, 1.04, 0.92);
     acornBrim.position.y = 0.33;
-    this.topHeadGroup.add(acornBrim);
+    this.defaultAcornHatGroup.add(acornBrim);
 
     const acornTrim = new THREE.Mesh(new THREE.TorusGeometry(0.225, 0.022, 6, 16), acornMat);
     acornTrim.rotation.x = Math.PI / 2;
     acornTrim.position.y = 0.355;
-    this.topHeadGroup.add(acornTrim);
+    this.defaultAcornHatGroup.add(acornTrim);
 
     const acornStem = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.04, 0.17, 5), stemMat);
     acornStem.position.set(0.03, 0.54, -0.01);
     acornStem.rotation.z = -0.28;
-    this.topHeadGroup.add(acornStem);
+    this.defaultAcornHatGroup.add(acornStem);
+
+    this.topHeadGroup.add(this.defaultAcornHatGroup);
+    this.topHeadGroup.add(this.cosmeticHatGroup);
+  }
+
+  private buildCosmeticHats(): void {
+    // 1) Leaf Beret ('leaf')
+    const leafGroup = this.cosmeticHatMeshes.leaf;
+    const beretMat = new THREE.MeshStandardMaterial({
+      color: 0x3ba84c,
+      roughness: 0.62,
+      metalness: 0.04,
+      side: THREE.DoubleSide,
+    });
+    const veinMat = new THREE.MeshStandardMaterial({ color: 0x8be278, roughness: 0.55 });
+    const stemMat = new THREE.MeshStandardMaterial({ color: 0x266c31, roughness: 0.72 });
+    const dewMat = new THREE.MeshStandardMaterial({
+      color: 0xd8fbff,
+      emissive: 0x52d6f4,
+      emissiveIntensity: 0.35,
+      roughness: 0.1,
+      metalness: 0.15,
+    });
+
+    const beretDisc = new THREE.Mesh(new THREE.SphereGeometry(0.32, 14, 10), beretMat);
+    beretDisc.scale.set(1.22, 0.34, 1.15);
+    beretDisc.position.set(-0.02, 0.37, 0.01);
+    beretDisc.rotation.z = 0.18;
+    beretDisc.rotation.x = -0.08;
+    beretDisc.castShadow = true;
+    leafGroup.add(beretDisc);
+
+    const beretTip = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.28, 5), beretMat);
+    beretTip.scale.set(1, 1, 0.3);
+    beretTip.position.set(-0.34, 0.33, -0.03);
+    beretTip.rotation.z = Math.PI / 2 + 0.24;
+    leafGroup.add(beretTip);
+
+    const beretVein = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.018, 0.44, 5), veinMat);
+    beretVein.rotation.z = Math.PI / 2 + 0.18;
+    beretVein.position.set(-0.04, 0.45, 0.01);
+    leafGroup.add(beretVein);
+
+    const beretStem = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.026, 0.15, 5), stemMat);
+    beretStem.position.set(0.08, 0.48, -0.02);
+    beretStem.rotation.z = -0.35;
+    leafGroup.add(beretStem);
+
+    const dewdrop = new THREE.Mesh(new THREE.SphereGeometry(0.038, 8, 6), dewMat);
+    dewdrop.position.set(-0.18, 0.44, 0.12);
+    leafGroup.add(dewdrop);
+
+    leafGroup.visible = false;
+    this.cosmeticHatGroup.add(leafGroup);
+
+    // 2) Mini Red-Spotted Mushroom Cap ('mushroom')
+    const mushGroup = this.cosmeticHatMeshes.mushroom;
+    const mushCapMat = new THREE.MeshStandardMaterial({
+      color: 0xd9342b,
+      roughness: 0.46,
+      metalness: 0.03,
+    });
+    const mushGillMat = new THREE.MeshStandardMaterial({
+      color: 0xf7e7c8,
+      roughness: 0.78,
+    });
+    const mushSpotMat = new THREE.MeshStandardMaterial({
+      color: 0xfff8eb,
+      roughness: 0.52,
+    });
+
+    const mushCap = new THREE.Mesh(
+      new THREE.SphereGeometry(0.36, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.56),
+      mushCapMat,
+    );
+    mushCap.scale.set(1.12, 0.88, 1.12);
+    mushCap.position.y = 0.31;
+    mushCap.castShadow = true;
+    mushGroup.add(mushCap);
+
+    const mushGills = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.24, 0.055, 16), mushGillMat);
+    mushGills.position.y = 0.315;
+    mushGroup.add(mushGills);
+
+    const spotCoords: ReadonlyArray<[number, number, number, number]> = [
+      [0, 0.61, 0.02, 0.072],
+      [0.24, 0.49, 0.18, 0.062],
+      [-0.25, 0.48, 0.16, 0.058],
+      [0.22, 0.47, -0.2, 0.06],
+      [-0.21, 0.49, -0.22, 0.055],
+      [0.02, 0.44, 0.32, 0.056],
+      [-0.03, 0.44, -0.32, 0.054],
+    ];
+    const spotGeo = new THREE.SphereGeometry(1, 8, 6);
+    for (const [sx, sy, sz, sr] of spotCoords) {
+      const spot = new THREE.Mesh(spotGeo, mushSpotMat);
+      spot.position.set(sx, sy, sz);
+      spot.scale.set(sr, sr * 0.65, sr);
+      mushGroup.add(spot);
+    }
+
+    mushGroup.visible = false;
+    this.cosmeticHatGroup.add(mushGroup);
+
+    // 3) Golden King Crown ('crown')
+    const crownGroup = this.cosmeticHatMeshes.crown;
+    const goldMat = new THREE.MeshStandardMaterial({
+      color: 0xf7c63c,
+      emissive: 0x5c3c00,
+      emissiveIntensity: 0.22,
+      roughness: 0.24,
+      metalness: 0.78,
+    });
+    const velvetMat = new THREE.MeshStandardMaterial({
+      color: 0xa41c2f,
+      roughness: 0.82,
+    });
+    const rubyMat = new THREE.MeshStandardMaterial({
+      color: 0xff2b55,
+      emissive: 0xa80b2a,
+      emissiveIntensity: 0.65,
+      roughness: 0.15,
+      metalness: 0.2,
+    });
+    const emeraldMat = new THREE.MeshStandardMaterial({
+      color: 0x26df80,
+      emissive: 0x0a7c40,
+      emissiveIntensity: 0.55,
+      roughness: 0.15,
+      metalness: 0.2,
+    });
+
+    const crownBand = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.21, 0.14, 14, 1, true), goldMat);
+    crownBand.material.side = THREE.DoubleSide;
+    crownBand.position.y = 0.39;
+    crownBand.castShadow = true;
+    crownGroup.add(crownBand);
+
+    const crownRim = new THREE.Mesh(new THREE.TorusGeometry(0.215, 0.024, 7, 16), goldMat);
+    crownRim.rotation.x = Math.PI / 2;
+    crownRim.position.y = 0.33;
+    crownGroup.add(crownRim);
+
+    const crownCushion = new THREE.Mesh(
+      new THREE.SphereGeometry(0.2, 10, 7, 0, Math.PI * 2, 0, Math.PI * 0.5),
+      velvetMat,
+    );
+    crownCushion.scale.set(1, 0.75, 1);
+    crownCushion.position.y = 0.39;
+    crownGroup.add(crownCushion);
+
+    const spireCount = 5;
+    for (let i = 0; i < spireCount; i++) {
+      const a = (i / spireCount) * Math.PI * 2;
+      const sx = Math.sin(a) * 0.22;
+      const sz = Math.cos(a) * 0.22;
+
+      const spire = new THREE.Mesh(new THREE.ConeGeometry(0.068, 0.19, 4), goldMat);
+      spire.position.set(sx, 0.52, sz);
+      spire.rotation.y = a;
+      spire.castShadow = true;
+      crownGroup.add(spire);
+
+      const pearl = new THREE.Mesh(new THREE.SphereGeometry(0.032, 7, 6), goldMat);
+      pearl.position.set(sx, 0.62, sz);
+      crownGroup.add(pearl);
+
+      const gem = new THREE.Mesh(
+        new THREE.OctahedronGeometry(0.034, 0),
+        i === 0 ? rubyMat : emeraldMat,
+      );
+      gem.position.set(Math.sin(a) * 0.24, 0.39, Math.cos(a) * 0.24);
+      crownGroup.add(gem);
+    }
+
+    crownGroup.visible = false;
+    this.cosmeticHatGroup.add(crownGroup);
+
+    // 4) Explorer Glasses ('glasses')
+    const glassesGroup = this.cosmeticHatMeshes.glasses;
+    const frameMat = new THREE.MeshStandardMaterial({
+      color: 0xb98238,
+      roughness: 0.32,
+      metalness: 0.68,
+    });
+    const lensMat = new THREE.MeshStandardMaterial({
+      color: 0x8be9ff,
+      emissive: 0x2a88aa,
+      emissiveIntensity: 0.28,
+      roughness: 0.08,
+      metalness: 0.2,
+      transparent: true,
+      opacity: 0.52,
+    });
+    const strapMat = new THREE.MeshStandardMaterial({ color: 0x5c371c, roughness: 0.85 });
+
+    for (const side of [-1, 1]) {
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.112, 0.018, 7, 16), frameMat);
+      ring.position.set(side * 0.195, 0.2, 0.26);
+      ring.rotation.y = side * 0.22;
+      glassesGroup.add(ring);
+
+      const lens = new THREE.Mesh(new THREE.CircleGeometry(0.1, 14), lensMat);
+      lens.position.set(side * 0.195, 0.2, 0.262);
+      lens.rotation.y = side * 0.22;
+      glassesGroup.add(lens);
+
+      const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, 0.24, 5), strapMat);
+      arm.rotation.x = Math.PI / 2;
+      arm.position.set(side * 0.295, 0.2, 0.14);
+      glassesGroup.add(arm);
+    }
+
+    const bridge = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.16, 6), frameMat);
+    bridge.rotation.z = Math.PI / 2;
+    bridge.position.set(0, 0.215, 0.275);
+    glassesGroup.add(bridge);
+
+    glassesGroup.visible = false;
+    this.cosmeticHatGroup.add(glassesGroup);
+  }
+
+  private buildLilyParasol(): void {
+    const stemMat = new THREE.MeshStandardMaterial({ color: 0x2e7d34, roughness: 0.72 });
+    const padMat = new THREE.MeshStandardMaterial({
+      color: 0x35ab4e,
+      roughness: 0.56,
+      metalness: 0.03,
+      side: THREE.DoubleSide,
+    });
+    const veinMat = new THREE.MeshStandardMaterial({ color: 0x8de27e, roughness: 0.6 });
+    const lotusMat = new THREE.MeshStandardMaterial({
+      color: 0xff8ec6,
+      emissive: 0x6b1844,
+      emissiveIntensity: 0.22,
+      roughness: 0.45,
+    });
+    const stamenMat = new THREE.MeshStandardMaterial({
+      color: 0xffdc58,
+      emissive: 0x885c00,
+      emissiveIntensity: 0.35,
+      roughness: 0.4,
+    });
+
+    this.lilyParasolGroup.position.set(0, 0.36, 0);
+
+    const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.034, 0.88, 6), stemMat);
+    stem.position.y = 0.42;
+    stem.castShadow = true;
+    this.lilyParasolGroup.add(stem);
+
+    // Wide notched lilypad canopy umbrella
+    const canopy = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.95, 1.06, 0.09, 18, 1, false, 0.28, Math.PI * 1.82),
+      padMat,
+    );
+    canopy.position.y = 0.86;
+    canopy.castShadow = true;
+    canopy.receiveShadow = true;
+    this.lilyParasolGroup.add(canopy);
+
+    // Radiating leaf veins across the lilypad canopy
+    for (let i = 0; i < 7; i++) {
+      const a = 0.52 + (i / 6) * (Math.PI * 1.56);
+      const vein = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.024, 0.86), veinMat);
+      vein.position.set(Math.sin(a) * 0.44, 0.905, Math.cos(a) * 0.44);
+      vein.rotation.y = a;
+      this.lilyParasolGroup.add(vein);
+    }
+
+    // Blooming pink lotus flower crown perched atop the lilypad
+    const lotusCenter = new THREE.Mesh(new THREE.SphereGeometry(0.085, 8, 6), stamenMat);
+    lotusCenter.position.set(0, 0.94, 0);
+    this.lilyParasolGroup.add(lotusCenter);
+
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      const petal = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.22, 4), lotusMat);
+      petal.scale.set(1, 1, 0.45);
+      petal.position.set(Math.sin(a) * 0.13, 0.97, Math.cos(a) * 0.13);
+      petal.rotation.order = 'YXZ';
+      petal.rotation.y = a;
+      petal.rotation.x = 0.65;
+      this.lilyParasolGroup.add(petal);
+    }
+
+    this.lilyParasolGroup.scale.setScalar(0.001);
+    this.lilyParasolGroup.visible = false;
+    this.topHeadGroup.add(this.lilyParasolGroup);
+  }
+
+  getTongueMaxRange(): number {
+    return this.abilities.longTongue ? 20.0 : 13.5;
+  }
+
+  setCosmeticHat(hat: CosmeticHatId): void {
+    this.currentHat = hat;
+    this.cosmeticHatMeshes.leaf.visible = hat === 'leaf';
+    this.cosmeticHatMeshes.mushroom.visible = hat === 'mushroom';
+    this.cosmeticHatMeshes.crown.visible = hat === 'crown';
+    this.cosmeticHatMeshes.glasses.visible = hat === 'glasses';
+    // Keep the classic acorn cap when 'none' or wearing face-mounted explorer 'glasses'
+    this.defaultAcornHatGroup.visible = hat === 'none' || hat === 'glasses';
+  }
+
+  setCoolingShield(secondsRemaining: number): void {
+    this.coolingShieldRemaining = Math.max(0, secondsRemaining);
+    this.coolingAuraGroup.visible = this.coolingShieldRemaining > 0;
+  }
+
+  setAnchor(pos: Vec3Like | null): void {
+    if (pos) {
+      if (!this.anchorPos) {
+        this.anchorPos = new THREE.Vector3(pos.x, pos.y, pos.z);
+      } else {
+        this.anchorPos.set(pos.x, pos.y, pos.z);
+      }
+      this.isTowerSplit = true;
+    } else {
+      this.anchorPos = null;
+      this.isTowerSplit = false;
+    }
   }
 
   getCurrentHeight(): number {
-    return this.isSquashed ? SQUASH_HEIGHT : NORMAL_HEIGHT;
+    return this.isSquashed || this.isTowerSplit ? SQUASH_HEIGHT : NORMAL_HEIGHT;
   }
 
   getForwardVector(target: THREE.Vector3): THREE.Vector3 {
@@ -1029,7 +1441,12 @@ export class FrogTowerPlayer {
   }
 
   getMouthWorldPosition(target: THREE.Vector3): THREE.Vector3 {
-    target.set(0, (this.isSquashed ? 0.86 : 1.54) * HERO_SCALE, 0.42 * HERO_SCALE);
+    const mouthY = this.anchorPos
+      ? 0.62
+      : this.isSquashed || this.isTowerSplit
+        ? 0.86
+        : 1.54;
+    target.set(0, mouthY * HERO_SCALE, 0.42 * HERO_SCALE);
     target.applyAxisAngle(this._up, this.yaw);
     target.add(this.position);
     return target;
@@ -1144,21 +1561,49 @@ export class FrogTowerPlayer {
     );
     this.bottomLoadCompress = THREE.MathUtils.damp(this.bottomLoadCompress, targetLoad, 9, dt);
 
-    const targetSquash = this.isSquashed ? 0.52 : this.isGliding ? 1.06 : 1;
+    const isAnchored = this.anchorPos !== null;
+    const isMiniCrawl = this.isSquashed || (this.isTowerSplit && !isAnchored);
+
+    // Handle bottom-frog pressure-plate anchoring (Chapter 3 split mechanic)
+    if (isAnchored && this.anchorPos) {
+      if (!this.bottomDetached) {
+        this.anchorHost.add(this.bottomFrog);
+        this.bottomDetached = true;
+      }
+      this.anchorHost.visible = true;
+      this.anchorHost.position.copy(this.anchorPos);
+      this.anchorShadow.visible = true;
+      this.anchorShadow.position.set(this.anchorPos.x, this.anchorPos.y + 0.025, this.anchorPos.z);
+    } else if (this.bottomDetached) {
+      this.towerPivot.add(this.bottomFrog);
+      this.bottomFrog.scale.set(1, 1, 1);
+      this.anchorHost.visible = false;
+      this.anchorShadow.visible = false;
+      this.bottomDetached = false;
+    }
+
+    const targetSquash = isMiniCrawl ? (this.isTowerSplit ? 0.46 : 0.52) : this.isGliding ? 1.06 : 1;
     this.squashY = stepSpring(this.squashY, targetSquash, 180, 16, dt);
 
     const sy = THREE.MathUtils.clamp(
       this.squashY.offset + breath + hopSquash - this.bottomLoadCompress * 0.45,
-      0.44,
+      0.42,
       1.38,
     );
     const sxz = 1 / Math.sqrt(sy);
     this.towerPivot.scale.set(sxz, sy, sxz);
 
-    const crawlBob = this.isSquashed && horizSpeed > 0.2 ? Math.abs(Math.sin(this.walkCycle)) * 0.05 : 0;
-    this.bottomFrog.position.y = hopY + crawlBob - this.bottomLoadCompress * 0.22;
-    this.bottomFrog.rotation.x = THREE.MathUtils.clamp(this.bottomLeanX + hopPitch, -0.125, 0.125);
-    this.bottomFrog.rotation.z = THREE.MathUtils.clamp(this.bottomLeanZ, -0.11, 0.11);
+    const crawlBob = isMiniCrawl && horizSpeed > 0.2 ? Math.abs(Math.sin(this.walkCycle)) * 0.05 : 0;
+    if (isAnchored) {
+      const seatBreath = Math.sin(elapsed * 2.4) * 0.025;
+      this.bottomFrog.position.set(0, 0, 0);
+      this.bottomFrog.scale.set(1.06, 0.92 + seatBreath, 1.06);
+      this.bottomFrog.rotation.set(0, 0, 0);
+    } else {
+      this.bottomFrog.position.set(0, hopY + crawlBob - this.bottomLoadCompress * 0.22, 0);
+      this.bottomFrog.rotation.x = THREE.MathUtils.clamp(this.bottomLeanX + hopPitch, -0.125, 0.125);
+      this.bottomFrog.rotation.z = THREE.MathUtils.clamp(this.bottomLeanZ, -0.11, 0.11);
+    }
 
     // Independent eye blinks
     const blinkDur = 0.12;
@@ -1186,17 +1631,20 @@ export class FrogTowerPlayer {
 
     const midMag = Math.hypot(this.midWobbleX.offset, this.midWobbleZ.offset);
     const midLift = Math.min(0.025, midMag * 0.145);
+    const baseMidY = isAnchored ? 0.04 : isMiniCrawl ? 0.74 : 1.08;
     this.middleFrog.position.x = this.midWobbleX.offset * 0.38;
     this.middleFrog.position.z = this.midWobbleZ.offset * 0.38;
     this.middleFrog.position.y =
-      (this.isSquashed ? 0.78 : 1.08) + midLift + hopY * 1.06 + crawlBob + breath * 0.35 - this.bottomLoadCompress * 0.25;
+      baseMidY + midLift + hopY * 1.06 + crawlBob + breath * 0.35 - this.bottomLoadCompress * 0.25;
     this.middleFrog.rotation.z = -this.midWobbleX.offset * 0.48;
     this.middleFrog.rotation.x = this.midWobbleZ.offset * 0.48 + hopPitch * 0.5;
 
     // Bottom frog hind-leg jump kick & landing tuck
-    const airborneKick = !this.onGround
-      ? THREE.MathUtils.clamp(this.velocity.y * 0.06, -0.32, 0.55)
-      : Math.sin(this.walkCycle) * 0.14 * this.hopBlend;
+    const airborneKick = isAnchored
+      ? -0.18
+      : !this.onGround
+        ? THREE.MathUtils.clamp(this.velocity.y * 0.06, -0.32, 0.55)
+        : Math.sin(this.walkCycle) * 0.14 * this.hopBlend;
     for (let i = 0; i < this.bottomThighs.length; i++) {
       this.bottomThighs[i].rotation.x = THREE.MathUtils.damp(
         this.bottomThighs[i].rotation.x,
@@ -1230,35 +1678,67 @@ export class FrogTowerPlayer {
     const topMag = Math.hypot(this.topWobbleX.offset, this.topWobbleZ.offset);
     const topLift = Math.min(0.028, topMag * 0.1);
     this.topFrog.position.x = this.topWobbleX.offset * 0.62 * (1 - this.hugBlend * 0.6);
-    this.topFrog.position.z = this.topWobbleZ.offset * 0.62 * (1 - this.hugBlend * 0.6) + this.hugBlend * 0.05;
-    const baseTopY = this.isSquashed ? 1.34 : 1.88;
+    this.topFrog.position.z =
+      this.topWobbleZ.offset * 0.62 * (1 - this.hugBlend * 0.6) +
+      this.hugBlend * 0.05 +
+      (this.isTowerSplit && !isAnchored ? 0.12 : 0);
+    const baseTopY = isAnchored ? 0.84 : isMiniCrawl ? 1.28 : 1.88;
     this.topFrog.position.y =
       baseTopY - this.hugBlend * 0.05 + topLift + hopY * 1.12 + crawlBob + breath * 0.5 - this.bottomLoadCompress * 0.28;
     this.topFrog.rotation.z =
       -this.topWobbleX.offset * 0.58 + (this.topFrogHugging ? Math.sin(elapsed * 22) * 0.035 : 0);
     this.topFrog.rotation.x = this.topWobbleZ.offset * 0.58 + this.hugBlend * 0.16 + hopPitch * 0.35;
 
-    // Springy leaf parachute unfurl with aerodynamic pop & canopy flutter
-    this.chuteSpring = stepSpring(this.chuteSpring, this.isGliding ? 1 : 0, 165, 13.5, dt);
+    // Springy leaf parachute OR unlocked Lilypad Parasol unfurl during glide
+    const usingLilyParasol = this.isGliding && this.abilities.lilyGlide;
+    const usingLeafChute = this.isGliding && !this.abilities.lilyGlide;
+
+    this.chuteSpring = stepSpring(this.chuteSpring, usingLeafChute ? 1 : 0, 165, 13.5, dt);
     this.glideUnfurl = THREE.MathUtils.clamp(this.chuteSpring.offset, 0, 1.22);
-    const flutter = this.isGliding ? Math.sin(elapsed * 14) * 0.035 : 0;
+    const flutter = usingLeafChute ? Math.sin(elapsed * 14) * 0.035 : 0;
     const chuteScale = 0.86 + this.glideUnfurl * 1.06 + flutter;
     this.leafParachute.scale.set(chuteScale, 0.86 + this.glideUnfurl * 0.25, chuteScale);
-    if (this.isGliding) {
+    if (usingLeafChute) {
       this.leafParachute.rotation.y += 1.65 * dt;
     }
     this.leafParachute.rotation.z = THREE.MathUtils.damp(
       this.leafParachute.rotation.z,
-      this.isGliding ? Math.sin(elapsed * 5.2) * 0.12 - this.midWobbleX.offset * 0.45 : 0,
+      usingLeafChute ? Math.sin(elapsed * 5.2) * 0.12 - this.midWobbleX.offset * 0.45 : 0,
       8,
       dt,
     );
     this.leafParachute.rotation.x = THREE.MathUtils.damp(
       this.leafParachute.rotation.x,
-      this.isGliding ? Math.cos(elapsed * 4.3) * 0.09 + this.midWobbleZ.offset * 0.35 : 0,
+      usingLeafChute ? Math.cos(elapsed * 4.3) * 0.09 + this.midWobbleZ.offset * 0.35 : 0,
       8,
       dt,
     );
+
+    this.lilyParasolSpring = stepSpring(this.lilyParasolSpring, usingLilyParasol ? 1 : 0, 175, 14, dt);
+    const parasolOpen = THREE.MathUtils.clamp(this.lilyParasolSpring.offset, 0, 1.18);
+    if (parasolOpen > 0.02 || usingLilyParasol) {
+      this.lilyParasolGroup.visible = true;
+      const pFlutter = usingLilyParasol ? Math.sin(elapsed * 11) * 0.03 : 0;
+      const pScale = Math.max(0.01, parasolOpen * 1.02 + pFlutter);
+      this.lilyParasolGroup.scale.set(pScale, Math.max(0.01, parasolOpen), pScale);
+      if (usingLilyParasol) {
+        this.lilyParasolGroup.rotation.y += 0.9 * dt;
+      }
+      this.lilyParasolGroup.rotation.z = THREE.MathUtils.damp(
+        this.lilyParasolGroup.rotation.z,
+        usingLilyParasol ? Math.sin(elapsed * 4.6) * 0.11 - this.midWobbleX.offset * 0.35 : 0,
+        8,
+        dt,
+      );
+      this.lilyParasolGroup.rotation.x = THREE.MathUtils.damp(
+        this.lilyParasolGroup.rotation.x,
+        usingLilyParasol ? Math.cos(elapsed * 3.8) * 0.08 + this.midWobbleZ.offset * 0.28 : 0,
+        8,
+        dt,
+      );
+    } else {
+      this.lilyParasolGroup.visible = false;
+    }
 
     // Top frog looks toward locked tongue target, nearest glowing bug, or scans curiously when idle
     const lookPos = lockedTargetPos ?? nearestBugPos;
@@ -1291,6 +1771,38 @@ export class FrogTowerPlayer {
     this.lanternLight.distance = inDarkCave ? 28 : 17;
     this.lanternMesh.rotation.y = elapsed * 1.3;
     this.lanternHalo.scale.setScalar(1 + Math.sin(elapsed * 7.2) * 0.08);
+
+    // Chapter 4 water-cool shield aura animation
+    if (this.coolingShieldRemaining > 0) {
+      this.coolingAuraGroup.visible = true;
+      const lowWarn = this.coolingShieldRemaining < 3.0;
+      const pulseSpeed = lowWarn ? 12.0 : 3.4;
+      const pulse = 0.5 + 0.5 * Math.sin(elapsed * pulseSpeed);
+      const fade = Math.min(1, this.coolingShieldRemaining / 1.2);
+
+      this.coolingRingMain.rotation.z = elapsed * 1.8;
+      this.coolingRingMain.position.y = 0.42 + Math.sin(elapsed * 3.0) * 0.07;
+      this.coolingRingMain.scale.setScalar(1 + pulse * 0.055);
+      (this.coolingRingMain.material as THREE.MeshBasicMaterial).opacity =
+        (lowWarn ? 0.3 + pulse * 0.52 : 0.68) * fade;
+
+      this.coolingRingSecondary.rotation.z = -elapsed * 2.3;
+      this.coolingRingSecondary.position.y = 1.08 + Math.cos(elapsed * 2.6) * 0.09;
+      (this.coolingRingSecondary.material as THREE.MeshBasicMaterial).opacity =
+        (lowWarn ? 0.2 + pulse * 0.35 : 0.44) * fade;
+
+      for (let i = 0; i < this.coolingDroplets.length; i++) {
+        const angle = elapsed * 2.2 + (i / this.coolingDroplets.length) * Math.PI * 2;
+        const rad = 0.92 + Math.sin(elapsed * 3.5 + i) * 0.08;
+        this.coolingDroplets[i].position.set(
+          Math.cos(angle) * rad,
+          0.65 + Math.sin(elapsed * 3.2 + i * 1.4) * 0.42,
+          Math.sin(angle) * rad,
+        );
+      }
+    } else if (this.coolingAuraGroup.visible) {
+      this.coolingAuraGroup.visible = false;
+    }
 
     // Invulnerability & hurt white flash
     if (this.invulnTimer > 0) {

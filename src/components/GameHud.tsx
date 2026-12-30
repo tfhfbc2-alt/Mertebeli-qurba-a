@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { HAT_NAMES_AZ } from '../game/collectibles';
 import { ACHIEVEMENTS } from '../game/rules';
 import type { CameraSensitivity, GraphicsQuality, HudSnapshot } from '../game/types';
 import { CompassStrip } from './CompassStrip';
@@ -17,6 +18,7 @@ export interface GameHudProps {
   onSelectGraphicsQuality: (quality: GraphicsQuality) => void;
   onSelectCameraSensitivity: (sens: CameraSensitivity) => void;
   onTriggerVista: () => void;
+  onCycleHat?: () => void;
   onMobileStick: (x: number, z: number) => void;
   onMobileJump: (held: boolean) => void;
   onMobileSquash: (held: boolean) => void;
@@ -88,6 +90,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onSelectGraphicsQuality,
   onSelectCameraSensitivity,
   onTriggerVista,
+  onCycleHat,
   onMobileStick,
   onMobileJump,
   onMobileSquash,
@@ -471,20 +474,82 @@ export const GameHud: React.FC<GameHudProps> = ({
 
       {/* Top HUD corners */}
       {!portraitWarning && (
-      <div className="fixed top-0 left-0 right-0 flex items-start justify-between pt-2 md:pt-4 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] gap-2">
-        {/* Top-left: Vitality + Zone */}
-        <div className="flex flex-col gap-0.5 min-w-0">
-          <div
-            className="flex items-center gap-1 md:gap-1.5 px-2 md:px-2.5 py-1 md:py-1.5 rounded-xl bg-[#12221e]/90 border border-[#355449] w-fit"
-            aria-label={`Ürəklər: ${hud.hearts} / ${hud.maxHearts}`}
-          >
-            {Array.from({ length: hud.maxHearts }).map((_, idx) => (
-              <HeartIcon key={idx} filled={idx < hud.hearts} danger={hud.hearts === 1} />
-            ))}
+      <div className="fixed top-0 left-0 right-0 flex items-start justify-between pt-2 md:pt-3.5 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] gap-2">
+        {/* Top-left: Vitality + Zone + Active Objective + Ability/Hat badges */}
+        <div className="flex flex-col gap-0.5 min-w-0 max-w-[min(27vw,215px)] lg:max-w-[min(30vw,330px)]">
+          <div className="flex items-center gap-1 flex-wrap">
+            <div
+              className="flex items-center gap-1 md:gap-1.5 px-2 md:px-2.5 py-1 md:py-1.5 rounded-xl bg-[#12221e]/90 border border-[#355449] w-fit"
+              aria-label={`Ürəklər: ${hud.hearts} / ${hud.maxHearts}`}
+            >
+              {Array.from({ length: hud.maxHearts }).map((_, idx) => (
+                <HeartIcon key={idx} filled={idx < hud.hearts} danger={hud.hearts === 1} />
+              ))}
+            </div>
+            {(hud.abilities.longTongue || hud.abilities.lilyGlide || hud.abilities.heatResist) && (
+              <div className="flex items-center gap-1" data-testid="ability-badges">
+                {hud.abilities.longTongue && (
+                  <span
+                    title="Uzun Dil (20m)"
+                    className="px-1.5 py-0.5 rounded-lg bg-[#1d3c2e]/92 border border-[#5be09d]/70 text-[10px] font-bold text-[#a9ffd2]"
+                  >
+                    Uzun Dil
+                  </span>
+                )}
+                {hud.abilities.lilyGlide && (
+                  <span
+                    title="Nilufər Süzülməsi"
+                    className="px-1.5 py-0.5 rounded-lg bg-[#173642]/92 border border-[#6be6ff]/70 text-[10px] font-bold text-[#b8f4ff]"
+                  >
+                    Nilufər
+                  </span>
+                )}
+                {hud.abilities.heatResist && (
+                  <span
+                    title="İsti Müqaviməti"
+                    className="px-1.5 py-0.5 rounded-lg bg-[#40231b]/92 border border-[#ff9a5b]/70 text-[10px] font-bold text-[#ffd0ad]"
+                  >
+                    İsti Qoruma
+                  </span>
+                )}
+              </div>
+            )}
+            {hud.unlockedHats.length > 0 && (
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="active-hat-badge"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onCycleHat?.();
+                }}
+                title="Papağı dəyiş (H)"
+                className="pointer-events-auto cursor-pointer px-1.5 py-0.5 rounded-lg bg-[#2d2312]/92 border border-[#f5c856]/80 text-[10px] font-bold text-[#ffeaa3] hover:bg-[#3f3119]"
+              >
+                {HAT_NAMES_AZ[hud.activeHat]}
+              </button>
+            )}
           </div>
-          <div className="px-1.5 py-0.5 rounded-md bg-[#101e1a]/78 text-[11px] md:text-xs font-semibold text-[#eef5ef] w-fit truncate">
+          <div className="px-1.5 py-0.5 rounded-md bg-[#101e1a]/78 text-[11px] md:text-xs font-semibold text-[#eef5ef] w-fit truncate max-w-full">
             {hud.zoneNameAz}
           </div>
+          {hud.activeObjectiveAz && (
+            <div
+              data-testid="active-objective"
+              className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-[#122620]/88 border border-[#d6b15e]/60 text-[10px] md:text-[11px] font-semibold text-[#fff1c2] w-fit max-w-full"
+            >
+              <span className="truncate">{hud.activeObjectiveAz}</span>
+              {hud.raceTimerSec !== null && (
+                <span
+                  data-testid="race-timer"
+                  className="font-num px-1.5 py-0.2 rounded bg-[#4f1d24] text-[#ffd4d8] font-bold shrink-0"
+                >
+                  {hud.raceTimerSec.toFixed(1)}s
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Top-right: Counters + Mute + Pause */}
@@ -493,7 +558,7 @@ export const GameHud: React.FC<GameHudProps> = ({
             <div className="flex items-center gap-1 lg:gap-1.5" aria-label={`Fənərlər: ${litCount} / 3`}>
               <LanternIcon litCount={litCount} />
               <div className="flex flex-col leading-none">
-                <span className="hidden lg:inline text-[9px] text-[#9eb8aa] font-semibold">FƏNƏR</span>
+                <span className="hidden lg:inline text-[9px] text-[#9eb8aa] font-semibold">FƏNƏRLƏR</span>
                 <span className="font-num text-[11px] lg:text-sm font-bold text-[#ffe28a]">{litCount}/3</span>
               </div>
             </div>
@@ -502,6 +567,25 @@ export const GameHud: React.FC<GameHudProps> = ({
 
             <div
               className="flex items-center gap-1 lg:gap-1.5"
+              data-testid="flies-counter"
+              aria-label={`Milçəklər: ${hud.fliesCollected} / ${hud.totalFlies}`}
+            >
+              <span
+                aria-hidden="true"
+                className="w-3 h-3 lg:w-3.5 lg:h-3.5 rounded-full bg-gradient-to-tr from-[#d99212] via-[#ffda4a] to-[#fff5b8] shadow-[0_0_8px_rgba(255,214,74,0.8)] shrink-0"
+              />
+              <div className="flex flex-col leading-none">
+                <span className="hidden lg:inline text-[9px] text-[#d9c47c] font-semibold">MİLÇƏKLƏR</span>
+                <span className="font-num text-[11px] lg:text-sm font-bold text-[#ffe985]">
+                  {hud.fliesCollected}/{hud.totalFlies}
+                </span>
+              </div>
+            </div>
+
+            <div className="hidden sm:block w-px h-4 lg:h-5 bg-[#2f4b41]" aria-hidden="true" />
+
+            <div
+              className="hidden sm:flex items-center gap-1 lg:gap-1.5"
               aria-label={`Böcəklər: ${hud.bugsCollected} / ${hud.totalBugs}`}
             >
               <BugIcon />
@@ -513,10 +597,10 @@ export const GameHud: React.FC<GameHudProps> = ({
               </div>
             </div>
 
-            <div className="w-px h-4 lg:h-5 bg-[#2f4b41]" aria-hidden="true" />
+            <div className="hidden md:block w-px h-4 lg:h-5 bg-[#2f4b41]" aria-hidden="true" />
 
             <div
-              className="flex items-center gap-1 lg:gap-1.5"
+              className="hidden md:flex items-center gap-1 lg:gap-1.5"
               aria-label={`Mənzərələr: ${hud.vistasDiscovered} / ${hud.totalVistas}`}
             >
               <VistaIcon />
@@ -528,13 +612,16 @@ export const GameHud: React.FC<GameHudProps> = ({
               </div>
             </div>
 
-            {hud.lavaCoolRemaining > 0 && (
+            {(hud.waterCoolRemaining > 0 || hud.lavaCoolRemaining > 0) && (
               <>
                 <div className="w-px h-5 bg-[#2f4b41]" aria-hidden="true" />
-                <div className="flex flex-col leading-none" aria-label={`Soyuma vaxtı: ${hud.lavaCoolRemaining} saniyə`}>
+                <div
+                  className="flex flex-col leading-none"
+                  aria-label={`Soyuma vaxtı: ${Math.max(hud.waterCoolRemaining, hud.lavaCoolRemaining)} saniyə`}
+                >
                   <span className="text-[9px] text-[#7ed6e6] font-semibold">SOYUMA</span>
                   <span className="font-num text-xs md:text-sm font-bold text-[#9cf0ff]">
-                    {hud.lavaCoolRemaining}s
+                    {Math.max(hud.waterCoolRemaining, hud.lavaCoolRemaining)}s
                   </span>
                 </div>
               </>
@@ -592,58 +679,60 @@ export const GameHud: React.FC<GameHudProps> = ({
       {hud.phase === 'playing' && !hud.cinematicActive && !portraitWarning && (
         <div
           data-testid="top-toast-stack"
-          className="fixed top-2 lg:top-3.5 left-[39%] lg:left-1/2 -translate-x-1/2 flex flex-col items-center gap-1 max-w-[min(36vw,260px)] lg:max-w-lg"
+          className="fixed top-2 lg:top-3.5 left-[44%] lg:left-1/2 -translate-x-1/2 flex flex-col items-center gap-1 lg:gap-1.5 max-w-[min(32vw,250px)] lg:max-w-[440px]"
         >
           <CompassStrip compassYaw={hud.compassYaw} objectiveBearing={hud.objectiveBearing} />
 
-          {hud.nearbyVistaLabelAz && (
-            <button
-              type="button"
-              data-testid="vista-trigger-btn"
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                onTriggerVista();
-              }}
-              onClick={(e) => {
-                e.stopPropagation();
-                e.currentTarget.blur();
-              }}
-              className="pointer-events-auto touch-none cursor-pointer inline-flex items-center gap-1.5 px-3 py-1 lg:px-4 lg:py-1.5 rounded-xl bg-[#132e29]/95 hover:bg-[#1b4039] active:scale-95 border border-[#e6ba5c] text-[11px] lg:text-sm font-bold text-[#fff3cc] shadow-[0_4px_18px_rgba(8,22,19,0.7)] transition-all max-w-full"
-            >
-              <VistaIcon />
-              <span className="truncate">
-                V · {hud.nearbyVistaDiscovered ? 'Yenidən Bax' : 'Mənzərəyə Bax'} — {hud.nearbyVistaLabelAz}
-              </span>
-            </button>
-          )}
+          <div className="mt-1.5 lg:mt-6 flex flex-col items-center gap-1 w-full">
+            {hud.nearbyVistaLabelAz && (
+              <button
+                type="button"
+                data-testid="vista-trigger-btn"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  onTriggerVista();
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  e.currentTarget.blur();
+                }}
+                className="pointer-events-auto touch-none cursor-pointer inline-flex items-center gap-1.5 px-3 py-1 lg:px-4 lg:py-1.5 rounded-xl bg-[#132e29]/95 hover:bg-[#1b4039] active:scale-95 border border-[#e6ba5c] text-[11px] lg:text-sm font-bold text-[#fff3cc] shadow-[0_4px_18px_rgba(8,22,19,0.7)] transition-all max-w-full"
+              >
+                <VistaIcon />
+                <span className="truncate">
+                  V · {hud.nearbyVistaDiscovered ? 'Yenidən Bax' : 'Mənzərəyə Bax'} — {hud.nearbyVistaLabelAz}
+                </span>
+              </button>
+            )}
 
-          {hud.hintText && (
-            <div
-              role="status"
-              className="px-2.5 py-1 lg:px-4 lg:py-1.5 rounded-xl bg-[#11221d]/92 border border-[#4f7863] text-[11px] lg:text-sm leading-snug text-[#f7f1df] text-center shadow-lg"
-            >
-              {hud.hintText}
-            </div>
-          )}
+            {hud.hintText && (
+              <div
+                role="status"
+                className="px-2.5 py-1 lg:px-3.5 lg:py-1.5 rounded-xl bg-[#11221d]/92 border border-[#4f7863] text-[10px] lg:text-xs leading-snug text-[#f7f1df] text-center shadow-lg"
+              >
+                {hud.hintText}
+              </div>
+            )}
 
-          {hud.targetLabelAz && (
-            <div className="px-2.5 py-0.5 lg:px-3 lg:py-1 rounded-lg bg-[#2e1726]/92 border border-[#ec6d96] text-[11px] lg:text-sm font-semibold text-[#ffe3ee] whitespace-nowrap shadow">
-              <span className="hidden lg:inline">Sol Klik / E · </span>
-              {hud.targetLabelAz}
-            </div>
-          )}
+            {hud.targetLabelAz && (
+              <div className="px-2.5 py-0.5 lg:px-3 lg:py-1 rounded-lg bg-[#2e1726]/92 border border-[#ec6d96] text-[10px] lg:text-xs font-semibold text-[#ffe3ee] whitespace-nowrap shadow">
+                <span className="hidden lg:inline">Sol Klik / E · </span>
+                {hud.targetLabelAz}
+              </div>
+            )}
 
-          {hud.achievementToastAz && (
-            <div
-              data-testid="achievement-toast"
-              role="status"
-              className="inline-flex items-center gap-1.5 px-3 py-1 lg:px-4 lg:py-1.5 rounded-full bg-[#1a2216]/95 border border-[#f2c45a] text-[11px] lg:text-xs font-bold text-[#fff1bd] shadow-[0_6px_22px_rgba(8,18,14,0.8),0_0_14px_rgba(242,196,90,0.32)] text-center leading-tight max-w-full"
-            >
-              <MedalIcon unlocked={true} className="w-4 h-4 lg:w-5 lg:h-5 shrink-0" />
-              <span className="truncate">Nailiyyət açıldı · {hud.achievementToastAz}</span>
-            </div>
-          )}
+            {hud.achievementToastAz && (
+              <div
+                data-testid="achievement-toast"
+                role="status"
+                className="inline-flex items-center gap-1.5 px-3 py-1 lg:px-4 lg:py-1.5 rounded-full bg-[#1a2216]/95 border border-[#f2c45a] text-[10px] lg:text-xs font-bold text-[#fff1bd] shadow-[0_6px_22px_rgba(8,18,14,0.8),0_0_14px_rgba(242,196,90,0.32)] text-center leading-tight max-w-full"
+              >
+                <MedalIcon unlocked={true} className="w-4 h-4 lg:w-5 lg:h-5 shrink-0" />
+                <span className="truncate">Nailiyyət açıldı · {hud.achievementToastAz}</span>
+              </div>
+            )}
+          </div>
         </div>
       )}
 

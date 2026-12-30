@@ -17,6 +17,8 @@ import type {
 
 export const MAX_HEARTS = 3;
 export const TOTAL_BUGS = 15;
+export const TOTAL_FLIES = 20;
+export const TOTAL_CHESTS = 4;
 export const TOTAL_VISTAS = VISTA_LOOKOUTS.length;
 export const NORMAL_HEIGHT = 2.55;
 export const SQUASH_HEIGHT = 1.15;

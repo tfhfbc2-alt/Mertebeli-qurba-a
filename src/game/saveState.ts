@@ -11,6 +11,7 @@ import type {
   AchievementId,
   CameraSensitivity,
   GraphicsQuality,
+  HudHatId,
   SavedPuzzleFlags,
   SavedRunState,
   SavedRunSummary,
@@ -23,6 +24,7 @@ export const CAMERA_SENSITIVITY_STORAGE_KEY = 'frogs_cam_sensitivity_v1';
 
 const VALID_VISTA_IDS = new Set<string>(VISTA_LOOKOUTS.map((v) => v.id));
 const VALID_ACHIEVEMENT_IDS = new Set<string>(ACHIEVEMENTS.map((a) => a.id));
+const VALID_HAT_IDS = new Set<string>(['none', 'leaf', 'mushroom', 'crown', 'glasses']);
 
 const CHECKPOINT_TO_ZONE: Record<string, ZoneId> = {
   cp_hub: 'hub',
@@ -44,6 +46,9 @@ export function hasMeaningfulProgress(save: SavedRunState): boolean {
     save.lanternsLit[2] ||
     save.finalBeaconLit ||
     save.collectedBugIds.length > 0 ||
+    (save.collectedFlyIds?.length ?? 0) > 0 ||
+    (save.openedChestIds?.length ?? 0) > 0 ||
+    (save.completedQuestIds?.length ?? 0) > 0 ||
     (save.discoveredVistaIds?.length ?? 0) > 0 ||
     (save.unlockedAchievements?.length ?? 0) > 0 ||
     save.puzzles.ch1BridgeDropped ||
@@ -71,13 +76,28 @@ export function parseSavedRun(raw: string | null | undefined): SavedRunState | n
       Boolean(rawLanterns[2]),
     ];
 
-    const rawBugs = Array.isArray(data.collectedBugIds) ? data.collectedBugIds : [];
-    const bugSet = new Set<string>();
-    for (const item of rawBugs) {
-      if (typeof item === 'string' && item.length > 0 && item.length <= 48) {
-        bugSet.add(item);
+    const parseIdArray = (val: unknown): string[] => {
+      if (!Array.isArray(val)) return [];
+      const set = new Set<string>();
+      for (const item of val) {
+        if (typeof item === 'string' && item.length > 0 && item.length <= 48) {
+          set.add(item);
+        }
       }
-    }
+      return Array.from(set);
+    };
+
+    const bugSet = parseIdArray(data.collectedBugIds);
+    const collectedFlyIds = parseIdArray(data.collectedFlyIds);
+    const openedChestIds = parseIdArray(data.openedChestIds);
+    const completedQuestIds = parseIdArray(data.completedQuestIds);
+    const unlockedHats = parseIdArray(data.unlockedHats).filter(
+      (h): h is HudHatId => h !== 'none' && VALID_HAT_IDS.has(h),
+    );
+    const activeHat: HudHatId =
+      typeof data.activeHat === 'string' && VALID_HAT_IDS.has(data.activeHat)
+        ? (data.activeHat as HudHatId)
+        : 'none';
 
     const rawVistas = Array.isArray(data.discoveredVistaIds) ? data.discoveredVistaIds : [];
     const vistaSet = new Set<string>();
@@ -122,7 +142,12 @@ export function parseSavedRun(raw: string | null | undefined): SavedRunState | n
       checkpointId,
       lanternsLit,
       finalBeaconLit: Boolean(data.finalBeaconLit),
-      collectedBugIds: Array.from(bugSet),
+      collectedBugIds: bugSet,
+      collectedFlyIds,
+      openedChestIds,
+      unlockedHats,
+      activeHat,
+      completedQuestIds,
       discoveredVistaIds: Array.from(vistaSet),
       unlockedAchievements: Array.from(achSet),
       puzzles,

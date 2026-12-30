@@ -1,6 +1,6 @@
 import * as THREE from 'three';
+import type { ColliderRegistry } from './collision';
 import {
-  createDiscoveryChest,
   createSummitFrogTotemBeacon,
   getToonGradientMap,
   type SummitFrogTotemBeaconRig,
@@ -54,6 +54,7 @@ export interface UnifiedIslandOptions {
   treeCount?: number;
   maxAnisotropy?: number;
   maxGrassCount?: number;
+  colliders?: ColliderRegistry;
 }
 
 export interface IslandAtmosphereSync {
@@ -994,6 +995,7 @@ export function buildUnifiedIsland(
   group.name = 'UnifiedDioramaIsland';
   const platforms: PlatformBox[] = [];
   const placement = new PlacementRegistry();
+  const colliders = options.colliders;
   const toonGrad = getToonGradientMap();
   const trackedObjectTrees: THREE.Object3D[] = [];
   const archVineAnchors: Array<{
@@ -2102,10 +2104,24 @@ export function buildUnifiedIsland(
 
       if (i % 2 === 0 || i === plankCount - 1) {
         for (const side of [-1, 1]) {
+          const lx = side * (width * 0.44);
           const pile = new THREE.Mesh(pileGeo, bridgePostMat);
-          pile.position.set(side * (width * 0.44), deckY - 1.55, lz);
+          pile.position.set(lx, deckY - 1.55, lz);
           pile.castShadow = castShadows;
           pg.add(pile);
+          if (colliders) {
+            const wx = x + lx * Math.cos(yaw) + lz * Math.sin(yaw);
+            const wz = z - lx * Math.sin(yaw) + lz * Math.cos(yaw);
+            colliders.registerCylinder({
+              id: `${id}_pile_${i}_${side > 0 ? 'r' : 'l'}`,
+              x: wx,
+              z: wz,
+              radius: 0.25,
+              minY: deckY - 3.7,
+              maxY: deckY + 0.65,
+              tag: 'pier_post',
+            });
+          }
         }
       }
     }
@@ -2120,6 +2136,21 @@ export function buildUnifiedIsland(
     const lPost = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.1, 0.14, 2.3, 6)), bridgePostMat);
     lPost.position.set(width * 0.44, deckY + 1.1, length - 0.4);
     pg.add(lPost);
+    if (colliders) {
+      const llx = width * 0.44;
+      const llz = length - 0.4;
+      const lwx = x + llx * Math.cos(yaw) + llz * Math.sin(yaw);
+      const lwz = z - llx * Math.sin(yaw) + llz * Math.cos(yaw);
+      colliders.registerCylinder({
+        id: `${id}_lantern_post`,
+        x: lwx,
+        z: lwz,
+        radius: 0.22,
+        minY: deckY - 0.2,
+        maxY: deckY + 2.4,
+        tag: 'pier_post',
+      });
+    }
     const lBulb = new THREE.Mesh(trackGeo(new THREE.OctahedronGeometry(0.22, 0)), windowGlowMat);
     lBulb.position.set(width * 0.44, deckY + 2.3, length - 0.4);
     pg.add(lBulb);
@@ -2440,26 +2471,6 @@ export function buildUnifiedIsland(
     group.add(tg);
   };
 
-  // Upgraded Reference-Accurate Discovery Chest Prop from interactives.ts (Priority 4 + collider!)
-  let chestIdx = 0;
-  const addTreasureChest = (x: number, z: number, yaw: number) => {
-    const gy = getTerrainHeight(x, z);
-    placement.registerCircle({
-      id: `discovery_chest_${chestIdx++}`,
-      layer: 'statues_rocks',
-      priority: PLACEMENT_PRIORITY.statues_rocks,
-      x,
-      z,
-      radius: 1.5,
-      collider: { minY: gy - 0.3, maxY: gy + 1.25, radius: 0.95 },
-    });
-    const chestRig = createDiscoveryChest();
-    chestRig.group.position.set(x, gy - 0.12, z);
-    chestRig.group.rotation.y = yaw;
-    trackedObjectTrees.push(chestRig.group);
-    group.add(chestRig.group);
-  };
-
   // Watchtowers (matching concept art: Ch1/Ch2 overlook + NE Shrine peak!)
   addWatchtower(-47.5, 45.5, 0.4, 7.6);
   addWatchtower(41.5, 9.2, -0.65, 6.8);
@@ -2483,11 +2494,9 @@ export function buildUnifiedIsland(
   group.add(frogTowerBase);
   addSculptedStoneFrog(frogTowerX, frogTowerY + 4.9, frogTowerZ, 0.8, 0.52, 'shrine');
 
-  // NE Discovery Pocket: Stepped Ancient Frog Shrine + Reference Discovery Chests
+  // NE Discovery Pocket: Stepped Ancient Frog Shrine (secret chests now live in collectibles.ts)
   const neShrineY = getTerrainHeight(31.5, 2.5);
   addSculptedStoneFrog(31.5, neShrineY - 0.12, 2.5, 0.45, 1.35, 'shrine');
-  addTreasureChest(35.8, 8.8, 0.4);
-  addTreasureChest(51.5, 78.0, -0.5);
 
   // =========================================================================
   // 0E. CHAPTER 3: CIRCULAR ANCIENT STONE AMPHITHEATER-CAVE RING (70, 42)
@@ -2514,8 +2523,40 @@ export function buildUnifiedIsland(
     const bayGroup = new THREE.Group();
     const bx = Math.cos(angle) * amphRadius;
     const bz = Math.sin(angle) * amphRadius;
+    const bayYaw = -angle - Math.PI * 0.5;
     bayGroup.position.set(bx, 0, bz);
-    bayGroup.rotation.y = -angle - Math.PI * 0.5;
+    bayGroup.rotation.y = bayYaw;
+
+    // Register smooth curved outer wall cylinders & bay column into ColliderRegistry
+    if (colliders) {
+      const cosB = Math.cos(bayYaw);
+      const sinB = Math.sin(bayYaw);
+      for (const [subIdx, lx] of ([-2.0, 0, 2.0] as const).entries()) {
+        const lz = 1.35;
+        const wx = caveCenterX + bx + lx * cosB + lz * sinB;
+        const wz = caveCenterZ + bz - lx * sinB + lz * cosB;
+        colliders.registerCylinder({
+          id: `c3_amph_bay_${b}_${subIdx}`,
+          x: wx,
+          z: wz,
+          radius: 1.55,
+          minY: caveFloorY - 0.5,
+          maxY: caveFloorY + 8.8,
+          tag: 'amphitheater_wall',
+        });
+      }
+      const clx = 3.2;
+      const clz = 0.35;
+      colliders.registerCylinder({
+        id: `c3_amph_col_${b}`,
+        x: caveCenterX + bx + clx * cosB + clz * sinB,
+        z: caveCenterZ + bz - clx * sinB + clz * cosB,
+        radius: 0.78,
+        minY: caveFloorY - 0.5,
+        maxY: caveFloorY + 9.0,
+        tag: 'amphitheater_wall',
+      });
+    }
 
     // Stepped stone colosseum outer wall + top crenellation + inner bleacher steps
     const outerWall = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(6.6, 8.4, 2.6)), ancientStoneMat);
@@ -2580,13 +2621,29 @@ export function buildUnifiedIsland(
 
   // Grand SW Amphitheater Entrance Stone Archway Pillars framing the doorway well clear of cp_ch3
   for (const side of [-1, 1]) {
+    const pColX = -14.6;
+    const pColZ = 3.8 + side * 9.2;
     const pCol = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.1, 8.2, 2.1)), ancientStoneMat);
-    pCol.position.set(-14.6, 4.0, 3.8 + side * 9.2);
+    pCol.position.set(pColX, 4.0, pColZ);
     pCol.castShadow = castShadows;
     amphRingGroup.add(pCol);
     const pCap = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.6, 0.7, 2.6)), ancientMossMat);
-    pCap.position.set(-14.6, 8.25, 3.8 + side * 9.2);
+    pCap.position.set(pColX, 8.25, pColZ);
     amphRingGroup.add(pCap);
+    if (colliders) {
+      const wx = caveCenterX + pColX;
+      const wz = caveCenterZ + pColZ;
+      colliders.registerBox({
+        id: `c3_amph_gate_pillar_${side > 0 ? 'r' : 'l'}`,
+        minX: wx - 1.15,
+        maxX: wx + 1.15,
+        minY: caveFloorY - 0.5,
+        maxY: caveFloorY + 8.6,
+        minZ: wz - 1.15,
+        maxZ: wz + 1.15,
+        tag: 'amphitheater_wall',
+      });
+    }
   }
   group.add(amphRingGroup);
 
@@ -4964,6 +5021,56 @@ export function buildUnifiedIsland(
   group.add(waterfallSprayInst);
 
   platforms.push(...placement.getSolidColliders());
+
+  if (colliders) {
+    for (const entry of placement.getEntries()) {
+      if (entry.kind === 'segment' || !entry.collider) continue;
+      const col = entry.collider;
+      if (entry.kind === 'circle') {
+        const r = col.radius ?? entry.radius;
+        const isRock =
+          entry.id.startsWith('frock_') ||
+          entry.id.startsWith('crock_') ||
+          entry.id.startsWith('brock_');
+        if (isRock) {
+          const midY = (col.minY + col.maxY) * 0.5;
+          colliders.registerSphere({
+            id: `island_${entry.id}`,
+            x: entry.x,
+            y: midY,
+            z: entry.z,
+            radius: r,
+            tag: 'rock',
+          });
+        } else {
+          colliders.registerCylinder({
+            id: `island_${entry.id}`,
+            x: entry.x,
+            z: entry.z,
+            radius: r,
+            minY: col.minY,
+            maxY: col.maxY,
+            tag: entry.layer,
+          });
+        }
+      } else {
+        const cx = (entry.minX + entry.maxX) * 0.5;
+        const cz = (entry.minZ + entry.maxZ) * 0.5;
+        const hx = col.halfX ?? (entry.maxX - entry.minX) * 0.5;
+        const hz = col.halfZ ?? (entry.maxZ - entry.minZ) * 0.5;
+        colliders.registerBox({
+          id: `island_${entry.id}`,
+          minX: cx - hx,
+          maxX: cx + hx,
+          minY: col.minY,
+          maxY: col.maxY,
+          minZ: cz - hz,
+          maxZ: cz + hz,
+          tag: entry.layer,
+        });
+      }
+    }
+  }
 
   let lastElapsed = 0;
   scene.add(group);

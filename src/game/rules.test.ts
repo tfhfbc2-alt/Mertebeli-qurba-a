@@ -618,4 +618,192 @@ test('isInChapter4LavaZone strictly isolates volcanic lava to Chapter 4 bounds',
   assert.equal(isInChapter4LavaZone(0, 25.5, getTerrainHeight(0, 25.5)), true);
 });
 
+test('ColliderRegistry resolves cylinder/box/sphere horizontal slide and queries within 18m', async () => {
+  const { ColliderRegistry } = await import('./collision');
 
+  const reg = new ColliderRegistry(12);
+  reg.registerCylinder({ id: 'tree_1', x: 0, z: 0, radius: 1.0, minY: 0, maxY: 6 });
+  reg.registerBox({ id: 'hut_1', minX: 10, maxX: 14, minY: 0, maxY: 4, minZ: -2, maxZ: 2 });
+  reg.registerSphere({ id: 'rock_1', x: 0, y: 1.2, z: 16, radius: 1.2 });
+  reg.registerCylinder({ id: 'far_tree', x: 40, z: 40, radius: 1.0, minY: 0, maxY: 6 });
+
+  const nearby = reg.queryNearby(0, 0, 18);
+  const nearbyIds = nearby.map((c) => c.id);
+  assert.ok(nearbyIds.includes('tree_1'));
+  assert.ok(nearbyIds.includes('hut_1'));
+  assert.ok(nearbyIds.includes('rock_1'));
+  assert.ok(!nearbyIds.includes('far_tree'));
+
+  // Cylinder push-out
+  const cylHit = reg.resolveHorizontalSlide(0.9, 0.5, 0, 0.6, 2.2, 18);
+  assert.equal(cylHit.collided, true);
+  assert.ok(cylHit.hitIds.includes('tree_1'));
+  assert.ok(Math.hypot(cylHit.x, cylHit.z) >= 1.59);
+
+  // Box push-out
+  const boxHit = reg.resolveHorizontalSlide(9.7, 0.5, 0, 0.6, 2.2, 18);
+  assert.equal(boxHit.collided, true);
+  assert.ok(boxHit.hitIds.includes('hut_1'));
+  assert.ok(boxHit.x <= 9.41);
+
+  // Sphere push-out
+  const sphHit = reg.resolveHorizontalSlide(0, 0.5, 14.9, 0.6, 2.2, 18);
+  assert.equal(sphHit.collided, true);
+  assert.ok(sphHit.hitIds.includes('rock_1'));
+  assert.ok(sphHit.z < 14.9);
+
+  // Step-up filter ignores objects below y + 0.15
+  const aboveTree = reg.resolveHorizontalSlide(0, 6.2, 0, 0.6, 2.2, 18);
+  assert.equal(aboveTree.collided, false);
+
+  // Raycast hits cylinder accurately
+  const hitT = reg.raycastFirstHit(0, 2, -5, 0, 0, 1, 10, 18);
+  assert.ok(hitT !== null && hitT > 3.9 && hitT < 4.1);
+});
+
+test('evaluateSlopeSlide blocks jump and slides downhill above 35 degrees unless on platform', async () => {
+  const { MAX_JUMP_SLOPE_DEGREES, evaluateSlopeSlide } = await import('./collision');
+  const { getSlopeDegrees } = await import('./terrain');
+
+  assert.equal(MAX_JUMP_SLOPE_DEGREES, 35);
+
+  // Flat Hub spawn allows jumping with zero slide
+  const flat = evaluateSlopeSlide(LANDMARKS.hub.spawn.x, LANDMARKS.hub.spawn.z, false);
+  assert.equal(flat.canJump, true);
+  assert.equal(flat.isSliding, false);
+  assert.equal(flat.slideVx, 0);
+  assert.equal(flat.slideVz, 0);
+
+  // Find a genuinely steep slope (> 35°) on the island / volcano flank
+  let steepX = 0;
+  let steepZ = 0;
+  let found = false;
+  for (let x = -70; x <= 70 && !found; x += 2) {
+    for (let z = -70; z <= 70 && !found; z += 2) {
+      if (getSlopeDegrees(x, z) > 40) {
+        steepX = x;
+        steepZ = z;
+        found = true;
+      }
+    }
+  }
+  assert.ok(found, 'Expected to find a >40° slope sample on terrain');
+
+  const steep = evaluateSlopeSlide(steepX, steepZ, false);
+  assert.equal(steep.canJump, false);
+  assert.equal(steep.isSliding, true);
+  assert.ok(Math.hypot(steep.slideVx, steep.slideVz) > 4.0);
+
+  // Standing on a bridge/platform overrides terrain steepness
+  const onBridge = evaluateSlopeSlide(steepX, steepZ, true);
+  assert.equal(onBridge.canJump, true);
+  assert.equal(onBridge.isSliding, false);
+});
+
+test('SafeGroundTracker records safe ground and falls back gracefully', async () => {
+  const { SafeGroundTracker } = await import('./collision');
+
+  const fallback = { x: 0, y: 7.5, z: 92 };
+  const tracker = new SafeGroundTracker();
+  assert.deepEqual(tracker.getSafeReturnPoint(fallback), fallback);
+
+  // Recording hazard or steep spot does not overwrite safe ground
+  tracker.recordIfSafe({ x: 10, y: 8.0, z: 92 }, false, true);
+  assert.deepEqual(tracker.getSafeReturnPoint(fallback), fallback);
+
+  // Recording flat safe platform updates safe spot
+  tracker.recordIfSafe({ x: -12, y: 9.2, z: 75 }, true, false);
+  const returned = tracker.getSafeReturnPoint(fallback);
+  assert.equal(returned.x, -12);
+  assert.equal(returned.y, 9.2);
+  assert.equal(returned.z, 75);
+
+  tracker.reset(fallback);
+  assert.deepEqual(tracker.getSafeReturnPoint(fallback), fallback);
+});
+
+test('Chapter 4 double code lock refuses final victory when fewer than 3 lanterns are lit', async () => {
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const fakeCtx = {
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 0,
+    globalAlpha: 1,
+    shadowColor: '',
+    shadowBlur: 0,
+    fillRect: () => {},
+    strokeRect: () => {},
+    clearRect: () => {},
+    beginPath: () => {},
+    closePath: () => {},
+    moveTo: () => {},
+    lineTo: () => {},
+    arc: () => {},
+    ellipse: () => {},
+    fill: () => {},
+    stroke: () => {},
+    save: () => {},
+    restore: () => {},
+    translate: () => {},
+    rotate: () => {},
+    scale: () => {},
+    quadraticCurveTo: () => {},
+    bezierCurveTo: () => {},
+    roundRect: () => {},
+    createLinearGradient: () => ({ addColorStop: () => {} }),
+    createRadialGradient: () => ({ addColorStop: () => {} }),
+    getImageData: () => ({ data: new Uint8ClampedArray(16) }),
+    putImageData: () => {},
+    fillText: () => {},
+  };
+  (globalThis as { document?: unknown }).document = {
+    createElement: () => ({
+      width: 256,
+      height: 256,
+      getContext: () => fakeCtx,
+    }),
+  };
+
+  try {
+    const THREE = await import('three');
+    const { buildChapter4Zone } = await import('./zones/chapter4');
+    const { ColliderRegistry } = await import('./collision');
+    const { createMaterialLibrary } = await import('./materials');
+
+    const scene = new THREE.Scene();
+    const colliders = new ColliderRegistry();
+    const dummyMat = new THREE.MeshStandardMaterial();
+    const mats = {
+      stone: dummyMat,
+      darkStone: dummyMat,
+      bark: dummyMat,
+      wood: dummyMat,
+      moss: dummyMat,
+      leafCanopy: dummyMat,
+      leafBright: dummyMat,
+      volcanoRock: dummyMat,
+      lava: dummyMat,
+      water: dummyMat,
+      crystal: dummyMat,
+      glowGold: dummyMat,
+      rope: dummyMat,
+      dispose: () => {},
+    } as unknown as ReturnType<typeof createMaterialLibrary>;
+
+    const ch4 = buildChapter4Zone(scene, mats, colliders);
+    assert.equal(ch4.tryIgniteFinalBeacon(0).victoryTriggered, false);
+    assert.match(ch4.tryIgniteFinalBeacon(2).message ?? '', /3 fəsil fənərini yandır.*2\/3/);
+    assert.equal(ch4.handleTongueAction('c4_volcano_plug', 1).victoryTriggered, false);
+    assert.equal(ch4.handleTongueAction('c4_summit_beacon', 2).victoryTriggered, false);
+
+    const ok = ch4.tryIgniteFinalBeacon(3);
+    assert.equal(ok.victoryTriggered, true);
+    assert.equal(ch4.finalBeaconLit, true);
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = prevDocument;
+    }
+  }
+});

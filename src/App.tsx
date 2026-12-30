@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { GameHud } from './components/GameHud';
 import { FrogGameEngine } from './game/engine';
-import { MAX_HEARTS, TOTAL_BUGS, TOTAL_VISTAS, ZONE_NAMES_AZ } from './game/rules';
+import { MAX_HEARTS, TOTAL_BUGS, TOTAL_CHESTS, TOTAL_FLIES, TOTAL_VISTAS, ZONE_NAMES_AZ } from './game/rules';
 import type { HudSnapshot } from './game/types';
 
 const INITIAL_HUD: HudSnapshot = {
@@ -13,6 +13,10 @@ const INITIAL_HUD: HudSnapshot = {
   bugsCollected: 0,
   totalBugs: TOTAL_BUGS,
   bestBugs: 0,
+  fliesCollected: 0,
+  totalFlies: TOTAL_FLIES,
+  chestsOpened: 0,
+  totalChests: TOTAL_CHESTS,
   vistasDiscovered: 0,
   totalVistas: TOTAL_VISTAS,
   nearbyVistaId: null,
@@ -28,6 +32,14 @@ const INITIAL_HUD: HudSnapshot = {
   savedRun: null,
   zone: 'hub',
   zoneNameAz: ZONE_NAMES_AZ.hub,
+  activeObjectiveAz: null,
+  activeQuestLabelAz: null,
+  raceTimerSec: null,
+  raceCheckpointsDone: 0,
+  raceCheckpointsTotal: 6,
+  abilities: { longTongue: false, lilyGlide: false, heatResist: false },
+  activeHat: 'none',
+  unlockedHats: [],
   hintText: null,
   targetLabelAz: null,
   muted: false,
@@ -35,7 +47,9 @@ const INITIAL_HUD: HudSnapshot = {
   freeExplore: false,
   isSquashed: false,
   isGliding: false,
+  isAnchored: false,
   lavaCoolRemaining: 0,
+  waterCoolRemaining: 0,
   compassYaw: 0,
   objectiveBearing: null,
 };
@@ -74,6 +88,7 @@ export default function App() {
         onSelectGraphicsQuality={(quality) => engineRef.current?.setGraphicsQuality(quality)}
         onSelectCameraSensitivity={(sens) => engineRef.current?.setCameraSensitivity(sens)}
         onTriggerVista={() => engineRef.current?.triggerNearbyVista()}
+        onCycleHat={() => engineRef.current?.cycleCosmeticHat()}
         onMobileStick={(x, z) => engineRef.current?.setMobileStick(x, z)}
         onMobileJump={(held) => engineRef.current?.setMobileJump(held)}
         onMobileSquash={(held) => engineRef.current?.setMobileSquash(held)}

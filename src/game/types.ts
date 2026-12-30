@@ -72,7 +72,17 @@ export type TongueTargetKind =
   | 'puffer'
   | 'crab'
   | 'snail'
-  | 'ember_beetle';
+  | 'ember_beetle'
+  | 'npc'
+  | 'chest';
+
+export type HudHatId = 'none' | 'leaf' | 'mushroom' | 'crown' | 'glasses';
+
+export interface FrogAbilitiesSnapshot {
+  longTongue: boolean;
+  lilyGlide: boolean;
+  heatResist: boolean;
+}
 
 export interface TongueCandidate {
   id: string;
@@ -156,6 +166,11 @@ export interface SavedRunState {
   lanternsLit: [boolean, boolean, boolean];
   finalBeaconLit: boolean;
   collectedBugIds: string[];
+  collectedFlyIds?: string[];
+  openedChestIds?: string[];
+  unlockedHats?: HudHatId[];
+  activeHat?: HudHatId;
+  completedQuestIds?: string[];
   discoveredVistaIds?: string[];
   unlockedAchievements?: AchievementId[];
   puzzles: SavedPuzzleFlags;
@@ -183,6 +198,10 @@ export interface HudSnapshot {
   bugsCollected: number;
   totalBugs: number;
   bestBugs: number;
+  fliesCollected: number;
+  totalFlies: number;
+  chestsOpened: number;
+  totalChests: number;
   vistasDiscovered: number;
   totalVistas: number;
   nearbyVistaId: string | null;
@@ -198,6 +217,14 @@ export interface HudSnapshot {
   savedRun: SavedRunSummary | null;
   zone: ZoneId;
   zoneNameAz: string;
+  activeObjectiveAz: string | null;
+  activeQuestLabelAz: string | null;
+  raceTimerSec: number | null;
+  raceCheckpointsDone: number;
+  raceCheckpointsTotal: number;
+  abilities: FrogAbilitiesSnapshot;
+  activeHat: HudHatId;
+  unlockedHats: HudHatId[];
   hintText: string | null;
   targetLabelAz: string | null;
   muted: boolean;
@@ -205,7 +232,9 @@ export interface HudSnapshot {
   freeExplore: boolean;
   isSquashed: boolean;
   isGliding: boolean;
+  isAnchored: boolean;
   lavaCoolRemaining: number;
+  waterCoolRemaining: number;
   compassYaw: number;
   objectiveBearing: number | null;
 }

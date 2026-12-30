@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { ColliderRegistry } from '../collision';
 import type { MaterialLibrary } from '../materials';
 import {
   createAncientLantern,
@@ -635,7 +636,11 @@ function populateHubGroundDetails(group: THREE.Group, mats: MaterialLibrary): vo
   group.add(flowerInst);
 }
 
-export function buildHubZone(scene: THREE.Scene, mats: MaterialLibrary): HubController {
+export function buildHubZone(
+  scene: THREE.Scene,
+  mats: MaterialLibrary,
+  colliders?: ColliderRegistry,
+): HubController {
   const group = new THREE.Group();
   const platforms: PlatformBox[] = [];
   const bugs: BugCollectible[] = [];
@@ -648,6 +653,18 @@ export function buildHubZone(scene: THREE.Scene, mats: MaterialLibrary): HubCont
   ancientTree.scale.setScalar(treeScale);
   ancientTree.position.set(treePos.x, treePos.y, treePos.z);
   group.add(ancientTree);
+
+  if (colliders) {
+    colliders.registerCylinder({
+      id: 'hub_ancient_tree_trunk',
+      x: treePos.x,
+      z: treePos.z - 0.55 * treeScale,
+      radius: 3.15 * treeScale,
+      minY: treePos.y - 0.8,
+      maxY: treePos.y + 8.5 * treeScale,
+      tag: 'tree',
+    });
+  }
 
   platforms.push(
     {
@@ -698,19 +715,30 @@ export function buildHubZone(scene: THREE.Scene, mats: MaterialLibrary): HubCont
     [daisPos.x, daisPos.z - 1],
     [daisPos.x + 2.5, daisPos.z + 0.2],
   ];
-  for (const [lx, lz] of monCoords) {
+  monCoords.forEach(([lx, lz], idx) => {
     const rig = createAncientLantern(mats);
     const ly = Math.max(getTerrainHeight(lx, lz), daisPos.y) + 0.08;
     rig.group.position.set(lx, ly, lz);
     rig.group.scale.setScalar(0.72);
     group.add(rig.group);
+    if (colliders) {
+      colliders.registerCylinder({
+        id: `hub_monument_lantern_${idx}`,
+        x: lx,
+        z: lz,
+        radius: 0.56,
+        minY: ly - 0.4,
+        maxY: ly + 3.2,
+        tag: 'lantern',
+      });
+    }
     monumentLanterns.push({
       coreMat: rig.coreMat,
       beamMesh: rig.beamMesh,
       coreMesh: rig.coreMesh,
       rig,
     });
-  }
+  });
 
   // Wise Old Tortoise
   const tortLandmark = LANDMARKS.hub.tortoise;
@@ -720,6 +748,17 @@ export function buildHubZone(scene: THREE.Scene, mats: MaterialLibrary): HubCont
   tortoiseGroup.position.copy(tortoisePos);
   tortoiseGroup.rotation.y = -0.82;
   group.add(tortoiseGroup);
+  if (colliders) {
+    colliders.registerCylinder({
+      id: 'hub_tortoise_col',
+      x: tortoisePos.x,
+      z: tortoisePos.z,
+      radius: 1.32,
+      minY: tortoisePos.y - 0.3,
+      maxY: tortoisePos.y + 1.56,
+      tag: 'npc',
+    });
+  }
   platforms.push({
     id: 'hub_tortoise',
     minX: tortoisePos.x - 1.35,
@@ -754,10 +793,24 @@ export function buildHubZone(scene: THREE.Scene, mats: MaterialLibrary): HubCont
   }
 
   // Hub checkpoint
+  const cpX = -4.6;
+  const cpZ = 69.6 + HUB_SHIFT.z;
+  const cpY = getTerrainHeight(cpX, cpZ) - 0.05;
   const cpRig = createCheckpointStone(mats);
-  cpRig.group.position.set(-4.6, getTerrainHeight(-4.6, 69.6 + HUB_SHIFT.z) - 0.05, 69.6 + HUB_SHIFT.z);
+  cpRig.group.position.set(cpX, cpY, cpZ);
   cpRig.gemMat.emissiveIntensity = 0.85;
   group.add(cpRig.group);
+  if (colliders) {
+    colliders.registerCylinder({
+      id: 'hub_cp_stone',
+      x: cpX,
+      z: cpZ,
+      radius: 0.62,
+      minY: cpY - 0.4,
+      maxY: cpY + 2.4,
+      tag: 'checkpoint',
+    });
+  }
   const checkpoint: CheckpointData = {
     id: 'cp_hub',
     zone: 'hub',
@@ -768,19 +821,52 @@ export function buildHubZone(scene: THREE.Scene, mats: MaterialLibrary): HubCont
   };
 
   // Directional arches framing the 3 expanded cardinal trails leaving the Hub
+  const registerArchPillars = (id: string, ax: number, ay: number, az: number, yaw: number) => {
+    if (!colliders) return;
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+    for (const [idx, sx] of ([-2.4, 2.4] as const).entries()) {
+      const px = ax + sx * cosY;
+      const pz = az - sx * sinY;
+      colliders.registerCylinder({
+        id: `${id}_pillar_${idx}`,
+        x: px,
+        z: pz,
+        radius: 0.56,
+        minY: ay - 1.5,
+        maxY: ay + 4.1,
+        tag: 'arch',
+      });
+    }
+  };
+
+  const westArchX = -18.5;
+  const westArchZ = 55.6 + HUB_SHIFT.z;
+  const westArchY = getTerrainHeight(westArchX, westArchZ) - 0.2;
+  const westArchYaw = Math.atan2(34, 12);
   const westArch = createDirectionalArch(mats, 0x6ec95b);
-  westArch.position.set(-18.5, getTerrainHeight(-18.5, 55.6 + HUB_SHIFT.z) - 0.2, 55.6 + HUB_SHIFT.z);
-  westArch.rotation.y = Math.atan2(34, 12);
+  westArch.position.set(westArchX, westArchY, westArchZ);
+  westArch.rotation.y = westArchYaw;
   group.add(westArch);
+  registerArchPillars('hub_west_arch', westArchX, westArchY, westArchZ, westArchYaw);
 
+  const eastArchX = 18.5;
+  const eastArchZ = 57.6 + HUB_SHIFT.z;
+  const eastArchY = getTerrainHeight(eastArchX, eastArchZ) - 0.2;
+  const eastArchYaw = Math.atan2(34, -8);
   const eastArch = createDirectionalArch(mats, 0x3ef1cf);
-  eastArch.position.set(18.5, getTerrainHeight(18.5, 57.6 + HUB_SHIFT.z) - 0.2, 57.6 + HUB_SHIFT.z);
-  eastArch.rotation.y = Math.atan2(34, -8);
+  eastArch.position.set(eastArchX, eastArchY, eastArchZ);
+  eastArch.rotation.y = eastArchYaw;
   group.add(eastArch);
+  registerArchPillars('hub_east_arch', eastArchX, eastArchY, eastArchZ, eastArchYaw);
 
+  const northArchX = 0;
+  const northArchZ = 42.5 + HUB_SHIFT.z;
+  const northArchY = getTerrainHeight(northArchX, northArchZ) - 0.2;
   const northArch = createDirectionalArch(mats, 0xff6b35);
-  northArch.position.set(0, getTerrainHeight(0, 42.5 + HUB_SHIFT.z) - 0.2, 42.5 + HUB_SHIFT.z);
+  northArch.position.set(northArchX, northArchY, northArchZ);
   group.add(northArch);
+  registerArchPillars('hub_north_arch', northArchX, northArchY, northArchZ, 0);
 
   // Grander framing stylized trees (1.35x scale for epic storybook presence)
   const treeDefs: ReadonlyArray<[number, number, number]> = [
@@ -795,10 +881,22 @@ export function buildHubZone(scene: THREE.Scene, mats: MaterialLibrary): HubCont
   ];
   const swayTrees: Array<{ mesh: THREE.Group; phase: number }> = [];
   treeDefs.forEach(([tx, tz, sc], idx) => {
+    const ty = getTerrainHeight(tx, tz) - 0.18;
     const tr = createStylizedTree(mats, sc);
-    tr.position.set(tx, getTerrainHeight(tx, tz) - 0.18, tz);
+    tr.position.set(tx, ty, tz);
     tr.rotation.y = (tx * 1.7 + tz * 2.3) % (Math.PI * 2);
     group.add(tr);
+    if (colliders) {
+      colliders.registerCylinder({
+        id: `hub_tree_${idx}`,
+        x: tx,
+        z: tz,
+        radius: 0.48 * sc,
+        minY: ty - 0.5,
+        maxY: ty + 6.5 * sc,
+        tag: 'tree',
+      });
+    }
     swayTrees.push({ mesh: tr, phase: idx * 0.95 });
   });
 
@@ -864,6 +962,17 @@ export function buildHubZone(scene: THREE.Scene, mats: MaterialLibrary): HubCont
     rock.castShadow = true;
     rock.receiveShadow = true;
     group.add(rock);
+    if (colliders) {
+      colliders.registerCylinder({
+        id: `hub_rock_${idx}`,
+        x: rx,
+        z: rz,
+        radius: rad * 0.92,
+        minY: baseY - 1,
+        maxY: baseY + rh + 0.35,
+        tag: 'rock',
+      });
+    }
     platforms.push({
       id: `hub_rock_${idx}`,
       minX: rx - rad,
