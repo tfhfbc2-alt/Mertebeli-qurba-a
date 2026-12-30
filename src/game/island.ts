@@ -1,8 +1,11 @@
 import * as THREE from 'three';
+import { SECRET_CHEST_SPECS } from './collectibles';
 import type { ColliderRegistry } from './collision';
 import {
   createSummitFrogTotemBeacon,
+  createTrampolineMushroom,
   getToonGradientMap,
+  updateMushroomBounce,
   type SummitFrogTotemBeaconRig,
 } from './interactives';
 import { PLACEMENT_PRIORITY, PlacementRegistry } from './placement';
@@ -1915,24 +1918,52 @@ export function buildUnifiedIsland(
       radius: 4.5,
     });
   }
-  // Key puzzle/landmark centers
+  // Key puzzle/landmark centers — strict >=3.5m clear zones around ALL interactives
   const p1Circles: ReadonlyArray<[string, number, number, number]> = [
     ['lm_spawn', LANDMARKS.hub.spawn.x, LANDMARKS.hub.spawn.z, 4.8],
     ['lm_ancient_tree', LANDMARKS.hub.ancientTree.x, LANDMARKS.hub.ancientTree.z, 5.2],
     ['lm_monument_dais', LANDMARKS.hub.monumentDais.x, LANDMARKS.hub.monumentDais.z, 3.8],
-    ['lm_tortoise', LANDMARKS.hub.tortoise.x, LANDMARKS.hub.tortoise.z, 2.8],
+    ['lm_tortoise', LANDMARKS.hub.tortoise.x, LANDMARKS.hub.tortoise.z, 3.6],
+    // 4 Frog NPCs (clear of trees/rocks/bushes)
+    ['npc_clear_sage', -7.2, 85.2, 3.6],
+    ['npc_clear_racer', -38.5, 67.5, 3.6],
+    ['npc_clear_explorer', -64.0, -24.5, 3.6],
+    ['npc_clear_mushroom', 46.5, 52.5, 3.6],
+    // Chapter 1 interactives
     ['lm_ch1_tunnel', LANDMARKS.chapter1.hollowLogTunnel.x, LANDMARKS.chapter1.hollowLogTunnel.z, 6.8],
-    ['lm_ch1_tramp1', LANDMARKS.chapter1.trampoline1.x, LANDMARKS.chapter1.trampoline1.z, 3.2],
-    ['lm_ch1_tramp2', LANDMARKS.chapter1.trampoline2.x, LANDMARKS.chapter1.trampoline2.z, 3.2],
+    ['lm_ch1_tramp1', LANDMARKS.chapter1.trampoline1.x, LANDMARKS.chapter1.trampoline1.z, 3.8],
+    ['lm_ch1_tramp2', LANDMARKS.chapter1.trampoline2.x, LANDMARKS.chapter1.trampoline2.z, 3.8],
     ['lm_ch1_scale', LANDMARKS.chapter1.scaleLift.x, LANDMARKS.chapter1.scaleLift.z, 5.5],
     ['lm_ch1_lantern', LANDMARKS.chapter1.lantern1.x, LANDMARKS.chapter1.lantern1.z, 4.2],
+    // Chapter 2 interactives (plugs, grapple arch, grapple rings, lantern)
+    ['lm_ch2_plug1', -65.0, -30.2, 3.8],
+    ['lm_ch2_plug2', -61.8, -35.0, 3.8],
+    ['lm_ch2_arch', -59.8, -37.2, 3.8],
+    ['lm_ch2_overlook', -63.5, -37.8, 3.8],
+    ['lm_ch2_ring0', -61.5, -44.0, 3.8],
+    ['lm_ch2_ring1', LANDMARKS.chapter2.grappleRing1.x, LANDMARKS.chapter2.grappleRing1.z, 3.8],
+    ['lm_ch2_ring2', LANDMARKS.chapter2.grappleRing2.x, LANDMARKS.chapter2.grappleRing2.z, 3.8],
     ['lm_ch2_lantern', LANDMARKS.chapter2.lantern2.x, LANDMARKS.chapter2.lantern2.z, 4.2],
+    // Chapter 3 interactives
     ['lm_ch3_arena', caveCenterX, caveCenterZ, 15.6],
-    ['lm_ch3_p1', LANDMARKS.chapter3.crystalPillar1.x, LANDMARKS.chapter3.crystalPillar1.z, 2.6],
-    ['lm_ch3_p2', LANDMARKS.chapter3.crystalPillar2.x, LANDMARKS.chapter3.crystalPillar2.z, 2.6],
-    ['lm_ch3_p3', LANDMARKS.chapter3.crystalPillar3.x, LANDMARKS.chapter3.crystalPillar3.z, 2.6],
-    ['lm_ch3_lantern', LANDMARKS.chapter3.lantern3.x, LANDMARKS.chapter3.lantern3.z, 3.8],
-    ['lm_ch4_final', LANDMARKS.chapter4.finalBeacon.x, LANDMARKS.chapter4.finalBeacon.z, 4.4],
+    ['lm_ch3_p1', LANDMARKS.chapter3.crystalPillar1.x, LANDMARKS.chapter3.crystalPillar1.z, 3.6],
+    ['lm_ch3_p2', LANDMARKS.chapter3.crystalPillar2.x, LANDMARKS.chapter3.crystalPillar2.z, 3.6],
+    ['lm_ch3_p3', LANDMARKS.chapter3.crystalPillar3.x, LANDMARKS.chapter3.crystalPillar3.z, 3.6],
+    ['lm_ch3_lantern', LANDMARKS.chapter3.lantern3.x, LANDMARKS.chapter3.lantern3.z, 4.0],
+    // Chapter 4 interactives (seal gate, geysers, cooling sluice, grapple rings, final beacon)
+    ['lm_ch4_gate', LANDMARKS.chapter4.redBridgeStart.x, LANDMARKS.chapter4.redBridgeStart.z, 5.2],
+    ['lm_ch4_geyser0', 0, 35.5, 4.0],
+    ['lm_ch4_geyser1', 0, 25.5, 4.0],
+    ['lm_ch4_geyser2', 0, 15.5, 4.0],
+    ['lm_ch4_sluice', 0, 1.5, 4.2],
+    ['lm_ch4_grapple1', 0, -7.8, 4.0],
+    ['lm_ch4_grapple2', 0, -12.6, 4.0],
+    ['lm_ch4_final', LANDMARKS.chapter4.finalBeacon.x, LANDMARKS.chapter4.finalBeacon.z, 4.6],
+    // Beach escape trampoline mushrooms
+    ['lm_beach_sw_tramp', -56.8, 76.2, 3.8],
+    ['lm_beach_east_tramp', 47.2, 79.5, 3.8],
+    // All 4 Secret Discovery Chests (strict 3.8m clear zone so zero trees/bushes/rocks overlap!)
+    ...SECRET_CHEST_SPECS.map((c): [string, number, number, number] => [`chest_clear_${c.id}`, c.x, c.z, 3.8]),
   ];
   for (const [id, lx, lz, lr] of p1Circles) {
     placement.registerCircle({
@@ -1954,8 +1985,18 @@ export function buildUnifiedIsland(
     bz: 42,
     halfWidth: 5.5,
   });
+  placement.registerSegment({
+    id: 'ch4_volcano_stair_corridor',
+    layer: 'roads_bridges_interactives',
+    priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+    ax: 0,
+    az: 50,
+    bx: 0,
+    bz: -20,
+    halfWidth: 5.8,
+  });
 
-  // Reusable Walkable Suspension / Plank Bridge Builder (adds stepped solid PlatformBox segments!)
+  // Reusable Walkable Suspension / Plank Bridge Builder (adds stepped solid PlatformBox segments + smooth approach ramps!)
   const addWalkableBridge = (
     idPrefix: string,
     ax: number,
@@ -1976,22 +2017,87 @@ export function buildUnifiedIsland(
       az,
       bx,
       bz,
-      halfWidth: width * 0.5 + 1.4,
+      halfWidth: width * 0.5 + 3.5,
+    });
+    placement.registerCircle({
+      id: `bridge_p1_${idPrefix}_a`,
+      layer: 'roads_bridges_interactives',
+      priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+      x: ax,
+      z: az,
+      radius: 3.6,
+    });
+    placement.registerCircle({
+      id: `bridge_p1_${idPrefix}_b`,
+      layer: 'roads_bridges_interactives',
+      priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+      x: bx,
+      z: bz,
+      radius: 3.6,
     });
 
     const dx = bx - ax;
     const dz = bz - az;
     const len = Math.hypot(dx, dz) || 1;
+    const dirX = dx / len;
+    const dirZ = dz / len;
     const yaw = Math.atan2(dx, dz);
-    const steps = Math.max(4, Math.ceil(len / 1.65));
+    const steps = Math.max(4, Math.ceil(len / 1.55));
     const segLen = len / steps;
-    const plankGeo = trackGeo(new THREE.BoxGeometry(width, 0.26, segLen * 0.9));
+    const plankGeo = trackGeo(new THREE.BoxGeometry(width, 0.26, segLen * 0.92));
     const postGeo = trackGeo(new THREE.CylinderGeometry(0.11, 0.14, 1.35, 6));
     const sideRailGeo = trackGeo(new THREE.BoxGeometry(0.12, 0.12, segLen + 0.18));
 
     const perpX = -dz / len;
     const perpZ = dx / len;
     const halfW = width * 0.5;
+
+    // Automatic smooth wooden approach ramp planks whenever a bridge deck sits >0.32m above terrain
+    const addApproachRamp = (
+      endTag: string,
+      ex: number,
+      ez: number,
+      deckY: number,
+      outDirX: number,
+      outDirZ: number,
+    ) => {
+      const terrAtEnd = getTerrainHeight(ex + outDirX * 1.1, ez + outDirZ * 1.1);
+      const heightDiff = deckY - terrAtEnd;
+      if (heightDiff > 0.32) {
+        const rampSteps = Math.max(1, Math.min(3, Math.ceil(heightDiff / 0.48)));
+        const rampStepLen = 1.15;
+        const rampPlankGeo = trackGeo(new THREE.BoxGeometry(width + 0.2, 0.24, rampStepLen * 0.95));
+        for (let r = 0; r < rampSteps; r++) {
+          const dist = (r + 0.5) * rampStepLen;
+          const rx = ex + outDirX * dist;
+          const rz = ez + outDirZ * dist;
+          const frac = (r + 1) / (rampSteps + 1);
+          const ry = deckY - heightDiff * frac;
+          const plank = new THREE.Mesh(rampPlankGeo, bridgePlankMat);
+          plank.position.set(rx, ry - 0.12, rz);
+          plank.rotation.y = yaw;
+          plank.castShadow = castShadows;
+          plank.receiveShadow = true;
+          group.add(plank);
+
+          const padX = Math.abs(perpX) * (halfW + 0.12) + Math.abs(outDirX) * (rampStepLen * 0.65) + 0.28;
+          const padZ = Math.abs(perpZ) * (halfW + 0.12) + Math.abs(outDirZ) * (rampStepLen * 0.65) + 0.28;
+          platforms.push({
+            id: `${idPrefix}_ramp_${endTag}_${r}`,
+            minX: rx - padX,
+            maxX: rx + padX,
+            minY: ry - 1.1,
+            maxY: ry + 0.04,
+            minZ: rz - padZ,
+            maxZ: rz + padZ,
+            kind: 'solid',
+            active: true,
+          });
+        }
+      }
+    };
+    addApproachRamp('a', ax, az, ay, -dirX, -dirZ);
+    addApproachRamp('b', bx, bz, by, dirX, dirZ);
 
     for (let s = 0; s < steps; s++) {
       const t0 = s / steps;
@@ -2010,8 +2116,8 @@ export function buildUnifiedIsland(
       group.add(plank);
 
       // Push walkable solid PlatformBox covering this bridge segment (generous XY footprint)
-      const padX = Math.abs(perpX) * halfW + Math.abs(dx / len) * (segLen * 0.6) + 0.28;
-      const padZ = Math.abs(perpZ) * halfW + Math.abs(dz / len) * (segLen * 0.6) + 0.28;
+      const padX = Math.abs(perpX) * halfW + Math.abs(dirX) * (segLen * 0.62) + 0.3;
+      const padZ = Math.abs(perpZ) * halfW + Math.abs(dirZ) * (segLen * 0.62) + 0.3;
       platforms.push({
         id: `${idPrefix}_seg_${s}`,
         minX: mx - padX,
@@ -2055,19 +2161,21 @@ export function buildUnifiedIsland(
     }
   };
 
-  // 6 Iconic Walkable Bridges & Scaffold Stairs
+  // 7 Iconic Walkable Bridges & Scaffold Stairs
   // 1) Hub West Suspension Bridge across West Creek Pool -> Chapter 1
-  addWalkableBridge('bridge_hub_west', -20.5, 76.5, 7.65, -37.2, 68.8, 8.2, 3.6, 0.35, true);
+  addWalkableBridge('bridge_hub_west', -20.5, 76.5, 7.85, -37.2, 68.8, 7.65, 3.6, 0.3, true);
   // 2) Hub East Suspension Bridge across East Bay & Lotus Spillway -> Chapter 3 Road
-  addWalkableBridge('bridge_hub_east', 20.5, 78.6, 7.65, 37.5, 72.5, 12.15, 3.6, 0.3, true);
+  addWalkableBridge('bridge_hub_east', 20.5, 78.6, 7.95, 37.5, 72.5, 12.45, 3.6, 0.25, true);
   // 3) Hub North Ceremonial Lotus Bridge -> Chapter 4 Red Bridge Seal Portal
-  addWalkableBridge('bridge_hub_north', 0, 62.6, 8.15, 0, 54.4, 12.15, 4.4, -0.32, true);
+  addWalkableBridge('bridge_hub_north', 0, 62.6, 8.65, 0, 53.6, 12.05, 4.4, -0.25, true);
   // 4) Ch1 Mushroom Valley Wooden Stair-Bridge from Hollow Log West Exit
   addWalkableBridge('bridge_ch1_valley', -63.8, 50.6, 12.0, -67.2, 45.2, 7.1, 3.4, -0.1, false);
   // 5) NE Cliff Rope Bridge connecting Amphitheater North Shoulder -> NE Ancient Frog Shrine
-  addWalkableBridge('bridge_ne_shrine', 53.5, 25.5, 22.7, 40.5, 12.0, 25.5, 3.2, 0.4, true);
-  // 6) Volcano Upper Timber Scaffold Staircase: Terrace 3 (z=12.6) -> Cold Water Basin Rim (z=4.2)
+  addWalkableBridge('bridge_ne_shrine', 53.5, 25.5, 22.25, 40.5, 12.0, 25.15, 3.2, 0.35, true);
+  // 6) Volcano Upper Timber Scaffold Staircase: Terrace 3 (z=12.8) -> Cold Water Basin Rim (z=4.0)
   addWalkableBridge('bridge_ch4_upper', 0, 12.8, 37.4, 0, 4.0, 46.55, 4.6, 0.0, true);
+  // 7) South Hub Sandy Cove Escape Staircase: South Pier Beach -> Hub Plaza
+  addWalkableBridge('bridge_south_beach', 4.6, 105.2, 1.52, 4.6, 99.4, 7.42, 3.1, 0.0, true);
 
   // Reusable Level-0 Walkable Wooden Pier (Estakada) Builder
   const addWoodenPier = (id: string, x: number, z: number, yaw: number, length: number, width: number) => {
@@ -2081,13 +2189,38 @@ export function buildUnifiedIsland(
       az: z,
       bx: x + dirX * length,
       bz: z + dirZ * length,
-      halfWidth: width * 0.5 + 1.4,
+      halfWidth: width * 0.5 + 3.5,
+    });
+    placement.registerCircle({
+      id: `pier_p1_${id}_entry`,
+      layer: 'roads_bridges_interactives',
+      priority: PLACEMENT_PRIORITY.roads_bridges_interactives,
+      x,
+      z,
+      radius: 3.6,
     });
 
-    const deckY = 1.38;
+    const deckY = 1.48;
     const pg = new THREE.Group();
     pg.position.set(x, 0, z);
     pg.rotation.y = yaw;
+
+    // Gentle landward entrance step so sand-to-pier transition never snags
+    const entryStep = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(width + 0.15, 0.22, 1.2)), bridgePlankMat);
+    entryStep.position.set(0, deckY - 0.14, -0.55);
+    entryStep.receiveShadow = true;
+    pg.add(entryStep);
+    platforms.push({
+      id: `${id}_entry_step`,
+      minX: x - dirX * 0.55 - width * 0.58,
+      maxX: x - dirX * 0.55 + width * 0.58,
+      minY: deckY - 1.2,
+      maxY: deckY + 0.04,
+      minZ: z - dirZ * 0.55 - width * 0.58,
+      maxZ: z - dirZ * 0.55 + width * 0.58,
+      kind: 'solid',
+      active: true,
+    });
 
     const plankCount = Math.max(5, Math.floor(length / 1.15));
     const stepL = length / plankCount;
@@ -2109,16 +2242,17 @@ export function buildUnifiedIsland(
           pile.position.set(lx, deckY - 1.55, lz);
           pile.castShadow = castShadows;
           pg.add(pile);
-          if (colliders) {
+          if (colliders && i > 0) {
             const wx = x + lx * Math.cos(yaw) + lz * Math.sin(yaw);
             const wz = z - lx * Math.sin(yaw) + lz * Math.cos(yaw);
+            // Keep pier pile colliders strictly under deck surface so walking on deck never snags!
             colliders.registerCylinder({
               id: `${id}_pile_${i}_${side > 0 ? 'r' : 'l'}`,
               x: wx,
               z: wz,
-              radius: 0.25,
+              radius: 0.22,
               minY: deckY - 3.7,
-              maxY: deckY + 0.65,
+              maxY: deckY - 0.14,
               tag: 'pier_post',
             });
           }
@@ -2145,7 +2279,7 @@ export function buildUnifiedIsland(
         id: `${id}_lantern_post`,
         x: lwx,
         z: lwz,
-        radius: 0.22,
+        radius: 0.2,
         minY: deckY - 0.2,
         maxY: deckY + 2.4,
         tag: 'pier_post',
@@ -2181,6 +2315,34 @@ export function buildUnifiedIsland(
   addWoodenPier('pier_south_hub', 0, 105.0, 0, 11.5, 3.6);
   addWoodenPier('pier_east_cove', 54.0, 82.8, 0.42, 10.5, 3.3);
   addWoodenPier('pier_sw_cove', -56.0, 80.8, -0.45, 10.0, 3.3);
+
+  // Elastic Escape Trampoline Mushrooms in low-lying sandy coves (player can never get trapped below cliffs!)
+  const beachTrampolines: THREE.Group[] = [];
+  const beachTrampolineSpecs: ReadonlyArray<{ id: string; x: number; z: number; bounceVy: number }> = [
+    { id: 'island_beach_sw_trampoline', x: -56.8, z: 76.2, bounceVy: 16.8 },
+    { id: 'island_beach_east_trampoline', x: 47.2, z: 79.5, bounceVy: 16.8 },
+  ];
+  for (const spec of beachTrampolineSpecs) {
+    const gy = getTerrainHeight(spec.x, spec.z) - 0.12;
+    const mush = createTrampolineMushroom();
+    mush.position.set(spec.x, gy, spec.z);
+    mush.scale.setScalar(1.08);
+    group.add(mush);
+    beachTrampolines.push(mush);
+    platforms.push({
+      id: spec.id,
+      minX: spec.x - 1.55,
+      maxX: spec.x + 1.55,
+      minY: gy - 0.2,
+      maxY: gy + 1.15,
+      minZ: spec.z - 1.55,
+      maxZ: spec.z + 1.55,
+      kind: 'trampoline',
+      bounceVy: spec.bounceVy,
+      active: true,
+      mesh: mush,
+    });
+  }
 
   // Cozy Timber Cottages, Round Thatched Huts & Striped Market Stalls (Priority 2 + solid colliders!)
   let hutIdx = 0;
@@ -5364,6 +5526,10 @@ export function buildUnifiedIsland(
           }
         }
         rippleInst.instanceMatrix.needsUpdate = true;
+      }
+
+      for (let i = 0; i < beachTrampolines.length; i++) {
+        updateMushroomBounce(beachTrampolines[i], dt);
       }
 
       if (footprintsActiveCount > 0) {

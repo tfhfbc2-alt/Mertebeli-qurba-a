@@ -4,15 +4,10 @@ import type { MaterialLibrary } from '../materials';
 import {
   createCheckpointStone,
   createGlowingBug,
-  createLavaRuneBlock,
+  createGrappleRing,
   createSummitFrogTotemBeacon,
 } from '../props';
-import {
-  LAVA_COOL_DURATION,
-  countLitLanterns,
-  isLavaStoneSafe,
-  tickLavaCoolTimer,
-} from '../rules';
+import { countLitLanterns } from '../rules';
 import { CHECKPOINT_COORDS, LANDMARKS, WATER_POOLS, getTerrainHeight } from '../terrain';
 import type { BugCollectible, CheckpointData, PlatformBox, TongueCandidate, Vec3Like } from '../types';
 
@@ -33,6 +28,7 @@ export interface Chapter4Controller {
   sealGatePos: Vec3Like;
   readonly finalBeaconLit: boolean;
   readonly sealUnlocked: boolean;
+  readonly lavaBridgeSolidified: boolean;
   readonly waterCoolTimer: number;
   readonly isPlayerCooled: boolean;
   readonly activeObjectiveAz: string;
@@ -64,15 +60,113 @@ export interface Chapter4Controller {
   reset: () => void;
 }
 
-const WATER_COOL_DURATION = 16.0;
-const VENT_CYCLE_SEC = 4.8;
-const VENT_WARN_START = 2.2;
-const VENT_ERUPT_START = 3.3;
-const VENT_HAZARD_RADIUS = 2.55;
-const VENT_HAZARD_HEIGHT = 6.4;
+const GEYSER_CYCLE_SEC = 4.6;
+const GEYSER_ACTIVE_SEC = 3.4;
 
-const COLD_POOL_HINT_AZ =
-  'Soyuq su qülləni sərinlətdi! İndi lava yolunu keç və Zirvə Mayakını yandır!';
+const SLUICE_ACTIVATED_HINT_AZ =
+  'Su Bəndi açıldı! Soyuq su axını lavanı daimi firuzəyi-obsidian körpüyə çevirdi — zirvəyə qalx!';
+
+function buildWideStoneStairFlight(
+  idPrefix: string,
+  zStart: number,
+  yStart: number,
+  zEnd: number,
+  yEnd: number,
+  stepCount: number,
+  width: number,
+  mats: MaterialLibrary,
+  group: THREE.Group,
+  platforms: PlatformBox[],
+): void {
+  const stepDepth = Math.abs(zEnd - zStart) / stepCount;
+  const dz = (zEnd - zStart) / stepCount;
+  const dy = (yEnd - yStart) / stepCount;
+  const slabGeo = new THREE.BoxGeometry(width, 0.95, stepDepth + 0.36);
+  const rimGeo = new THREE.BoxGeometry(0.42, 0.38, stepDepth + 0.38);
+
+  for (let i = 0; i < stepCount; i++) {
+    const t = (i + 0.5) / stepCount;
+    const sz = zStart + dz * (i + 0.5);
+    const sy = yStart + dy * (i + 1);
+    const slab = new THREE.Mesh(slabGeo, i % 2 === 0 ? mats.volcanoRock : mats.darkStone);
+    slab.position.set(0, sy - 0.47, sz);
+    slab.castShadow = true;
+    slab.receiveShadow = true;
+    group.add(slab);
+
+    // Subtle low side border stones so stairs read cleanly against volcanic slope
+    if (i % 2 === 0) {
+      for (const side of [-1, 1]) {
+        const curb = new THREE.Mesh(rimGeo, mats.redBridgeStone);
+        curb.position.set(side * (width * 0.5 + 0.14), sy + 0.08, sz);
+        curb.receiveShadow = true;
+        group.add(curb);
+      }
+    }
+
+    platforms.push({
+      id: `${idPrefix}_step_${i}`,
+      minX: -width * 0.5 - 0.2,
+      maxX: width * 0.5 + 0.2,
+      minY: sy - 1.35,
+      maxY: sy + 0.02,
+      minZ: Math.min(sz - stepDepth * 0.72, sz + dz * 0.5) - 0.22,
+      maxZ: Math.max(sz + stepDepth * 0.72, sz - dz * 0.5) + 0.22,
+      kind: 'solid',
+      active: true,
+    });
+    void t;
+  }
+}
+
+function buildVolcanoGrappleArch(
+  ringPos: THREE.Vector3,
+  anchorSide: -1 | 1,
+  mats: MaterialLibrary,
+  group: THREE.Group,
+): THREE.Group {
+  const archGroup = new THREE.Group();
+  const baseX = anchorSide * 4.6;
+  const baseZ = ringPos.z + 0.4;
+  const baseY = getTerrainHeight(baseX, baseZ) - 0.35;
+  const archTopY = ringPos.y + 1.95;
+
+  // Grounded basalt pillar anchored outside the staircase corridor (clear of rock clipping!)
+  const p0 = new THREE.Vector3(baseX, Math.min(baseY, ringPos.y - 5.2), baseZ);
+  const p1 = new THREE.Vector3(baseX * 0.72, archTopY + 0.55, ringPos.z + 0.15);
+  const p2 = new THREE.Vector3(ringPos.x, archTopY, ringPos.z);
+  const curve = new THREE.CatmullRomCurve3([p0, p1, p2]);
+  const arm = new THREE.Mesh(new THREE.TubeGeometry(curve, 12, 0.36, 7, false), mats.volcanoRock);
+  arm.castShadow = true;
+  archGroup.add(arm);
+
+  // Glowing turquoise rune collar at arch tip
+  const tipRing = new THREE.Mesh(
+    new THREE.TorusGeometry(0.45, 0.11, 6, 12),
+    new THREE.MeshStandardMaterial({
+      color: 0x62f5e6,
+      emissive: 0x1fc7b8,
+      emissiveIntensity: 0.9,
+      roughness: 0.25,
+    }),
+  );
+  tipRing.position.copy(p2);
+  tipRing.rotation.x = Math.PI / 2;
+  archGroup.add(tipRing);
+
+  // Hanging braided vine rope down to the grapple ring
+  const ropeLen = Math.max(0.55, archTopY - (ringPos.y + 0.65));
+  const rope = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, ropeLen, 6), mats.vine);
+  rope.position.set(ringPos.x, ringPos.y + 0.65 + ropeLen * 0.5, ringPos.z);
+  archGroup.add(rope);
+
+  const ringMesh = createGrappleRing(mats);
+  ringMesh.position.copy(ringPos);
+  archGroup.add(ringMesh);
+
+  group.add(archGroup);
+  return ringMesh;
+}
 
 export function buildChapter4Zone(
   scene: THREE.Scene,
@@ -90,16 +184,14 @@ export function buildChapter4Zone(
   const bridgeGroundY = getTerrainHeight(bridgeStart.x, bridgeStart.z) - 0.12;
   const portalGroup = new THREE.Group();
 
-  // Stepped red-stone causeway seated flush on the level (0, 48) entry plaza
-  const causeway = new THREE.Mesh(new THREE.BoxGeometry(6.0, 0.72, 7.6), mats.redBridgeStone);
+  const causeway = new THREE.Mesh(new THREE.BoxGeometry(6.4, 0.72, 7.6), mats.redBridgeStone);
   causeway.position.set(bridgeStart.x, bridgeGroundY + 0.18, bridgeStart.z - 0.8);
   causeway.castShadow = true;
   causeway.receiveShadow = true;
   portalGroup.add(causeway);
 
-  // Side parapet curbs & flanking obsidian gateway towers
   for (const side of [-1, 1]) {
-    const curbX = bridgeStart.x + side * 3.1;
+    const curbX = bridgeStart.x + side * 3.35;
     const curb = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.9, 7.6), mats.volcanoRock);
     curb.position.set(curbX, bridgeGroundY + 0.56, bridgeStart.z - 0.8);
     curb.castShadow = true;
@@ -146,7 +238,6 @@ export function buildChapter4Zone(
     });
   }
 
-  // Carved overarching gateway lintel
   const portalLintel = new THREE.Mesh(new THREE.BoxGeometry(11.6, 1.05, 1.75), mats.volcanoRock);
   portalLintel.position.set(bridgeStart.x, bridgeGroundY + 6.75, bridgeStart.z);
   portalLintel.castShadow = true;
@@ -254,553 +345,534 @@ export function buildChapter4Zone(
   };
 
   // =========================================================================
-  // 2. STEP 1 — 3 BASALT TERRACES: LAVA RUNE BLOCKS + TIMED STEAM VENTS
+  // 2. STEP 1 — WIDE WALKABLE BASALT STAIRCASE + 3 RHYTHMIC STEAM GEYSER UPDRAFTS
+  //    (Gate z=46 -> Terrace 1 -> Terrace 2 -> Terrace 3 -> Cold Water Basin z=4)
   // =========================================================================
-  interface LavaSwitchUnit {
-    id: string;
-    switchPos: THREE.Vector3;
-    switchMesh: THREE.Mesh;
-    coreMat: THREE.MeshStandardMaterial;
-    runeMat: THREE.MeshStandardMaterial;
-    platform: PlatformBox;
-    coolTimer: number;
-  }
+  buildWideStoneStairFlight('c4_stairs_tier1', 45.4, 12.25, 36.8, 20.45, 13, 6.2, mats, group, platforms);
+  buildWideStoneStairFlight('c4_stairs_tier2', 33.4, 20.45, 26.4, 28.55, 12, 6.0, mats, group, platforms);
+  buildWideStoneStairFlight('c4_stairs_tier3', 23.4, 28.55, 16.4, 36.85, 12, 5.8, mats, group, platforms);
 
-  const lavaUnits: LavaSwitchUnit[] = [];
-  const terraceSpecs: ReadonlyArray<{
-    swId: string;
-    ventId: string;
-    z: number;
-    sx: number;
-    vx: number;
-    ventPhaseOffset: number;
-  }> = [
-    { swId: 'c4_sw_0', ventId: 'c4_vent_0', z: 35.5, sx: -6.4, vx: 4.5, ventPhaseOffset: 0.0 },
-    { swId: 'c4_sw_1', ventId: 'c4_vent_1', z: 25.5, sx: 6.4, vx: -4.5, ventPhaseOffset: 1.6 },
-    { swId: 'c4_sw_2', ventId: 'c4_vent_2', z: 15.5, sx: -6.4, vx: 4.5, ventPhaseOffset: 3.2 },
-  ];
-
-  interface SteamVentUnit {
+  interface RhythmicGeyserUnit {
     id: string;
     x: number;
     baseY: number;
     z: number;
+    liftHeight: number;
     phaseOffset: number;
-    phase: 'calm' | 'warning' | 'erupting';
-    erupting: boolean;
-    crackMat: THREE.MeshStandardMaterial;
+    active: boolean;
+    platform: PlatformBox;
+    glowRingMat: THREE.MeshStandardMaterial;
     columnGroup: THREE.Group;
     columnMat: THREE.MeshBasicMaterial;
-    puffs: THREE.Mesh[];
-    warnRing: THREE.Mesh;
-    warnRingMat: THREE.MeshBasicMaterial;
+    rings: THREE.Mesh[];
   }
 
-  const steamVents: SteamVentUnit[] = [];
+  const geyserSpecs: ReadonlyArray<{
+    id: string;
+    z: number;
+    liftHeight: number;
+    phaseOffset: number;
+  }> = [
+    { id: 'c4_geyser_0', z: 35.4, liftHeight: 10.2, phaseOffset: 0.0 },
+    { id: 'c4_geyser_1', z: 25.4, liftHeight: 10.2, phaseOffset: 1.15 },
+    { id: 'c4_geyser_2', z: 15.4, liftHeight: 11.4, phaseOffset: 2.3 },
+  ];
 
-  for (let i = 0; i < terraceSpecs.length; i++) {
-    const spec = terraceSpecs[i];
-    const platY = getTerrainHeight(0, spec.z);
+  const geysers: RhythmicGeyserUnit[] = [];
 
-    // Basalt curb bed seating each lava rune stone cleanly into its level volcanic terrace
-    const basaltBed = new THREE.Mesh(new THREE.BoxGeometry(7.2, 0.96, 5.8), mats.volcanoRock);
-    basaltBed.position.set(0, platY - 0.28, spec.z);
-    basaltBed.receiveShadow = true;
-    basaltBed.castShadow = true;
-    group.add(basaltBed);
+  for (let i = 0; i < geyserSpecs.length; i++) {
+    const spec = geyserSpecs[i];
+    const baseY = getTerrainHeight(0, spec.z);
 
-    const lavaRig = createLavaRuneBlock(6.2, 0.86, 4.9);
-    lavaRig.group.position.set(0, platY + 0.14, spec.z);
-    group.add(lavaRig.group);
+    // Wide flat terrace stone landing deck around each geyser so walking is 100% smooth
+    const landing = new THREE.Mesh(new THREE.BoxGeometry(7.2, 0.85, 3.8), mats.volcanoRock);
+    landing.position.set(0, baseY - 0.36, spec.z);
+    landing.receiveShadow = true;
+    landing.castShadow = true;
+    group.add(landing);
 
-    const platform: PlatformBox = {
-      id: `lava_plat_${spec.swId}`,
-      minX: -3.25,
-      maxX: 3.25,
-      minY: platY - 1.0,
-      maxY: platY + 0.6,
-      minZ: spec.z - 2.5,
-      maxZ: spec.z + 2.5,
-      kind: 'lava_stone',
+    platforms.push({
+      id: `${spec.id}_deck`,
+      minX: -3.7,
+      maxX: 3.7,
+      minY: baseY - 1.2,
+      maxY: baseY + 0.08,
+      minZ: spec.z - 2.0,
+      maxZ: spec.z + 2.0,
+      kind: 'solid',
       active: true,
-      coolTimer: 0,
-    };
-    platforms.push(platform);
-
-    // Cooling Switch Pillar grounded cleanly on terrace flank
-    const swBaseY = getTerrainHeight(spec.sx, spec.z) - 0.12;
-    const swFooting = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 1.15, 0.65, 7), mats.volcanoRock);
-    swFooting.position.set(spec.sx, swBaseY + 0.3, spec.z);
-    group.add(swFooting);
-
-    const swPost = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.68, 3.5, 6), mats.volcanoRock);
-    swPost.position.set(spec.sx, swBaseY + 1.9, spec.z);
-    swPost.castShadow = true;
-    group.add(swPost);
-
-    const swMat = new THREE.MeshStandardMaterial({
-      color: 0x5ce2e6,
-      emissive: 0x1ca3b8,
-      emissiveIntensity: 1.15,
-      roughness: 0.22,
-    });
-    const switchMesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.72, 0), swMat);
-    switchMesh.position.set(spec.sx, swBaseY + 4.1, spec.z);
-    group.add(switchMesh);
-
-    colliders?.registerCylinder({
-      id: `c4_sw_post_${i}`,
-      x: spec.sx,
-      z: spec.z,
-      radius: 0.92,
-      minY: swBaseY,
-      maxY: swBaseY + 3.8,
-      active: true,
-      tag: 'c4_switch',
     });
 
-    lavaUnits.push({
-      id: spec.swId,
-      switchPos: switchMesh.position.clone(),
-      switchMesh,
-      coreMat: lavaRig.coreMat,
-      runeMat: lavaRig.runeMat,
-      platform,
-      coolTimer: 0,
+    // Recessed turquoise-white geyser vent ring (low profile so frog walks straight over it!)
+    const geyserGroup = new THREE.Group();
+    geyserGroup.position.set(0, baseY + 0.08, spec.z);
+
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(1.45, 0.22, 7, 16), mats.darkStone);
+    rim.rotation.x = Math.PI / 2;
+    geyserGroup.add(rim);
+
+    const glowRingMat = new THREE.MeshStandardMaterial({
+      color: 0x8ef7ff,
+      emissive: 0x2fd4d9,
+      emissiveIntensity: 0.9,
+      roughness: 0.25,
     });
+    const ventCore = new THREE.Mesh(new THREE.CylinderGeometry(1.22, 1.32, 0.14, 14), glowRingMat);
+    ventCore.position.y = 0.02;
+    geyserGroup.add(ventCore);
 
-    // Timed Erupting Steam Vent (Buxar Dəliyi) on opposing terrace flank
-    const ventBaseY = getTerrainHeight(spec.vx, spec.z) - 0.12;
-    const ventGroup = new THREE.Group();
-    ventGroup.position.set(spec.vx, ventBaseY, spec.z);
-
-    const ventMound = new THREE.Mesh(new THREE.CylinderGeometry(0.88, 1.35, 1.18, 8), mats.volcanoRock);
-    ventMound.position.y = 0.54;
-    ventMound.castShadow = true;
-    ventMound.receiveShadow = true;
-    ventGroup.add(ventMound);
-
-    const ventRim = new THREE.Mesh(new THREE.TorusGeometry(0.82, 0.18, 6, 12), mats.volcanoRock);
-    ventRim.rotation.x = Math.PI / 2;
-    ventRim.position.y = 1.1;
-    ventGroup.add(ventRim);
-
-    const crackMat = new THREE.MeshStandardMaterial({
-      color: 0xff8c42,
-      emissive: 0xff4500,
-      emissiveIntensity: 0.5,
-      roughness: 0.4,
-    });
-    const ventThroat = new THREE.Mesh(new THREE.CircleGeometry(0.76, 12), crackMat);
-    ventThroat.rotation.x = -Math.PI / 2;
-    ventThroat.position.y = 1.06;
-    ventGroup.add(ventThroat);
-
-    // 4 glowing warning cracks radiating around chimney sides
-    for (let c = 0; c < 4; c++) {
-      const ca = (c / 4) * Math.PI * 2 + 0.4;
-      const crack = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.85, 0.16), crackMat);
-      crack.position.set(Math.cos(ca) * 1.02, 0.56, Math.sin(ca) * 1.02);
-      crack.rotation.y = -ca;
-      crack.rotation.z = 0.25;
-      ventGroup.add(crack);
-    }
-
-    // Grounded hazard warning ring around steam vent perimeter
-    const warnRingMat = new THREE.MeshBasicMaterial({
-      color: 0xff8c38,
-      transparent: true,
-      opacity: 0.22,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const warnRing = new THREE.Mesh(new THREE.RingGeometry(1.45, 2.45, 20), warnRingMat);
-    warnRing.rotation.x = -Math.PI / 2;
-    warnRing.position.y = 0.2;
-    ventGroup.add(warnRing);
-
-    // Rising pressurized steam column & puffs (visible on warning/eruption)
     const columnGroup = new THREE.Group();
-    columnGroup.position.y = 1.1;
     const columnMat = new THREE.MeshBasicMaterial({
-      color: 0xf0f8ff,
+      color: 0xdffbff,
       transparent: true,
-      opacity: 0.58,
-      depthWrite: false,
+      opacity: 0.28,
       side: THREE.DoubleSide,
-    });
-    const columnCore = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 0.68, 5.4, 10, 1, true), columnMat);
-    columnCore.position.y = 2.7;
-    columnGroup.add(columnCore);
-
-    const puffs: THREE.Mesh[] = [];
-    const puffMat = new THREE.MeshBasicMaterial({
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0.72,
       depthWrite: false,
     });
-    for (let p = 0; p < 4; p++) {
-      const puff = new THREE.Mesh(new THREE.IcosahedronGeometry(0.65, 1), puffMat);
-      puff.position.y = 0.8 + p * 1.35;
-      columnGroup.add(puff);
-      puffs.push(puff);
+    const shaft = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.45, 1.05, spec.liftHeight, 12, 1, true),
+      columnMat,
+    );
+    shaft.position.y = spec.liftHeight * 0.5;
+    columnGroup.add(shaft);
+
+    const rings: THREE.Mesh[] = [];
+    for (let r = 0; r < 4; r++) {
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(1.15, 0.09, 6, 16), columnMat);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.y = (r / 4) * spec.liftHeight;
+      columnGroup.add(ring);
+      rings.push(ring);
     }
-    columnGroup.visible = false;
-    ventGroup.add(columnGroup);
-    group.add(ventGroup);
+    geyserGroup.add(columnGroup);
+    group.add(geyserGroup);
 
-    colliders?.registerCylinder({
-      id: spec.ventId,
-      x: spec.vx,
-      z: spec.z,
-      radius: 1.08,
-      minY: ventBaseY,
-      maxY: ventBaseY + 1.25,
+    const updraftPlat: PlatformBox = {
+      id: spec.id,
+      minX: -2.05,
+      maxX: 2.05,
+      minY: baseY - 0.2,
+      maxY: baseY + spec.liftHeight + 0.5,
+      minZ: spec.z - 2.05,
+      maxZ: spec.z + 2.05,
+      kind: 'steam_updraft',
       active: true,
-      tag: 'c4_vent',
-    });
+    };
+    platforms.push(updraftPlat);
 
-    steamVents.push({
-      id: spec.ventId,
-      x: spec.vx,
-      baseY: ventBaseY,
+    geysers.push({
+      id: spec.id,
+      x: 0,
+      baseY,
       z: spec.z,
-      phaseOffset: spec.ventPhaseOffset,
-      phase: 'calm',
-      erupting: false,
-      crackMat,
+      liftHeight: spec.liftHeight,
+      phaseOffset: spec.phaseOffset,
+      active: true,
+      platform: updraftPlat,
+      glowRingMat,
       columnGroup,
       columnMat,
-      puffs,
-      warnRing,
-      warnRingMat,
+      rings,
     });
   }
 
   // =========================================================================
-  // 3. STEP 2 — 46-48M COLD WATER BASIN + UPPER LAVA CAUSEWAY + STEAM UPDRAFT
+  // 3. STEP 2 — 46-48m COLD WATER BASIN + PERMANENT COOLING SLUICE (SU BƏNDİ)
+  //    Activating via tongue OR proximity permanently solidifies the upper lava
+  //    river into a glowing Turquoise-Obsidian stepped bridge! (ZERO TIMER!)
   // =========================================================================
-  const poolSpec = WATER_POOLS.find((w) => w.id === 'volcano_cold_pool');
-  const poolPos = LANDMARKS.chapter4.coldWaterPool;
-  const poolSurfaceY = poolSpec ? poolSpec.surfaceY : poolPos.y;
-  const beaconPos = LANDMARKS.chapter4.finalBeacon;
-  const beaconBaseY = getTerrainHeight(beaconPos.x, beaconPos.z) - 0.12;
-  const steamTopY = beaconBaseY + 5.2;
-  const steamHeight = Math.max(14.5, steamTopY - poolSurfaceY);
+  const coldPoolSpec = WATER_POOLS.find((wp) => wp.id === 'volcano_cold_pool');
+  const poolPos = LANDMARKS.chapter4.coldWaterPool; // (0, ~45.45, -2)
+  const poolSurfaceY = coldPoolSpec?.surfaceY ?? 46.0;
 
-  // Inner carved stone rim & crisp turquoise basin disc (hugs island.ts outer ring without Z-fighting)
-  const poolRim = new THREE.Mesh(new THREE.TorusGeometry(3.55, 0.44, 8, 20), mats.stone);
-  poolRim.rotation.x = Math.PI / 2;
-  poolRim.position.set(poolPos.x, poolSurfaceY + 0.06, poolPos.z);
-  group.add(poolRim);
+  // Walkable flat rim deck around the Cold Water Basin so approaching the sluice & bridge is effortless
+  const basinDeckY = poolSurfaceY + 0.24;
+  platforms.push({
+    id: 'c4_cold_basin_rim_south',
+    minX: -5.2,
+    maxX: 5.2,
+    minY: basinDeckY - 1.5,
+    maxY: basinDeckY,
+    minZ: 0.4,
+    maxZ: 4.5,
+    kind: 'solid',
+    active: true,
+  });
+  platforms.push({
+    id: 'c4_cold_basin_rim_north',
+    minX: -5.0,
+    maxX: 5.0,
+    minY: basinDeckY - 1.5,
+    maxY: basinDeckY,
+    minZ: -6.8,
+    maxZ: -4.2,
+    kind: 'solid',
+    active: true,
+  });
+  for (const side of [-1, 1]) {
+    platforms.push({
+      id: side < 0 ? 'c4_cold_basin_rim_west' : 'c4_cold_basin_rim_east',
+      minX: side < 0 ? -7.2 : 3.2,
+      maxX: side < 0 ? -3.2 : 7.2,
+      minY: basinDeckY - 1.5,
+      maxY: basinDeckY,
+      minZ: -6.5,
+      maxZ: 3.5,
+      kind: 'solid',
+      active: true,
+    });
+  }
 
-  const poolWater = new THREE.Mesh(new THREE.CircleGeometry(3.42, 20), mats.coldPool);
-  poolWater.rotation.x = -Math.PI / 2;
-  poolWater.position.set(poolPos.x, poolSurfaceY + 0.02, poolPos.z);
-  group.add(poolWater);
+  // Ornate Su Bəndi / Soyutma Açarı (Cooling Sluice Lever) on the south rim of the Cold Water Basin
+  const sluicePos = new THREE.Vector3(0, basinDeckY, 2.2);
+  const sluiceGroup = new THREE.Group();
+  sluiceGroup.position.copy(sluicePos);
 
-  // Refreshing cyan cooling aura & rising water mist droplets above the Cold Water Basin
-  const coolMistRingMat = new THREE.MeshBasicMaterial({
-    color: 0x62f8ff,
+  const sluicePedestal = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 1.2, 1.25, 8), mats.stone);
+  sluicePedestal.position.y = 0.6;
+  sluicePedestal.castShadow = true;
+  sluicePedestal.receiveShadow = true;
+  sluiceGroup.add(sluicePedestal);
+
+  const sluiceWheelGroup = new THREE.Group();
+  sluiceWheelGroup.position.set(0, 1.85, 0);
+  const wheelMat = new THREE.MeshStandardMaterial({
+    color: 0xe8b948,
+    emissive: 0x8f6214,
+    emissiveIntensity: 0.35,
+    roughness: 0.32,
+    metalness: 0.45,
+  });
+  const sluiceRim = new THREE.Mesh(new THREE.TorusGeometry(0.76, 0.11, 8, 18), wheelMat);
+  sluiceWheelGroup.add(sluiceRim);
+  for (let s = 0; s < 4; s++) {
+    const spoke = new THREE.Mesh(new THREE.BoxGeometry(1.48, 0.12, 0.12), wheelMat);
+    spoke.rotation.z = (s * Math.PI) / 4;
+    sluiceWheelGroup.add(spoke);
+  }
+  const sluiceGemMat = new THREE.MeshStandardMaterial({
+    color: 0x52f2ff,
+    emissive: 0x16b8cc,
+    emissiveIntensity: 1.15,
+    roughness: 0.18,
+  });
+  const sluiceGem = new THREE.Mesh(new THREE.OctahedronGeometry(0.36, 0), sluiceGemMat);
+  sluiceWheelGroup.add(sluiceGem);
+  sluiceGroup.add(sluiceWheelGroup);
+
+  const sluiceHaloMat = new THREE.MeshBasicMaterial({
+    color: 0x7df6ff,
     transparent: true,
     opacity: 0.48,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
-  const coolMistRing = new THREE.Mesh(new THREE.RingGeometry(2.6, 3.35, 24), coolMistRingMat);
+  const sluiceHalo = new THREE.Mesh(new THREE.RingGeometry(1.15, 1.48, 24), sluiceHaloMat);
+  sluiceHalo.rotation.x = -Math.PI / 2;
+  sluiceHalo.position.y = 0.08;
+  sluiceGroup.add(sluiceHalo);
+  group.add(sluiceGroup);
+
+  // Refreshing Cold Pool mist ring & rising water droplets
+  const coolMistRingMat = new THREE.MeshBasicMaterial({
+    color: 0x9cf0ff,
+    transparent: true,
+    opacity: 0.42,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const coolMistRing = new THREE.Mesh(new THREE.RingGeometry(2.8, 4.8, 28), coolMistRingMat);
   coolMistRing.rotation.x = -Math.PI / 2;
   coolMistRing.position.set(poolPos.x, poolSurfaceY + 0.12, poolPos.z);
   group.add(coolMistRing);
 
-  const coolDroplets: THREE.Mesh[] = [];
-  const dropletMat = new THREE.MeshBasicMaterial({
-    color: 0xb6fbff,
+  const coolDropletMat = new THREE.MeshBasicMaterial({
+    color: 0xc2f8ff,
     transparent: true,
-    opacity: 0.78,
+    opacity: 0.65,
     depthWrite: false,
   });
-  for (let d = 0; d < 8; d++) {
-    const drop = new THREE.Mesh(new THREE.OctahedronGeometry(0.18, 0), dropletMat);
-    const a = (d / 8) * Math.PI * 2;
-    drop.position.set(poolPos.x + Math.cos(a) * 2.2, poolSurfaceY + 0.6, poolPos.z + Math.sin(a) * 2.2);
+  const coolDroplets: THREE.Mesh[] = [];
+  for (let i = 0; i < 10; i++) {
+    const drop = new THREE.Mesh(new THREE.SphereGeometry(0.22, 6, 5), coolDropletMat);
     group.add(drop);
     coolDroplets.push(drop);
   }
 
-  // Gentle Steam Updraft column lifting from the Cold Water Basin straight up to the 60.5m Summit
-  const steamMat = new THREE.MeshBasicMaterial({
-    color: 0xdff9ff,
+  // Animated turquoise water channel & steam plumes along the solidified upper bridge (visible once sluice opens!)
+  const cooledWaterfallGroup = new THREE.Group();
+  cooledWaterfallGroup.visible = false;
+  const waterRibbonMat = new THREE.MeshBasicMaterial({
+    color: 0x4df0e8,
     transparent: true,
-    opacity: 0.36,
-    depthWrite: false,
+    opacity: 0.72,
     side: THREE.DoubleSide,
+    depthWrite: false,
   });
-  const steamMesh = new THREE.Mesh(new THREE.CylinderGeometry(2.75, 3.35, steamHeight, 14, 1, true), steamMat);
-  steamMesh.position.set(poolPos.x, poolSurfaceY + steamHeight * 0.5, poolPos.z);
-  steamMesh.visible = false;
-  group.add(steamMesh);
+  for (const side of [-1, 1]) {
+    const ribbon = new THREE.Mesh(new THREE.PlaneGeometry(0.85, 17.5), waterRibbonMat);
+    ribbon.position.set(side * 2.55, 53.7, -9.9);
+    ribbon.rotation.x = -Math.PI * 0.22;
+    cooledWaterfallGroup.add(ribbon);
+  }
+  const bridgeSteamPuffs: THREE.Mesh[] = [];
+  const bridgeSteamMat = new THREE.MeshBasicMaterial({
+    color: 0xe6fbff,
+    transparent: true,
+    opacity: 0.42,
+    depthWrite: false,
+  });
+  for (let i = 0; i < 12; i++) {
+    const puff = new THREE.Mesh(new THREE.DodecahedronGeometry(0.55 + (i % 3) * 0.16, 0), bridgeSteamMat);
+    cooledWaterfallGroup.add(puff);
+    bridgeSteamPuffs.push(puff);
+  }
+  group.add(cooledWaterfallGroup);
 
-  const steamPlatform: PlatformBox = {
-    id: 'c4_steam_updraft',
-    minX: poolPos.x - 3.7,
-    maxX: poolPos.x + 3.7,
-    minY: poolSurfaceY - 0.5,
-    maxY: steamTopY,
-    minZ: poolPos.z - 3.7,
-    maxZ: poolPos.z + 3.7,
-    kind: 'steam_updraft',
-    active: false,
-  };
-  platforms.push(steamPlatform);
-
-  // Upper Volcanic Lava Causeway (z = -5.8 .. -11.4): molten until cooled by Cold Water Basin!
-  interface UpperLavaStep {
-    id: string;
-    coreMat: THREE.MeshStandardMaterial;
-    runeMat: THREE.MeshStandardMaterial;
+  // =========================================================================
+  // 4. UPPER LAVA CAUSEWAY -> PERMANENT TURQUOISE-OBSIDIAN STEPPED BRIDGE
+  //    22 smooth wide steps (0.67m rise each <= 0.85m stepHeight!) from
+  //    Cold Water Basin (z = -5.6, y = 46.3) directly to Summit Plateau (z = -14.4, y = 61.1)
+  // =========================================================================
+  interface UpperBridgeStep {
     platform: PlatformBox;
+    slabMat: THREE.MeshStandardMaterial;
+    seamMat: THREE.MeshStandardMaterial;
   }
 
-  const upperLavaSpecs: ReadonlyArray<{ id: string; x: number; z: number; topY: number }> = [
-    { id: 'c4_upper_lava_0', x: -2.2, z: -5.8, topY: 47.9 },
-    { id: 'c4_upper_lava_1', x: 0.0, z: -6.7, topY: 50.0 },
-    { id: 'c4_upper_lava_2', x: 2.2, z: -7.5, topY: 52.1 },
-    { id: 'c4_upper_lava_3', x: 0.0, z: -8.3, topY: 54.3 },
-    { id: 'c4_upper_lava_4', x: -2.0, z: -9.1, topY: 56.5 },
-    { id: 'c4_upper_lava_5', x: 0.0, z: -9.9, topY: 58.7 },
-    { id: 'c4_upper_lava_6', x: 1.7, z: -10.6, topY: 60.9 },
-    { id: 'c4_upper_lava_7', x: 0.0, z: -11.4, topY: 63.15 },
-  ];
+  const upperBridgeSteps: UpperBridgeStep[] = [];
+  const upperStepCount = 22;
+  const upperZStart = -5.6;
+  const upperZEnd = -14.4;
+  const upperYStart = basinDeckY;
+  const upperYEnd = getTerrainHeight(0, -15.0) + 0.08;
+  const upperStepDepth = Math.abs(upperZEnd - upperZStart) / upperStepCount;
+  const upperSlabGeo = new THREE.BoxGeometry(5.6, 0.9, upperStepDepth + 0.38);
+  const upperSeamGeo = new THREE.BoxGeometry(5.78, 0.14, upperStepDepth * 0.45);
 
-  const upperLavaSteps: UpperLavaStep[] = [];
-  for (const us of upperLavaSpecs) {
-    const terrY = getTerrainHeight(us.x, us.z);
-    const slabH = 0.72;
-    const pillarBottomY = Math.min(terrY - 1.5, us.topY - 2.2);
-    const pillarH = Math.max(1.2, us.topY - slabH - pillarBottomY);
+  for (let i = 0; i < upperStepCount; i++) {
+    const t = (i + 0.5) / upperStepCount;
+    const sz = THREE.MathUtils.lerp(upperZStart, upperZEnd, t);
+    const sy = THREE.MathUtils.lerp(upperYStart, upperYEnd, (i + 1) / upperStepCount);
 
-    // Rooted basalt pedestal under each lava step (zero floating!)
-    const ped = new THREE.Mesh(new THREE.BoxGeometry(2.5, pillarH, 1.8), mats.volcanoRock);
-    ped.position.set(us.x, pillarBottomY + pillarH * 0.5, us.z);
-    ped.castShadow = true;
-    ped.receiveShadow = true;
-    group.add(ped);
+    const slabMat = new THREE.MeshStandardMaterial({
+      color: 0xb83614,
+      emissive: 0xff4512,
+      emissiveIntensity: 1.05,
+      roughness: 0.46,
+    });
+    const seamMat = new THREE.MeshStandardMaterial({
+      color: 0xffb347,
+      emissive: 0xff7b1c,
+      emissiveIntensity: 1.3,
+      roughness: 0.25,
+    });
 
-    const lavaRig = createLavaRuneBlock(3.2, slabH, 2.3);
-    lavaRig.group.position.set(us.x, us.topY - slabH * 0.5, us.z);
-    group.add(lavaRig.group);
+    const slab = new THREE.Mesh(upperSlabGeo, slabMat);
+    slab.position.set(0, sy - 0.45, sz);
+    slab.castShadow = true;
+    slab.receiveShadow = true;
+    group.add(slab);
 
-    const platform: PlatformBox = {
-      id: us.id,
-      minX: us.x - 1.65,
-      maxX: us.x + 1.65,
-      minY: pillarBottomY,
-      maxY: us.topY,
-      minZ: us.z - 1.2,
-      maxZ: us.z + 1.2,
+    const seam = new THREE.Mesh(upperSeamGeo, seamMat);
+    seam.position.set(0, sy + 0.03, sz);
+    group.add(seam);
+
+    const plat: PlatformBox = {
+      id: `c4_upper_bridge_${i}`,
+      minX: -2.95,
+      maxX: 2.95,
+      minY: sy - 1.35,
+      maxY: sy + 0.05,
+      minZ: sz - upperStepDepth * 0.85 - 0.2,
+      maxZ: sz + upperStepDepth * 0.85 + 0.2,
       kind: 'lava_stone',
-      active: true,
       coolTimer: 0,
-    };
-    platforms.push(platform);
-    colliders?.registerBox({
-      id: us.id,
-      minX: platform.minX,
-      maxX: platform.maxX,
-      minY: platform.minY,
-      maxY: platform.maxY,
-      minZ: platform.minZ,
-      maxZ: platform.maxZ,
       active: true,
-      tag: 'c4_upper_lava',
-    });
-
-    upperLavaSteps.push({
-      id: us.id,
-      coreMat: lavaRig.coreMat,
-      runeMat: lavaRig.runeMat,
-      platform,
-    });
+    };
+    platforms.push(plat);
+    upperBridgeSteps.push({ platform: plat, slabMat, seamMat });
   }
 
-  // Ember Boulder projectile thrown by boss (can also trigger Cold Pool steam!)
-  const boulderMesh = new THREE.Mesh(
-    new THREE.IcosahedronGeometry(0.95, 0),
-    new THREE.MeshStandardMaterial({
-      color: 0xff6b2b,
-      emissive: 0xff3b00,
-      emissiveIntensity: 1.45,
-      roughness: 0.42,
-    }),
-  );
-  boulderMesh.position.set(poolPos.x + 3.5, poolSurfaceY + 1, poolPos.z + 4);
-  boulderMesh.castShadow = true;
-  boulderMesh.visible = false;
-  group.add(boulderMesh);
+  // =========================================================================
+  // 5. 2 COMFORTABLE OPEN TONGUE GRAPPLE RINGS LEADING DIRECTLY TO THE SUMMIT
+  // =========================================================================
+  const grapple1Pos = new THREE.Vector3(0, 56.0, -7.8);
+  const grapple2Pos = new THREE.Vector3(0, 64.2, -12.6);
+  const grapple1Mesh = buildVolcanoGrappleArch(grapple1Pos, -1, mats, group);
+  const grapple2Mesh = buildVolcanoGrappleArch(grapple2Pos, 1, mats, group);
 
   // =========================================================================
-  // 4. STEP 3 — SUMMIT FROG TOTEM BEACON + MANDATORY DOUBLE CODE LOCK
+  // 6. STEP 3 — SUMMIT FROG TOTEM BEACON AT LANDMARKS.chapter4.finalBeacon
+  //    (MANDATORY DOUBLE CODE LOCK: litLanterns >= 3 required!)
   // =========================================================================
-  const totemRig = createSummitFrogTotemBeacon(mats);
-  totemRig.group.position.set(beaconPos.x, beaconBaseY, beaconPos.z);
-  totemRig.group.scale.setScalar(1.18);
-  totemRig.update(0, false);
+  const summitPos = LANDMARKS.chapter4.finalBeacon; // (0, ~61.0, -18)
+  const beaconBaseY = getTerrainHeight(summitPos.x, summitPos.z) - 0.12;
+  const totemRig = createSummitFrogTotemBeacon();
+  totemRig.group.position.set(summitPos.x, beaconBaseY, summitPos.z);
+  totemRig.group.scale.setScalar(1.08);
   group.add(totemRig.group);
 
   colliders?.registerCylinder({
-    id: 'c4_summit_beacon_col',
-    x: beaconPos.x,
-    z: beaconPos.z,
-    radius: 2.05,
-    minY: beaconBaseY - 0.4,
+    id: 'c4_summit_totem_col',
+    x: summitPos.x,
+    z: summitPos.z,
+    radius: 2.15,
+    minY: beaconBaseY - 0.2,
     maxY: beaconBaseY + 5.8,
     active: true,
-    tag: 'final_beacon',
+    tag: 'c4_beacon',
   });
 
-  // Glowing volcanic seal plug hovering above the Summit Frog Totem brazier
+  // Floating glowing seal plug crystal crowning the Summit Frog Totem Beacon
   const plugMat = new THREE.MeshStandardMaterial({
-    color: 0x6b3a2e,
-    emissive: 0xff7034,
-    emissiveIntensity: 0.75,
-    roughness: 0.48,
+    color: 0xffd166,
+    emissive: 0xff8c1a,
+    emissiveIntensity: 1.35,
+    roughness: 0.25,
+    metalness: 0.25,
   });
-  const plugMesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.82, 0), plugMat);
-  plugMesh.position.set(beaconPos.x, beaconBaseY + 4.95, beaconPos.z);
+  const plugMesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.68, 0), plugMat);
+  plugMesh.position.set(summitPos.x, beaconBaseY + 4.95, summitPos.z);
   group.add(plugMesh);
 
-  // Celebratory golden sky beam revealed ONLY when the Summit Beacon ignites (>= 3 lanterns!)
+  // Victory golden sky beam
   const celebrationBeamMat = new THREE.MeshBasicMaterial({
-    color: 0xfff0a0,
+    color: 0xffe484,
     transparent: true,
-    opacity: 0.44,
-    depthWrite: false,
+    opacity: 0.42,
     side: THREE.DoubleSide,
+    depthWrite: false,
   });
-  const celebrationBeam = new THREE.Mesh(new THREE.CylinderGeometry(1.1, 2.1, 34, 14, 1, true), celebrationBeamMat);
-  celebrationBeam.position.set(beaconPos.x, beaconBaseY + 19.5, beaconPos.z);
+  const celebrationBeam = new THREE.Mesh(
+    new THREE.CylinderGeometry(1.15, 2.5, 42, 16, 1, true),
+    celebrationBeamMat,
+  );
+  celebrationBeam.position.set(summitPos.x, beaconBaseY + 22, summitPos.z);
   celebrationBeam.visible = false;
   group.add(celebrationBeam);
 
-  // =========================================================================
-  // 5. 3 CHAPTER 4 GLOWING BUGS (GROUNDED CLEANLY ON VOLCANO TERRACES/SUMMIT)
-  // =========================================================================
-  const bugDefs: ReadonlyArray<[string, number, number, number]> = [
-    ['c4_bug_1', -6.8, getTerrainHeight(-6.8, 30.5) + 1.8, 30.5],
-    ['c4_bug_2', 7.5, getTerrainHeight(7.5, -1.5) + 1.7, -1.5],
-    ['c4_bug_3', beaconPos.x, beaconBaseY + 2.4, beaconPos.z + 3.6],
+  // Ember boulder (optional boss interaction — also activates permanent Cold Pool sluice!)
+  const boulderMesh = new THREE.Mesh(
+    new THREE.DodecahedronGeometry(0.92, 0),
+    new THREE.MeshStandardMaterial({
+      color: 0x4e271f,
+      emissive: 0xff4512,
+      emissiveIntensity: 1.35,
+      roughness: 0.55,
+    }),
+  );
+  boulderMesh.visible = false;
+  group.add(boulderMesh);
+
+  // 3 Chapter 4 glowing bugs (keep TOTAL_BUGS = 15 consistent)
+  const bugSpecs: ReadonlyArray<{ id: string; x: number; z: number; hoverY: number }> = [
+    { id: 'ch4_b1', x: -3.4, z: 35.4, hoverY: 1.45 },
+    { id: 'ch4_b2', x: 3.4, z: 25.4, hoverY: 1.45 },
+    { id: 'ch4_b3', x: -3.6, z: -16.8, hoverY: 1.55 },
   ];
-  bugDefs.forEach(([id, bx, by, bz], idx) => {
+  for (let i = 0; i < bugSpecs.length; i++) {
+    const spec = bugSpecs[i];
+    const by = getTerrainHeight(spec.x, spec.z) + spec.hoverY;
     const mesh = createGlowingBug(mats);
-    mesh.position.set(bx, by, bz);
+    mesh.position.set(spec.x, by, spec.z);
     group.add(mesh);
     bugs.push({
-      id,
+      id: spec.id,
       zone: 'chapter4',
-      position: { x: bx, y: by, z: bz },
+      position: { x: spec.x, y: by, z: spec.z },
       collected: false,
       mesh,
       baseY: by,
-      phase: idx * 1.6,
+      phase: 7.4 + i * 1.4,
     });
-  });
+  }
 
   scene.add(group);
 
   // =========================================================================
-  // CHAPTER 4 RUNTIME STATE
+  // 7. STATE & DOUBLE CODE LOCK (litLanterns >= 3 ENFORCED)
   // =========================================================================
+  let sealUnlocked = false;
+  let lavaBridgeSolidified = false;
+  let finalBeaconLit = false;
+  let lastLitLanternCount = 0;
+  let lastElapsed = 0;
+  let pendingHint: string | null = null;
+  let lavaWarningCooldown = 0;
+
   let boulderActive = false;
   let boulderRedirected = false;
   let boulderAge = 0;
   const boulderVel = new THREE.Vector3();
 
-  let waterCoolTimer = 0;
-  let steamTimer = 0;
-  let finalBeaconLit = false;
-  let sealUnlocked = false;
-  let lastLitLanternCount = 0;
-  let lastElapsed = 0;
-  let pendingHint: string | null = null;
-
-  const sealGatePos: Vec3Like = {
-    x: bridgeStart.x,
-    y: bridgeStart.y,
-    z: bridgeStart.z,
+  const applyUpperBridgeState = (solidified: boolean, elapsed: number): void => {
+    cooledWaterfallGroup.visible = solidified;
+    for (let i = 0; i < upperBridgeSteps.length; i++) {
+      const step = upperBridgeSteps[i];
+      if (solidified) {
+        step.platform.kind = 'solid';
+        step.platform.coolTimer = 9999;
+        step.slabMat.color.setHex(0x28414a);
+        step.slabMat.emissive.setHex(0x105b66);
+        step.slabMat.emissiveIntensity = 0.45 + Math.sin(elapsed * 2.2 + i * 0.35) * 0.1;
+        step.seamMat.color.setHex(0x5ef7ea);
+        step.seamMat.emissive.setHex(0x19d4c4);
+        step.seamMat.emissiveIntensity = 1.15 + Math.sin(elapsed * 3.0 + i * 0.4) * 0.25;
+      } else {
+        step.platform.kind = 'lava_stone';
+        step.platform.coolTimer = 0;
+        step.slabMat.color.setHex(0xb83614);
+        step.slabMat.emissive.setHex(0xff4512);
+        step.slabMat.emissiveIntensity = 0.95 + Math.sin(elapsed * 4.2 + i * 0.45) * 0.22;
+        step.seamMat.color.setHex(0xffbe4f);
+        step.seamMat.emissive.setHex(0xff7718);
+        step.seamMat.emissiveIntensity = 1.3 + Math.sin(elapsed * 5.0 + i * 0.4) * 0.28;
+      }
+    }
   };
 
-  const triggerColdPoolCooling = (): string => {
-    const wasCooled = waterCoolTimer > 0.5;
-    waterCoolTimer = WATER_COOL_DURATION;
-    steamTimer = Math.max(steamTimer, WATER_COOL_DURATION);
-    for (const step of upperLavaSteps) {
-      step.platform.coolTimer = WATER_COOL_DURATION;
+  const activateCoolingSluice = (): string => {
+    if (lavaBridgeSolidified) {
+      return 'Firuzəyi-obsidian körpü artıq bərkiyib — zirvəyə qalx!';
     }
-    if (!wasCooled) {
-      pendingHint = COLD_POOL_HINT_AZ;
-    }
-    return COLD_POOL_HINT_AZ;
+    lavaBridgeSolidified = true;
+    applyUpperBridgeState(true, lastElapsed);
+    pendingHint = SLUICE_ACTIVATED_HINT_AZ;
+    return SLUICE_ACTIVATED_HINT_AZ;
   };
 
-  // MANDATORY DOUBLE CODE LOCK — Guard #2 (standalone method)
   const tryIgniteFinalBeacon = (
     litLanternCount: number,
   ): { message: string | null; victoryTriggered: boolean } => {
-    if (finalBeaconLit) {
-      return { message: null, victoryTriggered: false };
-    }
-    const safeCount = Math.max(0, Math.min(3, Math.floor(litLanternCount)));
-    if (safeCount < 3) {
+    if (litLanternCount < 3) {
       return {
-        message: `Əvvəlcə 3 fəsil fənərini yandır! (${safeCount}/3)`,
+        message: `Əvvəlcə 3 fəsil fənərini yandır! (${litLanternCount}/3)`,
         victoryTriggered: false,
       };
+    }
+    if (finalBeaconLit) {
+      return { message: 'Zirvə Qurbağa Totem Mayakı artıq yanır!', victoryTriggered: false };
     }
     finalBeaconLit = true;
     plugMesh.visible = false;
     celebrationBeam.visible = true;
     totemRig.update(lastElapsed, true);
     return {
-      message: 'Zirvə Qurbağa Totem Mayakı alovlandı! Meşənin Son Qığılcımı xilas oldu!',
+      message: 'ZİRVƏ QURBAĞA TOTEM MAYAKI YANDI! Meşəyə yenidən istilik qayıtdı!',
       victoryTriggered: true,
     };
   };
 
-  const computeObjectiveAz = (): string => {
-    if (finalBeaconLit) {
-      return 'Zirvə Qurbağa Totem Mayakı alovlandı — Meşənin Son Qığılcımı xilas oldu!';
+  const computeActiveObjectiveAz = (): string => {
+    if (finalBeaconLit) return 'Zirvə Mayakı yandı — ada yenidən parlayır!';
+    if (!sealUnlocked && lastLitLanternCount < 3) {
+      return `Vulkan qapısını açmaq üçün 3 fəsil fənərini yandır (${lastLitLanternCount}/3)`;
     }
-    if (lastLitLanternCount < 3) {
-      return `3-Runalı Möhür Qapısını açmaq üçün 3 fəsil fənərini yandır (${lastLitLanternCount}/3).`;
+    if (!lavaBridgeSolidified) {
+      return 'Pilləkən və buxar qeyzerləri ilə 46m Soyuq Su Hövzəsinə qalx və Su Bəndini aç';
     }
-    if (waterCoolTimer > 0.15) {
-      return 'Addım 3/3: Sərinlənmiş lava yolu və ya buxar qaldırıcısı ilə Zirvə Mayakına qalx və alovlandır!';
-    }
-    return 'Addım 1-2/3: Buxar dəliklərindən yayınaraq 46m Soyuq Su Hovuzuna çat və qülləni sərinlət!';
-  };
-
-  const applyLavaMaterialState = (
-    coreMat: THREE.MeshStandardMaterial,
-    runeMat: THREE.MeshStandardMaterial,
-    coolRemaining: number,
-    elapsed: number,
-  ) => {
-    if (isLavaStoneSafe(coolRemaining)) {
-      const warn = coolRemaining < 3 ? Math.sin(elapsed * 16) * 0.5 + 0.5 : 0;
-      coreMat.color.setHex(warn > 0.5 ? 0xb4562a : 0x3b6075);
-      coreMat.emissive.setHex(warn > 0.5 ? 0xd94e14 : 0x1a485e);
-      coreMat.emissiveIntensity = 0.28 + warn * 0.65;
-      runeMat.emissive.setHex(warn > 0.5 ? 0xff7728 : 0x45c8d8);
-      runeMat.emissiveIntensity = 0.35 + warn * 0.55;
-    } else {
-      const pulse = Math.sin(elapsed * 4.2) * 0.22;
-      coreMat.color.setHex(0xff6b1a);
-      coreMat.emissive.setHex(0xff3d00);
-      coreMat.emissiveIntensity = 1.45 + pulse;
-      runeMat.emissive.setHex(0xff741c);
-      runeMat.emissiveIntensity = 0.95 + pulse * 0.7;
-    }
+    return 'Firuzəyi-obsidian körpüdən və dil halqalarından keçib Zirvə Mayakını yandır!';
   };
 
   return {
@@ -808,320 +880,282 @@ export function buildChapter4Zone(
     platforms,
     bugs,
     checkpoint,
-    sealGatePos,
+    sealGatePos: { x: bridgeStart.x, y: bridgeGroundY + 3.0, z: bridgeStart.z },
     get finalBeaconLit() {
       return finalBeaconLit;
     },
     get sealUnlocked() {
       return sealUnlocked;
     },
+    get lavaBridgeSolidified() {
+      return lavaBridgeSolidified;
+    },
     get waterCoolTimer() {
-      return waterCoolTimer;
+      return 0;
     },
     get isPlayerCooled() {
-      return waterCoolTimer > 0.15;
+      return lavaBridgeSolidified;
     },
     get activeObjectiveAz() {
-      return computeObjectiveAz();
+      return computeActiveObjectiveAz();
     },
-    getLavaCoolRemaining: () => {
-      let max = waterCoolTimer;
-      for (const u of lavaUnits) {
-        if (u.coolTimer > max) max = u.coolTimer;
-      }
-      return max;
-    },
-    getWaterCoolRemaining: () => waterCoolTimer,
+    getLavaCoolRemaining: () => 0,
+    getWaterCoolRemaining: () => 0,
     getSteamVentStates: () =>
-      steamVents.map((v) => ({
-        id: v.id,
-        x: v.x,
-        y: v.baseY,
-        z: v.z,
-        phase: v.phase,
-        erupting: v.erupting,
+      geysers.map((g) => ({
+        id: g.id,
+        x: g.x,
+        y: g.baseY,
+        z: g.z,
+        phase: g.active ? 'erupting' : 'calm',
+        erupting: false,
       })),
-    isVentErupting: (playerPos: Vec3Like) => {
-      for (let i = 0; i < steamVents.length; i++) {
-        const v = steamVents[i];
-        if (!v.erupting) continue;
-        const dx = playerPos.x - v.x;
-        const dz = playerPos.z - v.z;
-        if (
-          dx * dx + dz * dz <= VENT_HAZARD_RADIUS * VENT_HAZARD_RADIUS &&
-          playerPos.y >= v.baseY - 0.4 &&
-          playerPos.y <= v.baseY + VENT_HAZARD_HEIGHT
-        ) {
-          return true;
-        }
-      }
-      return false;
-    },
-    coolInColdPool: () => triggerColdPoolCooling(),
+    isVentErupting: () => false,
+    coolInColdPool: () => activateCoolingSluice(),
     consumeHint: () => {
       const h = pendingHint;
       pendingHint = null;
       return h;
     },
-    getTongueCandidates: () => {
+    getTongueCandidates: (): TongueCandidate[] => {
       const list: TongueCandidate[] = [];
-      for (const u of lavaUnits) {
+
+      if (!lavaBridgeSolidified) {
         list.push({
-          id: u.id,
+          id: 'c4_water_sluice',
           kind: 'switch',
-          position: u.switchPos,
-          labelAz: 'Soyutma Açarı · Vur',
+          position: { x: sluicePos.x, y: sluicePos.y + 1.85, z: sluicePos.z },
+          labelAz: 'Su Bəndini (Soyutma Açarını) aç',
           active: true,
           range: 16.5,
         });
       }
-      if (boulderActive && !boulderRedirected) {
+
+      // 2 comfortable grapple rings leading to the Summit Frog Totem Beacon
+      list.push(
+        {
+          id: 'c4_grapple_1',
+          kind: 'grapple',
+          position: { x: grapple1Pos.x, y: grapple1Pos.y, z: grapple1Pos.z },
+          labelAz: 'Vulkan Dil Halqası 1',
+          active: true,
+          range: 19.5,
+        },
+        {
+          id: 'c4_grapple_2',
+          kind: 'grapple',
+          position: { x: grapple2Pos.x, y: grapple2Pos.y, z: grapple2Pos.z },
+          labelAz: 'Zirvə Dil Halqası 2',
+          active: true,
+          range: 19.5,
+        },
+      );
+
+      if (boulderActive) {
         list.push({
           id: 'c4_ember_boulder',
           kind: 'ember_boulder',
-          position: boulderMesh.position,
-          labelAz: 'Köz Daşı · Hovuza Yönəlt',
+          position: {
+            x: boulderMesh.position.x,
+            y: boulderMesh.position.y,
+            z: boulderMesh.position.z,
+          },
+          labelAz: 'Köz Daşını Soyuq Hovuzda Söndür',
           active: true,
-          range: 15.5,
+          range: 17.5,
         });
       }
+
       if (!finalBeaconLit) {
         list.push({
-          id: 'c4_volcano_plug',
+          id: 'c4_summit_beacon',
           kind: 'volcano_plug',
-          position: plugMesh.position,
-          labelAz:
-            lastLitLanternCount >= 3
-              ? 'Zirvə Totem Mayakı · Alovlandır'
-              : `Zirvə Mayakı (${lastLitLanternCount}/3 Fənər Lazımdır)`,
+          position: {
+            x: summitPos.x,
+            y: beaconBaseY + 4.95,
+            z: summitPos.z,
+          },
+          labelAz: 'Zirvə Qurbağa Totem Mayakını Yandır!',
           active: true,
-          range: 13.5,
+          range: 17.0,
         });
       }
       return list;
     },
-    // MANDATORY DOUBLE CODE LOCK — Guard #1 (tongue action entry point)
-    handleTongueAction: (id, litLanternCount) => {
-      if (lavaUnits.find((u) => u.id === id)) {
-        for (const u of lavaUnits) {
-          u.coolTimer = LAVA_COOL_DURATION;
-          u.platform.coolTimer = LAVA_COOL_DURATION;
-        }
-        return { message: 'Lava daşları 14 saniyəlik soyudu — tez keç!', victoryTriggered: false };
+    handleTongueAction: (id: string, litLanternCount?: number) => {
+      if (id === 'c4_water_sluice' || id === 'c4_cold_pool_dip') {
+        return { message: activateCoolingSluice() };
       }
+
+      if (id === 'c4_grapple_1' || id === 'c4_grapple_2') {
+        return { message: 'Zirvəyə doğru dil sallanması!' };
+      }
+
       if (id === 'c4_ember_boulder' && boulderActive) {
+        const dx = poolPos.x - boulderMesh.position.x;
+        const dz = poolPos.z - boulderMesh.position.z;
+        const len = Math.hypot(dx, dz) || 1;
+        boulderVel.set((dx / len) * 18.5, 7.2, (dz / len) * 18.5);
         boulderRedirected = true;
-        const dir = new THREE.Vector3(poolPos.x, poolSurfaceY + 0.8, poolPos.z).sub(boulderMesh.position);
-        boulderVel.copy(dir.normalize().multiplyScalar(14.5));
-        boulderVel.y = 3.6;
-        return { message: 'Köz daşı soyuq su hovuzuna yönəldildi!', victoryTriggered: false };
+        return { message: 'Köz daşı Soyuq Su Hövzəsinə yönəldildi!' };
       }
-      if (id === 'c4_volcano_plug' || id === 'c4_summit_beacon') {
-        const effectiveCount =
-          litLanternCount !== undefined
-            ? Math.max(0, Math.min(3, Math.floor(litLanternCount)))
-            : lastLitLanternCount;
-        if (effectiveCount < 3) {
-          return {
-            message: `Əvvəlcə 3 fəsil fənərini yandır! (${effectiveCount}/3)`,
-            victoryTriggered: false,
-          };
-        }
-        return tryIgniteFinalBeacon(effectiveCount);
+
+      if (id === 'c4_summit_beacon' || id === 'c4_volcano_plug') {
+        const effectiveLit = litLanternCount !== undefined ? litLanternCount : lastLitLanternCount;
+        return tryIgniteFinalBeacon(effectiveLit);
       }
-      return { message: null, victoryTriggered: false };
+      return { message: null };
     },
     tryIgniteFinalBeacon,
-    spawnEmberBoulder: (origin) => {
-      if (finalBeaconLit) return;
+    spawnEmberBoulder: (origin: Vec3Like) => {
+      if (boulderActive || finalBeaconLit) return;
       boulderActive = true;
       boulderRedirected = false;
       boulderAge = 0;
       boulderMesh.visible = true;
       boulderMesh.position.set(origin.x, origin.y, origin.z);
-      const side = Math.random() > 0.5 ? 1 : -1;
-      boulderVel.set(side * 2.4, 3.8, 6.2);
+      boulderVel.set(0, 6.4, 7.5);
     },
     update: (
-      dt,
-      elapsed,
-      sealOpen,
+      dt: number,
+      elapsed: number,
+      sealOpen: boolean,
       sealUnlockProgress = sealOpen ? 1 : 0,
-      lanternsLit,
-      playerPos,
+      lanternsLit: readonly [boolean, boolean, boolean] = [false, false, false],
+      playerPos?: Vec3Like,
     ) => {
-      const clampedDt = Math.min(Math.max(dt, 0), 0.05);
+      const clampedDt = Math.min(Math.max(dt, 0.001), 0.05);
       lastElapsed = elapsed;
-
-      // Track lit lanterns strictly (HARD LOCK: Seal Gate ONLY unlocks when litLanterns >= 3)
-      const effectiveLanterns: readonly [boolean, boolean, boolean] =
-        lanternsLit ?? (sealOpen ? ([true, true, true] as const) : ([false, false, false] as const));
-      const litCount = countLitLanterns(effectiveLanterns);
+      const litCount = countLitLanterns(lanternsLit);
       lastLitLanternCount = litCount;
+      if (lavaWarningCooldown > 0) {
+        lavaWarningCooldown = Math.max(0, lavaWarningCooldown - clampedDt);
+      }
 
-      const canUnlockSeal = litCount >= 3;
-      const effectiveSealOpen = canUnlockSeal && sealOpen;
-      const unlockProg = canUnlockSeal ? THREE.MathUtils.clamp(sealUnlockProgress, 0, 1) : 0;
-      const isUnlocking = unlockProg > 0 && unlockProg < 1;
+      // Hard 3-lantern gate lock: gate can ONLY unlock when litLanterns >= 3
+      const canOpenGate = litCount >= 3 && (sealOpen || sealUnlockProgress >= 0.99);
+      const effectiveProgress = litCount >= 3 ? Math.max(0, Math.min(1, sealOpen ? 1 : sealUnlockProgress)) : 0;
+      sealUnlocked = canOpenGate;
+
+      const targetGateY = THREE.MathUtils.lerp(sealClosedY, sealOpenY, effectiveProgress);
+      sealGate.position.y = THREE.MathUtils.damp(sealGate.position.y, targetGateY, 5.5, clampedDt);
+      const gateStillSolid = !canOpenGate;
+      sealPlatform.active = gateStillSolid;
+      colliders?.setActive('c4_red_seal', gateStillSolid);
 
       for (let i = 0; i < runeCoreMats.length; i++) {
+        const isLit = Boolean(lanternsLit[i]);
         const mat = runeCoreMats[i];
         const mesh = runeCoreMeshes[i];
-        const lit = effectiveLanterns[i] || effectiveSealOpen;
-        if (isUnlocking) {
-          const localT = THREE.MathUtils.clamp((unlockProg - i * 0.16) / 0.32, 0, 1);
-          if (localT > 0) {
-            const surge = Math.sin(localT * Math.PI);
-            mat.color.setHex(0xfff0a6);
-            mat.emissive.setHex(0xffc940);
-            mat.emissiveIntensity =
-              1.65 + localT * 0.95 + surge * 1.45 + Math.sin(elapsed * 10 - i * 1.2) * 0.18;
-            mesh.scale.setScalar(1 + surge * 0.28 + localT * 0.08);
-            mesh.rotation.y = elapsed * 2.6 + i;
-          } else if (lit) {
-            mat.color.setHex(0xffe484);
-            mat.emissive.setHex(0xffb830);
-            mat.emissiveIntensity = 1.5 + Math.sin(elapsed * 3.2 + i * 1.1) * 0.18;
-            mesh.scale.setScalar(1.04);
-            mesh.rotation.y = elapsed * 1.2 + i;
-          } else {
-            mat.color.setHex(0x5d442b);
-            mat.emissive.setHex(0x261708);
-            mat.emissiveIntensity = 0.14;
-            mesh.scale.setScalar(1);
-          }
-        } else if (lit) {
+        if (isLit) {
           mat.color.setHex(0xffe484);
           mat.emissive.setHex(0xffb830);
-          mat.emissiveIntensity = 1.55 + Math.sin(elapsed * 3.2 + i * 1.1) * 0.2;
-          mesh.scale.setScalar(1.05);
-          mesh.rotation.y = elapsed * 1.2 + i;
+          mat.emissiveIntensity = 1.15 + effectiveProgress * 0.65 + Math.sin(elapsed * 4.2 + i * 1.1) * 0.22;
+          mesh.rotation.y = elapsed * 1.8 + i;
+          mesh.scale.setScalar(1.0 + effectiveProgress * 0.14 + Math.sin(elapsed * 3.5 + i) * 0.05);
         } else {
           mat.color.setHex(0x5d442b);
           mat.emissive.setHex(0x261708);
           mat.emissiveIntensity = 0.14;
-          mesh.scale.setScalar(1);
+          mesh.rotation.y = 0;
+          mesh.scale.setScalar(0.92);
         }
       }
 
-      const gateBlocked = !effectiveSealOpen && unlockProg < 0.85;
-      sealUnlocked = !gateBlocked;
-      sealPlatform.active = gateBlocked;
-      colliders?.setActive('c4_red_seal', gateBlocked);
-
-      let targetSealY = sealClosedY;
-      if (effectiveSealOpen) {
-        targetSealY = sealOpenY;
-      } else if (canUnlockSeal && unlockProg >= 0.45) {
-        const dropT = THREE.MathUtils.clamp((unlockProg - 0.45) / 0.55, 0, 1);
-        const smoothDrop = dropT * dropT * (3 - 2 * dropT);
-        targetSealY = THREE.MathUtils.lerp(sealClosedY, sealOpenY, smoothDrop);
-      }
-      sealGate.position.y = THREE.MathUtils.damp(
-        sealGate.position.y,
-        targetSealY,
-        isUnlocking ? 6.5 : 4.5,
-        clampedDt,
-      );
-
-      // Step 1: Basalt terrace coolable lava rune blocks
-      for (const u of lavaUnits) {
-        u.coolTimer = tickLavaCoolTimer(u.coolTimer, clampedDt);
-        u.platform.coolTimer = u.coolTimer;
-        applyLavaMaterialState(u.coreMat, u.runeMat, u.coolTimer, elapsed);
-        u.switchMesh.rotation.y = elapsed * 1.8;
-      }
-
-      // Step 1: Timed Erupting Steam Vents (c4_vent_0..2)
-      for (let i = 0; i < steamVents.length; i++) {
-        const v = steamVents[i];
-        const t = (elapsed + v.phaseOffset) % VENT_CYCLE_SEC;
-        if (t >= VENT_ERUPT_START) {
-          v.phase = 'erupting';
-          v.erupting = true;
-          const eruptT = (t - VENT_ERUPT_START) / (VENT_CYCLE_SEC - VENT_ERUPT_START);
-          const env = Math.sin(Math.min(1, eruptT) * Math.PI);
-          v.crackMat.color.setHex(0xfff0cc);
-          v.crackMat.emissive.setHex(0xff5e14);
-          v.crackMat.emissiveIntensity = 1.95 + Math.sin(elapsed * 24 + i) * 0.35;
-          v.warnRingMat.color.setHex(0xff4d24);
-          v.warnRingMat.opacity = 0.52 + env * 0.25;
-          v.columnGroup.visible = true;
-          v.columnGroup.rotation.y = elapsed * 3.8 + i;
-          v.columnGroup.scale.set(0.88 + env * 0.28, 0.35 + env * 0.85, 0.88 + env * 0.28);
-          v.columnMat.opacity = 0.32 + env * 0.38;
-          for (let p = 0; p < v.puffs.length; p++) {
-            const pLife = (elapsed * 1.9 + p * 0.25 + i * 0.17) % 1;
-            v.puffs[p].position.set(
-              Math.sin(elapsed * 7 + p) * 0.28,
-              0.4 + pLife * 5.2,
-              Math.cos(elapsed * 6 + p) * 0.28,
-            );
-            v.puffs[p].scale.setScalar(0.55 + Math.sin(pLife * Math.PI) * 0.95);
-          }
-        } else if (t >= VENT_WARN_START) {
-          v.phase = 'warning';
-          v.erupting = false;
-          const warnT = (t - VENT_WARN_START) / (VENT_ERUPT_START - VENT_WARN_START);
-          const pulse = Math.sin(elapsed * 20 + i) * 0.5 + 0.5;
-          v.crackMat.color.setHex(0xffb85c);
-          v.crackMat.emissive.setHex(0xff5200);
-          v.crackMat.emissiveIntensity = 0.85 + warnT * 0.95 + pulse * 0.45;
-          v.warnRingMat.color.setHex(0xffa438);
-          v.warnRingMat.opacity = 0.24 + warnT * 0.34 + pulse * 0.14;
-          v.columnGroup.visible = true;
-          v.columnGroup.scale.set(0.55, 0.18 + warnT * 0.18, 0.55);
-          v.columnMat.opacity = 0.2 + warnT * 0.18;
-          for (let p = 0; p < v.puffs.length; p++) {
-            v.puffs[p].position.set(0, 0.35 + p * 0.25, 0);
-            v.puffs[p].scale.setScalar(0.35 + pulse * 0.18);
+      // Step 1: 3 Rhythmic Steam Geyser Updrafts (friendly helpful lift up the basalt tiers!)
+      for (let i = 0; i < geysers.length; i++) {
+        const g = geysers[i];
+        const t = (elapsed + g.phaseOffset) % GEYSER_CYCLE_SEC;
+        const isLifting = t < GEYSER_ACTIVE_SEC;
+        g.active = isLifting;
+        g.platform.active = isLifting;
+        g.columnGroup.visible = isLifting;
+        if (isLifting) {
+          g.glowRingMat.color.setHex(0x8ef7ff);
+          g.glowRingMat.emissive.setHex(0x2fd4d9);
+          g.glowRingMat.emissiveIntensity = 1.2 + Math.sin(elapsed * 7 + i) * 0.25;
+          g.columnMat.opacity = 0.28 + Math.sin(elapsed * 8 + i) * 0.08;
+          g.columnGroup.rotation.y = elapsed * 1.9 + i;
+          for (let r = 0; r < g.rings.length; r++) {
+            const life = (elapsed * 1.45 + r * 0.25 + i * 0.17) % 1;
+            g.rings[r].position.y = 0.35 + life * (g.liftHeight - 0.5);
+            const sc = 0.85 + Math.sin(life * Math.PI) * 0.45;
+            g.rings[r].scale.setScalar(sc);
           }
         } else {
-          v.phase = 'calm';
-          v.erupting = false;
-          v.crackMat.color.setHex(0x8c4a2e);
-          v.crackMat.emissive.setHex(0x521c08);
-          v.crackMat.emissiveIntensity = 0.28 + Math.sin(elapsed * 2.4 + i) * 0.08;
-          v.warnRingMat.color.setHex(0xff8c38);
-          v.warnRingMat.opacity = 0.12;
-          v.columnGroup.visible = false;
+          g.glowRingMat.color.setHex(0x548791);
+          g.glowRingMat.emissive.setHex(0x1f4952);
+          g.glowRingMat.emissiveIntensity = 0.35;
         }
       }
 
-      // Step 2: 46-48m Cold Water Basin cooling detection & upper lava causeway solidification
-      if (playerPos) {
+      // Step 2: Touch/proximity activation of Cooling Sluice Lever OR Cold Water Basin dip
+      if (playerPos && !lavaBridgeSolidified) {
+        const dSluice = Math.hypot(playerPos.x - sluicePos.x, playerPos.z - sluicePos.z);
         const dPool = Math.hypot(playerPos.x - poolPos.x, playerPos.z - poolPos.z);
-        if (dPool <= 5.8 && Math.abs(playerPos.y - poolSurfaceY) <= 2.4) {
-          triggerColdPoolCooling();
+        if (
+          (dSluice <= 3.1 && Math.abs(playerPos.y - sluicePos.y) <= 2.4) ||
+          (dPool <= 5.4 && Math.abs(playerPos.y - poolSurfaceY) <= 2.2)
+        ) {
+          activateCoolingSluice();
+        } else if (
+          lavaWarningCooldown <= 0 &&
+          playerPos.z < -4.8 &&
+          playerPos.z > -10.5 &&
+          playerPos.y > 44.5 &&
+          Math.abs(playerPos.x) < 4.5
+        ) {
+          pendingHint = 'Yuxarı yol lavadır! Əvvəlcə 46m Soyuq Su Hövzəsindəki Su Bəndini aç!';
+          lavaWarningCooldown = 4.5;
         }
       }
 
-      if (waterCoolTimer > 0) {
-        waterCoolTimer = tickLavaCoolTimer(waterCoolTimer, clampedDt);
-      }
+      // Sluice wheel animation & upper bridge material pulse
+      sluiceWheelGroup.rotation.z += clampedDt * (lavaBridgeSolidified ? 2.6 : 0.45);
+      sluiceGemMat.emissiveIntensity = lavaBridgeSolidified
+        ? 1.7 + Math.sin(elapsed * 5.2) * 0.3
+        : 0.95 + Math.sin(elapsed * 3.1) * 0.25;
+      sluiceHaloMat.opacity = lavaBridgeSolidified
+        ? 0.22
+        : 0.45 + Math.sin(elapsed * 4.0) * 0.18;
 
-      for (const step of upperLavaSteps) {
-        step.platform.coolTimer = waterCoolTimer;
-        applyLavaMaterialState(step.coreMat, step.runeMat, waterCoolTimer, elapsed);
+      applyUpperBridgeState(lavaBridgeSolidified, elapsed);
+
+      // Flowing turquoise water & rising white steam clouds along solidified upper bridge
+      if (lavaBridgeSolidified) {
+        waterRibbonMat.opacity = 0.62 + Math.sin(elapsed * 4.8) * 0.12;
+        for (let i = 0; i < bridgeSteamPuffs.length; i++) {
+          const life = (elapsed * 0.55 + i / bridgeSteamPuffs.length) % 1;
+          const stepT = (i + 0.5) / bridgeSteamPuffs.length;
+          const px = Math.sin(elapsed * 1.4 + i * 1.9) * 2.1;
+          const pz = THREE.MathUtils.lerp(upperZStart, upperZEnd, stepT);
+          const basePy = THREE.MathUtils.lerp(upperYStart, upperYEnd, stepT);
+          bridgeSteamPuffs[i].position.set(px, basePy + 0.35 + life * 2.8, pz);
+          bridgeSteamPuffs[i].scale.setScalar(0.55 + Math.sin(life * Math.PI) * 0.85);
+        }
       }
 
       // Refreshing Cold Water Basin mist & rising droplet animation
-      const cooledBoost = waterCoolTimer > 0.15 ? 1 : 0;
-      coolMistRingMat.opacity = 0.32 + cooledBoost * 0.34 + Math.sin(elapsed * 3.8) * 0.1;
+      const cooledBoost = lavaBridgeSolidified ? 1 : 0;
+      coolMistRingMat.opacity = 0.32 + cooledBoost * 0.28 + Math.sin(elapsed * 3.6) * 0.1;
       coolMistRing.scale.setScalar(1 + Math.sin(elapsed * 2.5) * 0.04 + cooledBoost * 0.06);
       for (let d = 0; d < coolDroplets.length; d++) {
-        const life = (elapsed * (0.45 + cooledBoost * 0.4) + d / coolDroplets.length) % 1;
+        const life = (elapsed * (0.45 + cooledBoost * 0.35) + d / coolDroplets.length) % 1;
         const a = (d / coolDroplets.length) * Math.PI * 2 + elapsed * 0.6;
         const r = 1.6 + (d % 3) * 0.55;
         coolDroplets[d].position.set(
           poolPos.x + Math.cos(a) * r,
-          poolSurfaceY + 0.2 + life * (1.5 + cooledBoost * 1.4),
+          poolSurfaceY + 0.2 + life * (1.5 + cooledBoost * 1.3),
           poolPos.z + Math.sin(a) * r,
         );
-        coolDroplets[d].scale.setScalar(0.65 + Math.sin(life * Math.PI) * (0.6 + cooledBoost * 0.45));
+        coolDroplets[d].scale.setScalar(0.65 + Math.sin(life * Math.PI) * (0.6 + cooledBoost * 0.4));
       }
 
-      // Ember Boulder physics (boss interaction still fuels the Cold Pool steam updraft too)
+      // Subtle sway on the 2 upper grapple rings
+      grapple1Mesh.rotation.z = Math.sin(elapsed * 2.1) * 0.08;
+      grapple2Mesh.rotation.z = Math.sin(elapsed * 2.1 + 1.4) * 0.08;
+
+      // Ember Boulder physics
       if (boulderActive) {
         boulderAge += clampedDt;
         boulderMesh.position.addScaledVector(boulderVel, clampedDt);
@@ -1140,32 +1174,20 @@ export function buildChapter4Zone(
           }
         }
         if (
-          Math.hypot(boulderMesh.position.x - poolPos.x, boulderMesh.position.z - poolPos.z) < 4.2 &&
-          boulderMesh.position.y < poolSurfaceY + 2.6
+          Math.hypot(boulderMesh.position.x - poolPos.x, boulderMesh.position.z - poolPos.z) < 4.5 &&
+          boulderMesh.position.y < poolSurfaceY + 2.8
         ) {
           boulderActive = false;
           boulderRedirected = false;
           boulderAge = 0;
           boulderMesh.visible = false;
-          triggerColdPoolCooling();
+          activateCoolingSluice();
         } else if (boulderAge > 16 || boulderMesh.position.y < -12) {
           boulderActive = false;
           boulderRedirected = false;
           boulderAge = 0;
           boulderMesh.visible = false;
         }
-      }
-
-      // Steam updraft lift active whenever Cold Pool cooling or boulder steam is running
-      if (steamTimer > 0) {
-        steamTimer = Math.max(0, steamTimer - clampedDt);
-        steamMesh.visible = true;
-        steamMesh.rotation.y = elapsed * 2.4;
-        steamMat.opacity = 0.28 + Math.sin(elapsed * 9) * 0.08;
-        steamPlatform.active = true;
-      } else {
-        steamMesh.visible = false;
-        steamPlatform.active = false;
       }
 
       // Step 3: Summit Frog Totem Beacon & floating seal plug crystal
@@ -1213,8 +1235,10 @@ export function buildChapter4Zone(
     },
     reset: () => {
       sealUnlocked = false;
+      lavaBridgeSolidified = false;
       lastLitLanternCount = 0;
       pendingHint = null;
+      lavaWarningCooldown = 0;
       sealGate.position.y = sealClosedY;
       sealPlatform.active = true;
       colliders?.setActive('c4_red_seal', true);
@@ -1225,27 +1249,11 @@ export function buildChapter4Zone(
         runeCoreMeshes[i].scale.setScalar(1);
         runeCoreMeshes[i].rotation.set(0, 0, 0);
       }
-      for (const u of lavaUnits) {
-        u.coolTimer = 0;
-        u.platform.coolTimer = 0;
-      }
-      for (const v of steamVents) {
-        v.phase = 'calm';
-        v.erupting = false;
-        v.columnGroup.visible = false;
-        v.warnRingMat.opacity = 0.12;
-      }
-      waterCoolTimer = 0;
-      for (const step of upperLavaSteps) {
-        step.platform.coolTimer = 0;
-      }
+      applyUpperBridgeState(false, 0);
       boulderActive = false;
       boulderRedirected = false;
       boulderAge = 0;
       boulderMesh.visible = false;
-      steamTimer = 0;
-      steamMesh.visible = false;
-      steamPlatform.active = false;
       finalBeaconLit = false;
       plugMesh.visible = true;
       celebrationBeam.visible = false;

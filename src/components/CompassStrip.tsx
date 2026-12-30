@@ -45,7 +45,7 @@ export const CompassStrip: React.FC<CompassStripProps> = ({ compassYaw, objectiv
     <div
       data-testid="compass-strip"
       aria-label="Kompas"
-      className="relative w-40 sm:w-48 lg:w-64 h-6 rounded-full bg-[#101f1b]/82 border border-[#3a5c4f]/80 overflow-hidden shadow-md select-none"
+      className="relative w-full min-w-[84px] max-w-[144px] sm:max-w-[176px] lg:max-w-[248px] h-6 rounded-full bg-[#101f1b]/82 border border-[#3a5c4f]/80 overflow-hidden shadow-md select-none"
     >
       <div className="absolute top-0 left-1/2 -translate-x-1/2 w-0.5 h-1.5 bg-[#f7e7b4]/85 rounded-b" />
 

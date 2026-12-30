@@ -1,4 +1,4 @@
-import { SEA_LEVEL, getSlopeDegrees, getTerrainNormalTuple } from './terrain';
+import { SEA_LEVEL, getPathMask, getSlopeDegrees, getTerrainNormalTuple } from './terrain';
 import type { Vec3Like } from './types';
 
 export type ColliderShape = 'cylinder' | 'box' | 'sphere';
@@ -48,7 +48,10 @@ export interface HorizontalSlideResult {
   hitIds: string[];
 }
 
-export const MAX_JUMP_SLOPE_DEGREES = 35;
+export const STEP_HEIGHT = 0.85;
+export const WALKABLE_TERRAIN_SLOPE_DEGREES = 46;
+export const SLIDE_SLOPE_THRESHOLD_DEGREES = 50;
+export const MAX_JUMP_SLOPE_DEGREES = SLIDE_SLOPE_THRESHOLD_DEGREES;
 
 export interface SlopeSlideResult {
   canJump: boolean;
@@ -71,7 +74,7 @@ interface GridEntry {
 const CELL_KEY_OFFSET = 32768;
 const CELL_KEY_STRIDE = 65536;
 const SLIDE_ITERATIONS = 3;
-const STEP_UP_CLEARANCE = 0.15;
+const STEP_UP_CLEARANCE = STEP_HEIGHT;
 
 function packCellKey(cx: number, cz: number): number {
   return (cx + CELL_KEY_OFFSET) * CELL_KEY_STRIDE + (cz + CELL_KEY_OFFSET);
@@ -600,7 +603,8 @@ export class ColliderRegistry {
 
 export function evaluateSlopeSlide(x: number, z: number, onPlatform: boolean): SlopeSlideResult {
   const slopeDeg = getSlopeDegrees(x, z);
-  if (onPlatform || slopeDeg <= MAX_JUMP_SLOPE_DEGREES) {
+  const onTrail = getPathMask(x, z) > 0.2;
+  if (onPlatform || onTrail || slopeDeg < SLIDE_SLOPE_THRESHOLD_DEGREES) {
     return {
       canJump: true,
       isSliding: false,
@@ -612,7 +616,7 @@ export function evaluateSlopeSlide(x: number, z: number, onPlatform: boolean): S
 
   const [nx, , nz] = getTerrainNormalTuple(x, z);
   const horizLen = Math.hypot(nx, nz) || 1;
-  const steepT = Math.max(0, Math.min(1, (slopeDeg - MAX_JUMP_SLOPE_DEGREES) / 35));
+  const steepT = Math.max(0, Math.min(1, (slopeDeg - SLIDE_SLOPE_THRESHOLD_DEGREES) / 30));
   const speed = 5.5 + steepT * 6.0; // Scales 5.5 m/s -> 11.5 m/s
 
   return {

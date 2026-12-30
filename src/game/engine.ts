@@ -7,7 +7,13 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { GameAudio } from './audio';
 import { PlatformerCameraController } from './camera';
 import { CollectibleSystem, HAT_NAMES_AZ } from './collectibles';
-import { ColliderRegistry, SafeGroundTracker, evaluateSlopeSlide } from './collision';
+import {
+  ColliderRegistry,
+  STEP_HEIGHT,
+  SafeGroundTracker,
+  WALKABLE_TERRAIN_SLOPE_DEGREES,
+  evaluateSlopeSlide,
+} from './collision';
 import { EnemySystem } from './enemies';
 import { FrogTowerPlayer, type CosmeticHatId } from './frogPlayer';
 import { buildUnifiedIsland, type UnifiedIslandController } from './island';
@@ -55,7 +61,6 @@ import {
 } from './saveState';
 import {
   LANDMARKS,
-  MAX_WALKABLE_SLOPE_DEGREES,
   SEA_LEVEL,
   WATER_POOLS,
   getPathMask,
@@ -1545,10 +1550,14 @@ export class FrogGameEngine {
       if (target.id.startsWith('c2_')) {
         const msg = this.ch2.handleTongueAction(target.id);
         if (msg) this.showHint(msg, 3.6);
+      } else if (target.id.startsWith('c4_')) {
+        const res = this.ch4.handleTongueAction(target.id);
+        if (res.message) this.showHint(res.message, 3.2);
       }
       const len = Math.hypot(dx, dz) || 1;
       const pullSpd = this.player.abilities.longTongue ? 13.6 : 12.2;
-      this.player.velocity.set((dx / len) * pullSpd, 11.4, (dz / len) * pullSpd);
+      const pullVy = target.id.startsWith('c4_') ? 13.4 : 11.4;
+      this.player.velocity.set((dx / len) * pullSpd, pullVy, (dz / len) * pullSpd);
       this.player.onGround = false;
       this.spawnParticles(target.position, 8, 0xffd166, 3, 2);
       return;
@@ -1977,7 +1986,7 @@ export class FrogGameEngine {
         continue;
       }
 
-      if (plat.maxY > p.position.y + 0.65 && plat.minY < p.position.y + curHeight) {
+      if (plat.maxY > p.position.y + STEP_HEIGHT && plat.minY < p.position.y + curHeight) {
         if (
           nextX + radius > plat.minX &&
           nextX - radius < plat.maxX &&
@@ -1997,7 +2006,8 @@ export class FrogGameEngine {
       }
     }
 
-    // Natural steep-cliff barrier (46°+ rock walls prevent bypassing bridges/puzzles on foot)
+    // Natural steep-cliff barrier: trails (pathMask > 0.2) & platforms are always walkable;
+    // normal terrain is walkable up to 46°; only steeper off-trail rock walls block walking uphill.
     const hasWalkablePlatformAt = (cx: number, cz: number): boolean => {
       for (const plat of this.allPlatforms) {
         if (
@@ -2016,7 +2026,7 @@ export class FrogGameEngine {
           cz + radius * 0.65 >= plat.minZ &&
           cz - radius * 0.65 <= plat.maxZ &&
           plat.maxY >= p.position.y - 1.35 &&
-          plat.maxY <= p.position.y + 0.85
+          plat.maxY <= p.position.y + STEP_HEIGHT
         ) {
           return true;
         }
@@ -2024,20 +2034,28 @@ export class FrogGameEngine {
       return false;
     };
 
-    if (!blockedX && !hasWalkablePlatformAt(nextX, p.position.z)) {
+    if (
+      !blockedX &&
+      !hasWalkablePlatformAt(nextX, p.position.z) &&
+      getPathMask(nextX, p.position.z) <= 0.2
+    ) {
       const nextTerrY = getTerrainHeight(nextX, p.position.z);
       if (
-        nextTerrY > p.position.y + 0.12 &&
-        getSlopeDegrees(nextX, p.position.z) > MAX_WALKABLE_SLOPE_DEGREES
+        nextTerrY > p.position.y + STEP_HEIGHT * 0.45 &&
+        getSlopeDegrees(nextX, p.position.z) > WALKABLE_TERRAIN_SLOPE_DEGREES
       ) {
         blockedX = true;
       }
     }
-    if (!blockedZ && !hasWalkablePlatformAt(p.position.x, nextZ)) {
+    if (
+      !blockedZ &&
+      !hasWalkablePlatformAt(p.position.x, nextZ) &&
+      getPathMask(p.position.x, nextZ) <= 0.2
+    ) {
       const nextTerrY = getTerrainHeight(p.position.x, nextZ);
       if (
-        nextTerrY > p.position.y + 0.12 &&
-        getSlopeDegrees(p.position.x, nextZ) > MAX_WALKABLE_SLOPE_DEGREES
+        nextTerrY > p.position.y + STEP_HEIGHT * 0.45 &&
+        getSlopeDegrees(p.position.x, nextZ) > WALKABLE_TERRAIN_SLOPE_DEGREES
       ) {
         blockedZ = true;
       }
@@ -2063,7 +2081,7 @@ export class FrogGameEngine {
       p.position.z = slideRes.z;
     }
 
-    // Vertical resolution
+    // Vertical resolution (auto step-up up to STEP_HEIGHT = 0.85m for stairs, curbs & bridge decks)
     const prevY = p.position.y;
     p.position.y += p.velocity.y * dt;
 
@@ -2086,7 +2104,7 @@ export class FrogGameEngine {
         }
         continue;
       }
-      if (plat.maxY <= prevY + 0.65 && plat.maxY > supportY) {
+      if (plat.maxY <= prevY + STEP_HEIGHT && plat.maxY > supportY) {
         supportY = plat.maxY;
         supportPlat = plat;
       }
@@ -2103,7 +2121,7 @@ export class FrogGameEngine {
     if (supportY > -500 && p.position.y <= supportY + snapTolerance && p.velocity.y <= 0.35) {
       p.position.y = supportY;
       if (supportPlat && supportPlat.kind === 'lava_stone' && !isLavaStoneSafe(supportPlat.coolTimer ?? 0)) {
-        this.showHint('Lava daşı çox istidir! Uzaqdan açara dillə vurub soyut.', 3.2);
+        this.showHint('Lava yolu çox istidir! 46m Soyuq Su Hövzəsindəki Su Bəndini aç!', 3.6);
         this.applyPlayerDamage(true);
         return supportY;
       }
@@ -2931,7 +2949,7 @@ export class FrogGameEngine {
           this.lanternsLit,
           this.player.position,
         );
-        this.player.setCoolingShield(this.ch4.getWaterCoolRemaining());
+        this.player.setCoolingShield(this.ch4.lavaBridgeSolidified ? 1 : 0);
         const ch4Hint = this.ch4.consumeHint();
         if (ch4Hint) this.showHint(ch4Hint, 4.4);
 
@@ -2962,11 +2980,11 @@ export class FrogGameEngine {
           },
         );
 
-        const steamPlat = this.ch4.platforms.find((pl) => pl.id === 'c4_steam_updraft');
-        const steamActiveNow = Boolean(steamPlat?.active);
+        const steamActiveNow = this.ch4.lavaBridgeSolidified;
         if (steamActiveNow && !this.wasSteamActive) {
           this.audio.playSteamBurst();
-          this.showHint('Buxar qaldırıcısı açıldı — üzərində Space tutub zirvəyə qalx!', 4.5);
+          this.cameraCtrl.addTrauma(0.24);
+          this.spawnParticles(LANDMARKS.chapter4.coldWaterPool, 22, 0x7df6ff, 5.2, 4.4);
         }
         this.wasSteamActive = steamActiveNow;
 

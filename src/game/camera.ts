@@ -5,16 +5,17 @@ import { SEA_LEVEL, getTerrainHeight } from './terrain';
 import type { Vec3Like } from './types';
 
 export const CAMERA_CONFIG = {
-  defaultDist: 4.3,
-  actionDist: 5.6,
-  defaultFov: 52,
-  actionFov: 57,
-  lookAtOffsetY: 1.25,
+  defaultDist: 6.4,
+  actionDist: 7.4,
+  defaultFov: 56,
+  actionFov: 61,
+  defaultPitchRad: 22 * (Math.PI / 180),
+  lookAtOffsetY: 1.75,
   minPitchRad: -28 * (Math.PI / 180),
   maxPitchRad: 62 * (Math.PI / 180),
-  manualHoldSec: 2.5,
-  terrainClearance: 0.65,
-  minPullDist: 1.65,
+  manualHoldSec: 3.0,
+  terrainClearance: 0.9,
+  minPullDist: 3.2,
 } as const;
 
 export interface PlatformerCameraUpdateInput {
@@ -70,7 +71,7 @@ export class PlatformerCameraController {
   private readonly _cinStartLook = new THREE.Vector3();
   private readonly _cinEndLook = new THREE.Vector3();
 
-  constructor(initialYaw = 0, initialPitch = 0.22) {
+  constructor(initialYaw = 0, initialPitch = CAMERA_CONFIG.defaultPitchRad) {
     this.yaw = initialYaw;
     this.pitch = THREE.MathUtils.clamp(
       initialPitch,
@@ -82,7 +83,7 @@ export class PlatformerCameraController {
   /**
    * Zero-lag manual touch/mouse look update.
    * Immediately updates yaw/pitch clamped to [-28°, +62°] and pauses gentle auto-follow
-   * for CAMERA_CONFIG.manualHoldSec (2.5s) so the camera never fights the player.
+   * for CAMERA_CONFIG.manualHoldSec (3.0s) so the camera never fights the player.
    */
   applyManualLook(deltaYaw: number, deltaPitch: number): void {
     this.yaw = wrapAngleRad(this.yaw + deltaYaw);
@@ -94,7 +95,7 @@ export class PlatformerCameraController {
     this.manualHoldTimer = CAMERA_CONFIG.manualHoldSec;
   }
 
-  resetLook(yaw: number, pitch = 0.22): void {
+  resetLook(yaw: number, pitch = CAMERA_CONFIG.defaultPitchRad): void {
     this.yaw = wrapAngleRad(yaw);
     this.pitch = THREE.MathUtils.clamp(
       pitch,

@@ -65,7 +65,7 @@ const GOLDEN_FLY_SPECS: ReadonlyArray<{ id: string; x: number; z: number; hoverY
 ];
 
 // 4 Secret Discovery Chests unlocking cosmetic top-frog hats
-const SECRET_CHEST_SPECS: ReadonlyArray<{
+export const SECRET_CHEST_SPECS: ReadonlyArray<{
   id: string;
   labelAz: string;
   hat: Exclude<CosmeticHatId, 'none'>;

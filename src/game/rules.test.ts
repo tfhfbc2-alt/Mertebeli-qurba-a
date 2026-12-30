@@ -661,11 +661,20 @@ test('ColliderRegistry resolves cylinder/box/sphere horizontal slide and queries
   assert.ok(hitT !== null && hitT > 3.9 && hitT < 4.1);
 });
 
-test('evaluateSlopeSlide blocks jump and slides downhill above 35 degrees unless on platform', async () => {
-  const { MAX_JUMP_SLOPE_DEGREES, evaluateSlopeSlide } = await import('./collision');
-  const { getSlopeDegrees } = await import('./terrain');
+test('evaluateSlopeSlide allows trails/platforms and <50° slopes while blocking jump & sliding on 50°+ off-trail cliffs', async () => {
+  const {
+    MAX_JUMP_SLOPE_DEGREES,
+    SLIDE_SLOPE_THRESHOLD_DEGREES,
+    STEP_HEIGHT,
+    WALKABLE_TERRAIN_SLOPE_DEGREES,
+    evaluateSlopeSlide,
+  } = await import('./collision');
+  const { getPathMask, getSlopeDegrees } = await import('./terrain');
 
-  assert.equal(MAX_JUMP_SLOPE_DEGREES, 35);
+  assert.equal(STEP_HEIGHT, 0.85);
+  assert.equal(WALKABLE_TERRAIN_SLOPE_DEGREES, 46);
+  assert.equal(SLIDE_SLOPE_THRESHOLD_DEGREES, 50);
+  assert.equal(MAX_JUMP_SLOPE_DEGREES, 50);
 
   // Flat Hub spawn allows jumping with zero slide
   const flat = evaluateSlopeSlide(LANDMARKS.hub.spawn.x, LANDMARKS.hub.spawn.z, false);
@@ -674,20 +683,26 @@ test('evaluateSlopeSlide blocks jump and slides downhill above 35 degrees unless
   assert.equal(flat.slideVx, 0);
   assert.equal(flat.slideVz, 0);
 
-  // Find a genuinely steep slope (> 35°) on the island / volcano flank
+  // Steep spot ON a trail (pathMask > 0.2) must NEVER trigger anti-hop slide
+  const trailVolcano = evaluateSlopeSlide(0, 40, false);
+  assert.ok(getPathMask(0, 40) > 0.2);
+  assert.equal(trailVolcano.canJump, true);
+  assert.equal(trailVolcano.isSliding, false);
+
+  // Find a genuinely steep off-trail rock cliff (>= 52° and pathMask <= 0.2)
   let steepX = 0;
   let steepZ = 0;
   let found = false;
   for (let x = -70; x <= 70 && !found; x += 2) {
     for (let z = -70; z <= 70 && !found; z += 2) {
-      if (getSlopeDegrees(x, z) > 40) {
+      if (getPathMask(x, z) <= 0.2 && getSlopeDegrees(x, z) > 52) {
         steepX = x;
         steepZ = z;
         found = true;
       }
     }
   }
-  assert.ok(found, 'Expected to find a >40° slope sample on terrain');
+  assert.ok(found, 'Expected to find a >52° off-trail cliff sample on terrain');
 
   const steep = evaluateSlopeSlide(steepX, steepZ, false);
   assert.equal(steep.canJump, false);
@@ -722,7 +737,7 @@ test('SafeGroundTracker records safe ground and falls back gracefully', async ()
   assert.deepEqual(tracker.getSafeReturnPoint(fallback), fallback);
 });
 
-test('Chapter 4 double code lock refuses final victory when fewer than 3 lanterns are lit', async () => {
+test('Chapter 4 permanent cooling sluice solidifies upper bridge forever and double code lock enforces 3 lanterns', async () => {
   const prevDocument = (globalThis as { document?: unknown }).document;
   const fakeCtx = {
     fillStyle: '',
@@ -776,8 +791,10 @@ test('Chapter 4 double code lock refuses final victory when fewer than 3 lantern
     const mats = {
       stone: dummyMat,
       darkStone: dummyMat,
+      redBridgeStone: dummyMat,
       bark: dummyMat,
       wood: dummyMat,
+      vine: dummyMat,
       moss: dummyMat,
       leafCanopy: dummyMat,
       leafBright: dummyMat,
@@ -791,10 +808,32 @@ test('Chapter 4 double code lock refuses final victory when fewer than 3 lantern
     } as unknown as ReturnType<typeof createMaterialLibrary>;
 
     const ch4 = buildChapter4Zone(scene, mats, colliders);
+    // Double code lock refuses victory when <3 lanterns are lit
     assert.equal(ch4.tryIgniteFinalBeacon(0).victoryTriggered, false);
     assert.match(ch4.tryIgniteFinalBeacon(2).message ?? '', /3 fəsil fənərini yandır.*2\/3/);
     assert.equal(ch4.handleTongueAction('c4_volcano_plug', 1).victoryTriggered, false);
     assert.equal(ch4.handleTongueAction('c4_summit_beacon', 2).victoryTriggered, false);
+
+    // Permanent Cooling Sluice solidifies upper lava bridge without any expiring countdown
+    assert.equal(ch4.lavaBridgeSolidified, false);
+    const upperBefore = ch4.platforms.filter((p) => p.id.startsWith('c4_upper_bridge_'));
+    assert.ok(upperBefore.length >= 18);
+    assert.equal(upperBefore[0].kind, 'lava_stone');
+
+    ch4.handleTongueAction('c4_water_sluice', 3);
+    assert.equal(ch4.lavaBridgeSolidified, true);
+    assert.equal(ch4.getWaterCoolRemaining(), 0);
+    assert.equal(upperBefore[0].kind, 'solid');
+    // Stays permanently solid even after many seconds pass
+    ch4.update(0.05, 120, true, 1, [true, true, true]);
+    assert.equal(ch4.lavaBridgeSolidified, true);
+    assert.equal(upperBefore[0].kind, 'solid');
+
+    // 3 rhythmic steam geyser updrafts + 2 summit grapple rings exist
+    const geysers = ch4.platforms.filter((p) => p.kind === 'steam_updraft');
+    assert.equal(geysers.length, 3);
+    const grapples = ch4.getTongueCandidates().filter((c) => c.kind === 'grapple');
+    assert.equal(grapples.length, 2);
 
     const ok = ch4.tryIgniteFinalBeacon(3);
     assert.equal(ok.victoryTriggered, true);
